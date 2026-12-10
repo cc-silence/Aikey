@@ -1,0 +1,78 @@
+// MatteBox：C++ 界面侧的 Python 桥客户端（唯一的桥 owner）。
+//
+// 规矩来源：
+// - CRoundedFrame AGENTS.md：共享服务只有一个公开 owner，页面不许自己起进程；
+//   有界、可诊断，不用定时器轮询掩盖问题；资源（这里是子进程 + 管道）的
+//   生命周期、取消与退役要写清楚。
+// - Win_box 的 docs/bridge.md：QProcess + NDJSON 走 stdin/stdout，日志走 stderr；
+//   退出先关 stdin，等 2 秒，超时 terminate，再超时 kill；崩溃最多重启一次。
+// - 协议见本仓库 docs/ARCHITECTURE.md：请求带 id，超时默认 30 秒；
+//   超时只算这一次请求失败，不杀桥进程。
+//
+// 界面文字全部中文；桥方法名（ping / importVideo 等）是协议标识，
+// 界面不向用户展示这些英文名。
+
+#pragma once
+
+#include <QJsonObject>
+#include <QObject>
+#include <QProcess>
+#include <QTimer>
+
+class MatteboxBridgeClient final : public QObject {
+    Q_OBJECT
+public:
+    // appDir：MatteBox 的根目录（放 MatteBox.exe 的目录）。
+    // pythonExecutable：源码模式传 python3/pythonw.exe 的完整路径；
+    //   打包模式传 runtime/common 里的 Python。空字符串表示没找到，
+    //   界面要明确提示，不静默。
+    explicit MatteboxBridgeClient(const QString &appDir,
+                                  const QString &pythonExecutable,
+                                  QObject *parent = nullptr);
+    ~MatteboxBridgeClient() override;
+
+    // 启动桥进程。已在运行则直接返回 true。失败时发 bridgeError()。
+    bool start();
+    // 优雅停止：先关 stdin 让桥自己退出，等 2 秒，超时 terminate，再超时 kill。
+    void stop();
+    bool isRunning() const;
+    // 意外退出后最多重启一次；第二次再断就停在错误提示上，不无限重启。
+    int restartCount() const { return m_restarts; }
+
+    // 发一个请求。method 见 docs/ARCHITECTURE.md；timeoutMs 默认 30000。
+    // 回包或超时后发 requestFinished(id, ok, resultOrError)。
+    // 同一时间只发一个需要等结果的请求（调用方排队，Phase 1 调用量很小）。
+    // 返回请求的 id，启动失败返回 -1。
+    int sendRequest(const QString &method, const QJsonObject &params,
+                    int timeoutMs = 30000);
+
+signals:
+    void bridgeStarted();
+    // 桥进程意外退出 / 启动失败 / 协议错误。message 是给用户看的中文。
+    void bridgeError(const QString &message);
+    void requestFinished(int id, bool ok, const QJsonObject &payload);
+    // 桥主动推的事件（无 id 的行），如 downloadProgress / taskProgress。
+    void bridgeEvent(const QString &name, const QJsonObject &data);
+
+private slots:
+    void onReadyReadStdout();
+    void onReadyReadStderr();
+    void onProcessFinished(int exitCode, QProcess::ExitStatus status);
+    void onProcessError(QProcess::ProcessError error);
+    void onRequestTimeout();
+
+private:
+    QString bridgeScriptPath() const;
+    void handleLine(const QByteArray &line);
+    void failPending(const QString &message);
+
+    QString m_appDir;
+    QString m_pythonExecutable;
+    QProcess *m_process = nullptr;
+    int m_nextId = 1;
+    int m_pendingId = -1;
+    QTimer m_timeoutTimer;
+    QByteArray m_stdoutBuffer;
+    bool m_stopping = false;
+    int m_restarts = 0;
+};

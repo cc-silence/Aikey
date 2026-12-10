@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "source": "dev/assets/branding/application-source.png",
+  "source_sha256": "2b79730b9c4c03b401e8c440d507e30f3d8c8b032476798d44766b129960c592",
+  "sizes": [
+    16,
+    24,
+    32,
+    48,
+    64,
+    128,
+    256,
+    512
+  ],
+  "generator_sha256": "44518e79f1198eeedede4ed8d990f1b30f0d02c38c0cc9c14e233379649cef6e",
+  "outputs": {
+    "ui_runtime/resources/branding/application-16.png": "1f2290ecc4b467ddbf620d324e334bf8dde176827fb8769b837c0c424bbf1174",
+    "ui_runtime/resources/branding/application-24.png": "3a286f0b2fb0ad8174a62ce86a0df898d7795efcc2ed96e306ff26d5c53ccc27",
+    "ui_runtime/resources/branding/application-32.png": "894580c98c13e09b8fda34f30d921ae90f8769adca082a389e797cf387b858d9",
+    "ui_runtime/resources/branding/application-48.png": "8c12a6f2908a5ecd4ddce4b1a0a71fbcf35b438e34dfa2e25e70c0f657cf6244",
+    "ui_runtime/resources/branding/application-64.png": "6f76c583bb9d3f5889f01fe9c08f197fa4cdb65918bcf858ac3d17e27b1bfc8c",
+    "ui_runtime/resources/branding/application-128.png": "6fddc6f86d23ef3ec9ac19259112ecd7392062e7a2e7f54ba94e22ccda1d1f43",
+    "ui_runtime/resources/branding/application-256.png": "37c4456139aa4b3ccfd6d993ff35079a6e212f94c9d21aa0518354cfb9b17ecc",
+    "ui_runtime/resources/branding/application-512.png": "91e1f1d677ef732202214fff709baf15fab57a333ba1850b48af55a43d10bccc",
+    "ui_runtime/resources/branding/application.ico": "a74e0877b27fe2c3a631899170746a6b5a67ee11fa3be78046787d117c05127e",
+    "ui_runtime/cpp/runtime/generated_application_icon.h": "c88f60f63e95e97bfdd6a820b546f955c1001492d77007e92b689b14f8883ef1"
+  }
+}

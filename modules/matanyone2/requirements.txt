@@ -1,0 +1,5 @@
+torch>=2.7
+opencv-python
+numpy
+Pillow
+# git clone https://github.com/pq-yang/MatAnyone2 && pip install -e .

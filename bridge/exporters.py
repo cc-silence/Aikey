@@ -1,0 +1,157 @@
+# -*- coding: utf-8 -*-
+"""导出：PNG 序列 / EXR 序列 / ProRes 4444 MOV / MP4 预览。
+
+EXR 压缩格式（OpenEXR 标准，全部 10 种都支持，默认值 ZIP）：
+  ZIP    无损，16 行一组，最常用，存档默认，兼容最好
+  ZIPS   无损，1 行一组，随机读快一点，压缩比略低
+  PIZ    无损，小波，噪点/胶片颗粒图压得最小，CPU 慢一点
+  RLE    无损，跑长编码，纯色/alpha 大面积平坦时很好
+  PXR24  半浮点无损，32-bit 浮点只留 24 位（微损），文件比 ZIP 小
+  DWAA   有损，DCT，32 行一组，文件最小，质量可调（默认 45，越小越好），
+         只压 RGB、alpha 不损，适合看片/代理
+  DWAB   有损，同 DWAA，256 行一组，文件更小一点
+  B44    有损，固定 2.28:1，实时回放用，不推荐一般导出
+  B44A   有损，同 B44，平坦区再压一点
+  None   不压缩，文件最大，读最快，只做中间临时
+  DWAA/DWAB 要多一个质量参数 dwa_quality（0-100，默认 45）。
+
+实现说明：
+  - PNG 用 Pillow（没有就报错，不静默写坏文件）。
+  - EXR 用 OpenEXR（pip install OpenEXR）；没装时只支持 PNG，
+    并报清楚“没装 OpenEXR，EXR 导出不可用”。
+    OpenCV 的 EXR 写出只支持 ZIP，写全套压缩格式必须用 OpenEXR，
+    这点在 docs/EXPORT.md 里写明了。
+  - ProRes 4444 用 ffmpeg alphamerge（复用 matting-pipeline 的
+    scripts/export_prores.py 的命令，参数一模一样）。
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+
+# OpenEXR 压缩名 → OpenEXR 库的常量名
+EXR_COMPRESSIONS = {
+    "ZIP": "ZIP_COMPRESSION",
+    "ZIPS": "ZIPS_COMPRESSION",
+    "PIZ": "PIZ_COMPRESSION",
+    "RLE": "RLE_COMPRESSION",
+    "PXR24": "PXR24_COMPRESSION",
+    "DWAA": "DWAA_COMPRESSION",
+    "DWAB": "DWAB_COMPRESSION",
+    "B44": "B44_COMPRESSION",
+    "B44A": "B44A_COMPRESSION",
+    "None": "NO_COMPRESSION",
+}
+EXR_LOSSY = {"DWAA", "DWAB", "B44", "B44A", "PXR24"}
+DEFAULT_EXR_COMPRESSION = "ZIP"
+DEFAULT_DWA_QUALITY = 45
+
+
+def list_exr_compressions():
+    """界面下拉用：每项带一句话备注（专业用户看名字就懂，备注只补一句）。"""
+    return [
+        {"id": "ZIP", "remark": "无损，最常用，存档默认"},
+        {"id": "ZIPS", "remark": "无损，1 行一组，随机读快"},
+        {"id": "PIZ", "remark": "无损，噪点/颗粒图压得最小"},
+        {"id": "RLE", "remark": "无损，纯色/alpha 平坦区好"},
+        {"id": "PXR24", "remark": "半浮点无损，32-bit 只留 24 位"},
+        {"id": "DWAA", "remark": "有损，文件最小，质量可调，alpha 不损"},
+        {"id": "DWAB", "remark": "有损，同 DWAA，文件更小"},
+        {"id": "B44", "remark": "有损，固定 2.28:1，实时回放用"},
+        {"id": "B44A", "remark": "有损，同 B44，平坦区再压"},
+        {"id": "None", "remark": "不压缩，文件最大，读最快"},
+    ]
+
+
+def write_png_sequence(frames, alpha_frames, out_dir, prefix, start=0):
+    """frames：RGB uint8 数组列表；alpha_frames：灰度 uint8 列表。
+    写出 <prefix>_fg_%04d.png 和 <prefix>_alpha_%04d.png。"""
+    try:
+        from PIL import Image
+    except ImportError as e:
+        raise RuntimeError("没装 Pillow，PNG 导出不可用：pip install Pillow") from e
+    os.makedirs(out_dir, exist_ok=True)
+    written = []
+    import numpy as np
+    for i, (fg, al) in enumerate(zip(frames, alpha_frames)):
+        idx = start + i
+        fg_path = os.path.join(out_dir, "%s_fg_%04d.png" % (prefix, idx))
+        al_path = os.path.join(out_dir, "%s_alpha_%04d.png" % (prefix, idx))
+        Image.fromarray(np.asarray(fg)).save(fg_path)
+        Image.fromarray(np.asarray(al)).save(al_path)
+        written.append((fg_path, al_path))
+    return written
+
+
+def write_exr_sequence(frames, alpha_frames, out_dir, prefix,
+                       bit_depth="16f", compression="ZIP", dwa_quality=45,
+                       start=0):
+    """写 EXR 序列（RGBA 半浮点/全浮点）。需要 OpenEXR，没装就报清楚错。"""
+    if compression not in EXR_COMPRESSIONS:
+        raise ValueError("不支持的 EXR 压缩：%s" % compression)
+    try:
+        import OpenEXR
+        import Imath
+    except ImportError as e:
+        raise RuntimeError(
+            "没装 OpenEXR，EXR 导出不可用：pip install OpenEXR\n"
+            "（OpenCV 写 EXR 只有 ZIP 一种压缩，要全套压缩格式必须装 OpenEXR）"
+        ) from e
+    import numpy as np
+    os.makedirs(out_dir, exist_ok=True)
+    dtype = np.float16 if bit_depth == "16f" else np.float32
+    # OpenEXR 3.x 里 Imath.PixelType.HALF 只是 int 常量，
+    # Channel 要求传 PixelType 实例，要包一层 Imath.PixelType(...)。
+    pixel_type = (Imath.PixelType(Imath.PixelType.HALF) if bit_depth == "16f"
+                  else Imath.PixelType(Imath.PixelType.FLOAT))
+    written = []
+    for i, (fg, al) in enumerate(zip(frames, alpha_frames)):
+        fg = np.asarray(fg, dtype=np.float32) / 255.0
+        al = np.asarray(al, dtype=np.float32) / 255.0
+        h, w = al.shape[:2]
+        # OpenEXR 3.x 的 Header 必须传宽高：Header(w, h)，
+        # 不能像老版本那样 Header() 空着再补。
+        header = OpenEXR.Header(w, h)
+        header["compression"] = Imath.Compression(
+            getattr(Imath.Compression, EXR_COMPRESSIONS[compression]))
+        if compression in ("DWAA", "DWAB"):
+            header["dwaCompressionLevel"] = float(dwa_quality)
+        header["dataWindow"] = Imath.Box2i(Imath.V2i(0, 0), Imath.V2i(w - 1, h - 1))
+        header["displayWindow"] = header["dataWindow"]
+        header["channels"] = {
+            c: Imath.Channel(pixel_type) for c in ("R", "G", "B", "A")
+        }
+        channels = {
+            "R": fg[:, :, 0].astype(dtype).tobytes(),
+            "G": fg[:, :, 1].astype(dtype).tobytes(),
+            "B": fg[:, :, 2].astype(dtype).tobytes(),
+            "A": al.astype(dtype).tobytes(),
+        }
+        path = os.path.join(out_dir, "%s_%04d.exr" % (prefix, start + i))
+        out = OpenEXR.OutputFile(path, header)
+        out.writePixels(channels)
+        out.close()
+        written.append(path)
+    return written
+
+
+def export_prores4444(fg_pattern, alpha_pattern, out_path, fps=25):
+    """前景 + alpha 序列 → ProRes 4444 MOV（带 alpha）。
+    命令与 matting-pipeline/scripts/export_prores.py 一致。"""
+    cmd = [
+        "ffmpeg", "-y",
+        "-framerate", str(fps), "-i", fg_pattern,
+        "-framerate", str(fps), "-i", alpha_pattern,
+        "-filter_complex", "[0:v][1:v]alphamerge[out]",
+        "-map", "[out]",
+        "-c:v", "prores_ks", "-profile:v", "4444",
+        "-pix_fmt", "yuva444p10le",
+        out_path,
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(
+            "ffmpeg 导出 ProRes 失败了，检查一下：1）ffmpeg 装了没 "
+            "2）前景/alpha 路径对不对 3）两路帧数一样吗\n" + result.stderr[-500:]
+        )
+    return out_path

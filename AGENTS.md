@@ -1,0 +1,97 @@
+# MatteBox 开发入口
+
+MatteBox = 影视抠像软件：C++ 界面（CRoundedFrame 模板）+ Python 业务，
+QProcess + NDJSON 桥接。业务不改 C++，界面不绕开桥直接碰业务。
+
+开始改代码前，先读：
+- 本仓库 `docs/SPEC-界面与模型.md`（页面参数、模型目录、导出格式）
+- `docs/ARCHITECTURE.md`（桥协议、模块化目录、目录结构）
+- 模板的 `dev/docs/performance_contract.md`、
+  `dev/docs/window_migration_matrix.md`（模板规矩，见下）
+- `README.md`（构建和验证入口）
+
+## 产品与范围（CC 已定，勿擅自扩大）
+
+- 用途：影视抠像，复杂环境，离线用，RTX 5060 Ti。非商业：
+  MatAnyone 2 是 NTU S-Lab 1.0，只能公益、YouTube 不开广告用。
+- 流程：SAM2/SAM3 粗选跟踪 → trimap → ViTMatte 软 alpha →
+  MatAnyone 2 时间抠像 → Resolve / Nuke / AE。
+- 界面用 C++，业务还用 Python。业务逻辑不重写 C++；需要新能力时先接
+  桥方法（`bridge/mattebox_bridge.py`），不要在 C++ 里另写一份业务。
+- 布局、功能按钮、按钮行为 = `docs/SPEC-界面与模型.md`；样式/主题 =
+  模板已写好的 Theme 系统。页面不自己写 QSS、不自己起窗口壳、
+  不自己起桥进程。
+- 左导航 6 页：导入 / 粗选 / 抠像 / 精修 / 导出 / 模板演示。
+  第 6 页是模板原样的文件浏览器（FilesPage），不改功能、不改样式。
+- 模块化：`MatteBox.exe + core/ + runtime/common/ + modules/<模型>/ +
+  models/<模型>/`。缺哪个文件夹，只灰掉那一页，软件照常打开。
+- Phase 1 只做：主窗口壳 + 桥 + 5 个抠像页 + 模型管理 + 导出。
+  没接通的按钮必须置灰 + tooltip 写明原因，标 TODO，
+  不做点了没反应的假按钮。
+- 直接推 main（CC 的选择）。仓库：cc-silence/Aikey。
+
+## CC 是抠像大师，不是抠像初学者（2026-12-10 更正）
+
+- trimap、alpha、去溢色、边缘精修、时间平滑这些他都懂：
+  tooltip 只写参数作用和范围，不从头科普。
+- 给他专业级、高级控制：所有参数都能调，默认值合理，但不要藏起来、
+  不要只给“一键傻瓜”模式。界面要高效：预设、快捷键、批量。
+- 他英文不好：界面、按钮、菜单、提示、报错、README、docs 全部中文；
+  绕不开的英文（模型名、格式名、参数名）第一次出现加中文解释，
+  参数名用中文做主标签，英文放括号里小字。
+
+## 模板规矩（沿用 CRoundedFrame，构建契约会强制执行）
+
+- 共享控件、窗口服务、度量、资源生命周期各有唯一公开 owner；
+  修 owner，不要在页面里加绕路。菜单用 AppMenu，按钮用 ActionButton
+  （QAction 驱动），输出/展示文本用 MarkdownView；直接 new QPushButton /
+  QTextEdit / QMenu 是构建错误。
+- 独立窗口用 ChildWindowHost + layout factory；不要另造窗口壳。
+  关闭销毁内容，不缓存隐藏的 widget 树。
+- 新控件先查 component_catalog.json 和已有共享 API；没有现成 owner
+  才允许新组件，并按要求登记复用评审与验收矩阵。
+- 手写源码超 1500 行要在 dev/config/source_ownership.json 里做
+  hash 钉住的责任审计；超 2000 行构建失败。不要靠压缩行数、抬上限、
+  机械拆文件来绕过。
+- Windows 构建用 `dev/tools/build_windows.cmd`，不要直接调 `cmake --build`。
+- 构建中间产物放根目录 `build/`，最终发行包放 `dist/`；
+  每个解压后的发行包根目录只能有 2 项：原生启动器 + `runtime/`。
+  用户数据只在启动后生成于根目录 `config/`。
+- 发布说明的唯一 owner 是 `ui_runtime/config/ChangeLog.md`，
+  首个发布条目必须与 application.json 的产品名/版本一致。
+
+## Python 业务（bridge/、modules/）
+
+- 桥（`bridge/mattebox_bridge.py`）只做“收请求 → 调业务 → 回 JSON”，
+  协议：NDJSON，每行一个 JSON，日志走 stderr。
+  回包要么 `{"ok": true, "result": ...}`，要么
+  `{"ok": false, "error": {"code": ..., "message": ...}}`；
+  message 是中文人话，写清缺什么、怎么修。
+- 模型/模块没装时返回 MODULE_NOT_INSTALLED / MODEL_NOT_INSTALLED，
+  绝不假装跑成功了。
+- 每个模块的环境和代码放 `modules/<模型>/`，权重放 `models/<模型>/`，
+  两边分开。模块的 runner.py 是桥的子进程入口。
+- Python 改完跑 `py_compile`，文件一律 UTF-8。
+
+## 技术债规矩（CC 已定）
+
+- 不写“先这样，以后再说”的临时代码；不复制粘贴；不写死数字、死路径；
+  不留死代码；不假装成功。
+- 分文件：一个文件只干一件事，一个页面一个文件，一个模型一个 runner。
+- 分文件夹：按模块/分层分，不堆在一起。
+
+## Phase 1 已知的未验证项（不要谎称已验证）
+
+- 本机是 Linux（无 Qt6 开发包）：C++ 没编译过，CMake 没配置过，
+  UI 没跑过，桥没对真实模型跑过。
+  首次构建和测试必须在 Windows 上按 README 的步骤做（Qt 6.11 MSVC 2022），
+  并把结果记下来再往下做 Phase 2。
+- 5060 Ti 真实推理速度、显存、真实素材抠像质量：只能在 CC 的 Windows 上测。
+- 构建前要从本地模板仓库复制 dev/third_party 的二进制
+  （7zip 的 7z.dll/7z.exe）和 ui_runtime/resources 的图标，
+  否则 CMake 配置会失败（见模板 README）。
+
+## Git 备份
+
+- 需要备份时在当前分支做普通本地提交；只有明确要求才另开分支。
+  发布推 main（CC 已定）。

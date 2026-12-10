@@ -1,0 +1,131 @@
+# -*- coding: utf-8 -*-
+"""导出测试：PNG 序列、EXR 序列（10 种压缩，有 OpenEXR 时才测）、
+ProRes 4444（只测命令拼得对不对，不真跑 ffmpeg）。
+
+注意：函数名以 bridge/exporters.py 的实际实现为准：
+write_png_sequence / write_exr_sequence / export_prores4444。
+"""
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "bridge"))
+from exporters import (
+    DEFAULT_DWA_QUALITY, DEFAULT_EXR_COMPRESSION, EXR_COMPRESSIONS,
+    export_prores4444, list_exr_compressions, write_exr_sequence,
+    write_png_sequence,
+)
+
+try:
+    import PIL.Image  # noqa: F401
+    HAS_PILLOW = True
+except ImportError:
+    HAS_PILLOW = False
+
+try:
+    import OpenEXR  # noqa: F401
+    HAS_OPENEXR = True
+except ImportError:
+    HAS_OPENEXR = False
+
+
+def _frames(n=3, w=16, h=16):
+    rng = np.random.default_rng(0)
+    fg = [rng.integers(0, 255, (h, w, 3), dtype=np.uint8) for _ in range(n)]
+    al = [rng.integers(0, 255, (h, w), dtype=np.uint8) for _ in range(n)]
+    return fg, al
+
+
+class TestExport(unittest.TestCase):
+    def test_exr_compressions_list(self):
+        self.assertEqual(
+            list(EXR_COMPRESSIONS.keys()),
+            ["ZIP", "ZIPS", "PIZ", "RLE", "PXR24", "DWAA", "DWAB",
+             "B44", "B44A", "None"],
+        )
+        self.assertEqual(DEFAULT_EXR_COMPRESSION, "ZIP")
+        self.assertEqual(DEFAULT_DWA_QUALITY, 45)
+        # 界面下拉的 10 项和备注都对得上
+        items = list_exr_compressions()
+        self.assertEqual(len(items), 10)
+        self.assertEqual([i["id"] for i in items],
+                         list(EXR_COMPRESSIONS.keys()))
+
+    @unittest.skipUnless(HAS_PILLOW, "没装 Pillow，跳过 PNG 导出")
+    def test_png_sequence(self):
+        fg, al = _frames()
+        with tempfile.TemporaryDirectory() as d:
+            written = write_png_sequence(fg, al, d, "test")
+            self.assertEqual(len(written), 3)
+            for fg_path, al_path in written:
+                for p in (fg_path, al_path):
+                    self.assertTrue(os.path.exists(p))
+                    self.assertGreater(os.path.getsize(p), 0)
+
+    @unittest.skipUnless(HAS_OPENEXR, "没装 OpenEXR，跳过 EXR 导出")
+    def test_exr_all_compressions(self):
+        fg, al = _frames()
+        for comp in ("ZIP", "ZIPS", "PIZ", "RLE", "PXR24", "DWAA", "DWAB",
+                     "B44", "B44A", "None"):
+            with tempfile.TemporaryDirectory() as d:
+                paths = write_exr_sequence(
+                    fg, al, d, "t", compression=comp, bit_depth="16f",
+                    dwa_quality=45)
+                self.assertEqual(len(paths), 3, f"{comp} 写出的帧数不对")
+                for p in paths:
+                    self.assertTrue(os.path.exists(p))
+                    self.assertGreater(os.path.getsize(p), 0)
+
+    @unittest.skipUnless(HAS_OPENEXR, "没装 OpenEXR，跳过 EXR 位深")
+    def test_exr_32f(self):
+        fg, al = _frames()
+        with tempfile.TemporaryDirectory() as d:
+            paths = write_exr_sequence(fg, al, d, "t", bit_depth="32f")
+            self.assertEqual(len(paths), 3)
+
+    def test_exr_bad_compression(self):
+        fg, al = _frames()
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(ValueError):
+                write_exr_sequence(fg, al, d, "t", compression="NOT_A_CODEC")
+
+    def test_prores_command_shape(self):
+        # export_prores4444 真跑 ffmpeg，这里只验证它拼的命令：
+        # 用一个不存在的 ffmpeg 骗它报错，看报错里带的命令参数。
+        # 更直接的办法：临时把 PATH 里的 ffmpeg 换成假脚本。
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "ffmpeg")
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\necho \"$@\" > %s/args.txt\nexit 0\n" % d)
+            os.chmod(fake, 0o755)
+            env_path = d + os.pathsep + os.environ.get("PATH", "")
+            import exporters
+            real_run = subprocess.run
+            calls = {}
+
+            def fake_run(cmd, **kw):
+                calls["cmd"] = cmd
+                return real_run([fake] + cmd[1:], capture_output=True, text=True,
+                                env={**os.environ, "PATH": env_path})
+
+            exporters.subprocess.run = fake_run
+            try:
+                out = export_prores4444("/tmp/fg_%04d.png", "/tmp/alpha_%04d.png",
+                                        "/tmp/out.mov", fps=25)
+            finally:
+                exporters.subprocess.run = real_run
+            self.assertEqual(out, "/tmp/out.mov")
+            cmd = calls["cmd"]
+            joined = " ".join(cmd)
+            self.assertIn("prores_ks", joined)
+            self.assertIn("4444", joined)
+            self.assertIn("alphamerge", joined)
+            self.assertIn("/tmp/out.mov", joined)
+
+
+if __name__ == "__main__":
+    unittest.main()
