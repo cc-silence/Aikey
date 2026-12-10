@@ -16,6 +16,10 @@ public:
     explicit RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                         QWidget *parent = nullptr);
 
+signals:
+    // 没装模型时提示行里的“打开模型管理”按钮点的：主窗口接住开弹窗。
+    void openModelManagerRequested();
+
 protected:
     // R13-1：同 SelectPage，每次切回按当前工程刷新关键帧上限和提示。
     void showEvent(QShowEvent *event) override;
@@ -29,14 +33,22 @@ private slots:
     // B-L3：精修页以前没有进度指示，ViTMatte 一帧要跑几秒到几十秒，
     // 界面只有一行“正在精修这帧…”干等。接桥的 taskProgress 事件更新进度条。
     void onBridgeEvent(const QString &name, const QJsonObject &data);
+    void onViewChanged(int index);
+    void onTimelineFrameChanged(int frame);
 
 private:
     void setBusy(bool busy);
     void loadParams();
     void saveParams();
     void refreshModels();
+    // 按关键帧换查看器：A 是那帧的原片，B 是那帧的 alpha（精修版优先）。
+    void updateViewerForFrame();
     MatteboxBridgeClient *m_bridge = nullptr;
     MatteBoxProjectPtr m_project;
+    // 界面重设计：中间大画面（默认 A/B 擦除）+ 底部时间轴 + 右边卡片。
+    PageShared::CompareViewer *m_viewer = nullptr;
+    PageShared::TimelineBar *m_timeline = nullptr;
+    QWidget *m_modelHint = nullptr;  // 没装模型时的提示行（不是模型条目）
     QSpinBox *m_frameSpin = nullptr;
     QComboBox *m_modelCombo = nullptr;
     QDoubleSpinBox *m_threshold = nullptr;

@@ -24,6 +24,7 @@ protected:
 private slots:
     void onChooseClicked();
     void onBridgeRequestFinished(int id, bool ok, const QJsonObject &payload);
+    void onTimelineFrameChanged(int frame);
 
 private:
     void setBusy(bool busy);
@@ -36,7 +37,9 @@ private:
     void showImportedVideo();
     MatteboxBridgeClient *m_bridge = nullptr;
     MatteBoxProjectPtr m_project;
-    PreviewLabel *m_preview = nullptr;
+    // 界面重设计：中间大画面（默认 A/B 擦除，B 是导入的第一帧）+ 底部时间轴 + 右边卡片。
+    PageShared::CompareViewer *m_preview = nullptr;
+    PageShared::TimelineBar *m_timeline = nullptr;
     MarkdownView *m_infoView = nullptr;
     QComboBox *m_proxyCombo = nullptr;
     QSpinBox *m_startFrame = nullptr;

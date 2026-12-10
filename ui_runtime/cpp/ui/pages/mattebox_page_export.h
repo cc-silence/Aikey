@@ -22,14 +22,21 @@ private slots:
     void onExportClicked();
     void onOpenFolderClicked();
     void onBridgeRequestFinished(int id, bool ok, const QJsonObject &payload);
+    void onViewChanged(int index);
+    void onTimelineFrameChanged(int frame);
 
 private:
     void setBusy(bool busy);
     void loadParams();
     void saveParams();
     void refreshCompressions();
+    // 按视图换 B 显示的图片：前景/alpha 序列取当前帧。
+    void updateResultPreview();
     MatteboxBridgeClient *m_bridge = nullptr;
     MatteBoxProjectPtr m_project;
+    // 界面重设计：中间大画面（默认 A/B 擦除）+ 底部时间轴 + 右边卡片。
+    PageShared::CompareViewer *m_viewer = nullptr;
+    PageShared::TimelineBar *m_timeline = nullptr;
     QComboBox *m_formatCombo = nullptr;
     QComboBox *m_bitDepthCombo = nullptr;
     QComboBox *m_compressionCombo = nullptr;

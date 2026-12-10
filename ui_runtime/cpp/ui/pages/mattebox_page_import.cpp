@@ -19,6 +19,7 @@
 #include <QKeySequence>
 #include <QMimeData>
 #include <QList>
+#include <QScrollArea>
 #include <QShortcut>
 #include <QSpinBox>
 #include <QUrl>
@@ -29,7 +30,7 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                        QWidget *parent)
     : QWidget(parent), m_bridge(bridge), m_project(project) {
     setAcceptDrops(true);
-    auto *layout = new QVBoxLayout(this);
+    // 控件先建好，布局在文件后面（mainLayout 那块）再排。
     // 状态 label 要先建：任务栏（停止 + 导出日志）要往它上面写字。
     m_statusLabel = new QLabel(tr("就绪"), this);
     auto *toolbar = new QHBoxLayout();
@@ -41,7 +42,7 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     toolbar->addWidget(new MatteTaskBar(m_bridge, QStringLiteral("import"),
                                         m_statusLabel, this));
     toolbar->addStretch();
-    m_preview = new PreviewLabel(this);
+    m_preview = new PageShared::CompareViewer(this);
     m_preview->setToolTip(tr("第一帧预览。粗选页在这里打点。"));
     m_infoView = new MarkdownView(this);
     m_infoView->setMarkdownText(tr("还没有导入视频。\n\n把视频拖进来，或点左上“选择视频”。"));
@@ -56,22 +57,54 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_endFrame->setSpecialValueText(tr("到结尾"));
     m_endFrame->setValue(-1);
     m_endFrame->setToolTip(tr("结束帧：只处理到这帧为止。-1（到结尾）= 整段都处理。超过 10 秒先切段。"));
-    layout->addLayout(toolbar);
-    layout->addWidget(m_preview, 1);
-    layout->addLayout(PageShared::labeledRow(tr("代理模式"), m_proxyCombo,
+    // 界面重设计：中间大画面 + 底部时间轴，右边卡片放导入参数，信息区在画面下面。
+    auto *mainLayout = new QHBoxLayout(this);
+    mainLayout->setContentsMargins(8, 8, 8, 8);
+    mainLayout->setSpacing(8);
+    auto *centre = new QVBoxLayout();
+    centre->setSpacing(6);
+    centre->addLayout(toolbar);
+    centre->addWidget(m_preview, 1);
+    m_timeline = new PageShared::TimelineBar(this);
+    centre->addWidget(m_timeline);
+    centre->addWidget(m_infoView);
+    centre->addWidget(m_statusLabel);
+
+    auto *right = new QVBoxLayout();
+    right->setSpacing(8);
+    QVBoxLayout *videoCard = nullptr;
+    auto *videoCardBox = PageShared::makeParamCard(tr("视频"), this, &videoCard);
+    videoCard->addWidget(new QLabel(tr("把视频拖进来，或点上面“选择视频”。\n"
+                                       "支持 MP4 / MOV / AVI / MKV。"), this));
+    right->addWidget(videoCardBox);
+    QVBoxLayout *proxyCard = nullptr;
+    auto *proxyCardBox = PageShared::makeParamCard(tr("代理与范围"), this, &proxyCard);
+    proxyCard->addLayout(PageShared::labeledRow(tr("代理模式"), m_proxyCombo,
                                  tr("代理模式：4K 先用 1/2 或 1/4 预览，导出再用原片。")));
-    auto *rangeRow = new QHBoxLayout();
-    rangeRow->addWidget(new QLabel(tr("帧范围")));
-    rangeRow->addWidget(m_startFrame);
-    rangeRow->addWidget(new QLabel(tr("到")));
-    rangeRow->addWidget(m_endFrame);
-    rangeRow->addStretch();
-    layout->addLayout(rangeRow);
-    layout->addWidget(m_infoView, 1);
-    layout->addWidget(m_statusLabel);
+    // 帧范围拆成两行（开始帧 / 结束帧），一行放两个大数字框在 280
+    // 像素卡片里会溢出到卡片外面（截图里“到结尾”被窗口边裁掉）。
+    proxyCard->addLayout(PageShared::labeledRow(tr("开始帧"), m_startFrame,
+                                 tr("开始帧：只处理从这帧开始的范围。")));
+    proxyCard->addLayout(PageShared::labeledRow(tr("结束帧"), m_endFrame,
+                                 tr("结束帧：只处理到这帧为止。-1（到结尾）= 整段都处理。超过 10 秒先切段。")));
+    right->addWidget(proxyCardBox);
+    right->addStretch();
+
+    auto *rightScroll = new QScrollArea(this);
+    rightScroll->setFrameShape(QFrame::NoFrame);
+    rightScroll->setWidgetResizable(true);
+    rightScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto *rightBody = new QWidget(this);
+    rightBody->setLayout(right);
+    rightScroll->setWidget(rightBody);
+    rightScroll->setFixedWidth(280);
+    mainLayout->addLayout(centre, 3);
+    mainLayout->addWidget(rightScroll);
 
     connect(m_chooseButton, &ActionButton::clicked, this,
             &ImportPage::onChooseClicked);
+    connect(m_timeline, &PageShared::TimelineBar::frameChanged, this,
+            &ImportPage::onTimelineFrameChanged);
     connect(m_bridge, &MatteboxBridgeClient::requestFinished, this,
             &ImportPage::onBridgeRequestFinished);
     auto *shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+O")), this);
@@ -90,6 +123,21 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
             this, &ImportPage::saveParams);
     connect(m_endFrame, QOverload<int>::of(&QSpinBox::valueChanged),
             this, &ImportPage::saveParams);
+}
+
+void ImportPage::onTimelineFrameChanged(int frame) {
+    if (m_project->frameDir.isEmpty()) {
+        return;
+    }
+    QString name = QStringLiteral("frame_%04d.png");
+    name.replace(QStringLiteral("%04d"),
+                 QStringLiteral("%1").arg(frame, 4, 10, QLatin1Char('0')));
+    const QPixmap pix(QDir(m_project->frameDir).filePath(name));
+    if (!pix.isNull()) {
+        m_preview->setPreviewPixmap(pix.scaled(960, 540, Qt::KeepAspectRatio,
+                                               Qt::SmoothTransformation));
+        m_preview->setImageSize(pix.size());
+    }
 }
 
 void ImportPage::loadParams() {
@@ -270,6 +318,7 @@ void ImportPage::showImportedVideo() {
             m_preview->setImageSize(QSize(m_project->width, m_project->height));
         }
     }
+    m_timeline->setFrames(m_project->frames, m_project->frameDir, m_project->fps);
     const double duration = m_project->duration;
     const QString durationText = duration > 0
         ? QString::number(duration, 'f', 1) + QStringLiteral(" 秒")

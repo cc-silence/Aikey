@@ -16,6 +16,10 @@ public:
     explicit SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                         QWidget *parent = nullptr);
 
+signals:
+    // 没装模型时提示行里的“打开模型管理”按钮点的：主窗口接住开弹窗。
+    void openModelManagerRequested();
+
 protected:
     // R13-1：每次切回这页，按当前工程把打点帧的上限和提示刷新一遍——
     // 换了视频/截了范围之后，旧的上限和提示都是错的。
@@ -29,6 +33,9 @@ private slots:
     void onResetClicked();
     void onFrameChanged(int frame);
     void onBridgeRequestFinished(int id, bool ok, const QJsonObject &payload);
+    void onTimelineFrameChanged(int frame);
+    // 视图切换：0 看原片，1/2/3 看跟踪出的 mask（没跑出 mask 时提示，别画假图）。
+    void onViewChanged(int index);
 
 private:
     void setBusy(bool busy);
@@ -39,7 +46,11 @@ private:
     void refreshModels();
     MatteboxBridgeClient *m_bridge = nullptr;
     MatteBoxProjectPtr m_project;
-    PreviewLabel *m_preview = nullptr;
+    // 界面重设计：打点画布换成 CompareViewer（单窗口看原片打点，
+    // 视图切到“遮罩”能看跟踪出的 mask；A/B 擦除在抠像/精修页）。
+    PageShared::CompareViewer *m_preview = nullptr;
+    PageShared::TimelineBar *m_timeline = nullptr;
+    QWidget *m_modelHint = nullptr;  // 没装模型时的提示行（不是模型条目）
     QComboBox *m_modelCombo = nullptr;
     QListWidget *m_pointsList = nullptr;
     QSpinBox *m_frameSpin = nullptr;  // 打点帧：跟丢了在丢的那帧补点

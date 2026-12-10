@@ -60,6 +60,8 @@ class ActionButton;
 class MarkdownView;
 class QAction;
 class QMouseEvent;
+class QTimer;
+#include <QGroupBox>
 
 // 跨页共享的工程状态：主窗口持有，5 个页共用一个指针。
 // 视频、mask、前景/alpha 序列的路径都在这里，页之间不互相传参。
@@ -135,5 +137,94 @@ QHBoxLayout *labeledRow(const QString &label, QWidget *control,
                         const QString &tooltip = QString());
 QString bridgeErrorText(const QJsonObject &error);
 void sendWithRetry(QWidget *owner, const std::function<int()> &trySend);
+
+// ------------------------------------------------------------------ 界面重设计
+// （CC 2026-12-10 晚上批准）：画面最大、参数进卡片、A/B 擦除是默认查看方式。
+//
+// - makeParamCard：右边参数面板的一张卡（一个功能一张卡，标题栏 +
+//   圆角边框，卡和卡之间留空；标题前的勾可以收起/展开卡身）。
+//   contentOut 是卡身里的布局，参数行往它里面加。
+// - fillInstalledModels：模型下拉只列已下载的模型（CC 2026-12-10 确认）。
+//   supported==false 或 installed==false 的一律不列；一个都没装返回 0，
+//   页面要显示“未安装模型，去模型管理下载”的提示（makeModelHint），
+//   而不是把未下载的模型列出来当可选条目。
+// - makeModelHint：没装模型时的提示行（文字 + “打开模型管理”按钮，
+//   按钮不是模型条目，点它发信号让主窗口打开模型管理弹窗）。
+// - CompareViewer：中间的大画面，默认 A/B 擦除（Nuke 那种：单窗口，
+//   左边 A 原片、右边 B 结果，中间一条竖线，拖竖线左右擦着对比）。
+//   上面有模式切换：单窗口 / 双窗口 / A/B对比 / 擦除；
+//   还有视图切换：原片 / 前景 / Alpha / 合成（点哪个，B 就显示哪个，
+//   没跑出结果时 B 显示“还没有结果”而不是假图）。
+//   双窗口是 Fusion 那种：左右两个 Viewer，1·A 原片、2·B 结果，同一帧同步。
+//   粗选页打点用：setClickable(true) 后，左键前景点、右键背景点，
+//   和原来 PreviewLabel 的用法一样（setPreviewPixmap / setPoints /
+//   pointClicked 信号都保留，粗选页不用改打点逻辑）。
+// - TimelineBar：底部细时间轴：播放/暂停 + 滑杆 + 帧号（如 000123 / 1800）
+//   + 一排帧缩略图。拖滑杆切帧时发 frameChanged，页面按帧号换预览图。
+QGroupBox *makeParamCard(const QString &title, QWidget *parent,
+                         QVBoxLayout **contentOut);
+int fillInstalledModels(QComboBox *combo, const QJsonArray &models,
+                        const QString &module, const QString &savedId);
+QWidget *makeModelHint(QWidget *parent, ActionButton **buttonOut);
+
+class CompareViewer final : public QWidget {
+    Q_OBJECT
+public:
+    // 0 单窗口：只看 B（没结果时看 A）；1 双窗口：左右两个 Viewer；
+    // 2 A/B对比：单窗口擦除，竖线在中间；3 擦除：单窗口擦除，
+    // 鼠标在图上按住拖动也能推竖线（A/B对比只拖竖线手柄）。
+    enum Mode { Single = 0, Dual = 1, WipeCompare = 2, WipeErase = 3 };
+    explicit CompareViewer(QWidget *parent = nullptr);
+    void setSourceImage(const QPixmap &pix);  // A：原片
+    void setResultImage(const QPixmap &pix, const QString &label);  // B：结果
+    void setPreviewPixmap(const QPixmap &pix);  // 同 setSourceImage（粗选/导入页旧用法）
+    void setImageSize(const QSize &size);       // 打点换算用的原图尺寸
+    void setPoints(const QList<QPoint> &fg, const QList<QPoint> &bg);
+    void setClickable(bool clickable);
+    void setMode(int mode);
+    int mode() const { return m_mode; }
+    void setViewMode(int index);  // 0 原片 / 1 前景 / 2 Alpha / 3 合成
+    int viewMode() const { return m_view; }
+    void setFrameText(const QString &text);
+signals:
+    void viewChanged(int index);
+    void modeChanged(int mode);
+    void pointClicked(const QPoint &pos, bool foreground);
+
+private:
+    class Canvas;
+    Canvas *m_canvas = nullptr;
+    int m_mode = WipeCompare;  // 默认就是 A/B 擦除（CC 2026-12-10 确认）
+    int m_view = 0;
+};
+
+class TimelineBar final : public QWidget {
+    Q_OBJECT
+public:
+    explicit TimelineBar(QWidget *parent = nullptr);
+    // totalFrames：总帧数；frameDir：帧文件夹（有就取缩略图，没有就只显示帧号）。
+    void setFrames(int totalFrames, const QString &frameDir, double fps);
+    void setFrame(int frame);
+    int frame() const { return m_frame; }
+signals:
+    void frameChanged(int frame);
+
+private slots:
+    void onPlayToggled();
+    void onSliderChanged(int value);
+    void onTick();
+
+private:
+    QSlider *m_slider = nullptr;
+    QLabel *m_frameLabel = nullptr;
+    ActionButton *m_playButton = nullptr;
+    QAction *m_playAction = nullptr;
+    QWidget *m_thumbs = nullptr;
+    QTimer *m_timer = nullptr;
+    int m_frame = 0;
+    int m_total = 0;
+    double m_fps = 25.0;
+    bool m_playing = false;
+};
 
 }  // namespace PageShared

@@ -15,6 +15,7 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QPixmap>
+#include <QScrollArea>
 #include <QShowEvent>
 #include <QKeySequence>
 #include <QList>
@@ -27,8 +28,9 @@
 SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                        QWidget *parent)
     : QWidget(parent), m_bridge(bridge), m_project(project) {
-    auto *layout = new QVBoxLayout(this);
-    m_preview = new PreviewLabel(this);
+    // 控件先建好，布局在文件后面（mainLayout 那块）再排。
+    m_preview = new PageShared::CompareViewer(this);
+    m_preview->setClickable(true);  // 左键前景点（绿），右键背景点（红）
     m_preview->setToolTip(tr("左键前景点（绿），右键背景点（红）。跟丢了在丢的那帧补点。"));
     m_modelCombo = new QComboBox(this);
     m_modelCombo->setToolTip(tr("模型：SAM2 各档。默认 base_plus（平衡，5060 Ti 推荐）。"));
@@ -84,47 +86,103 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                                         m_statusLabel, this));
     toolbar->addStretch();
 
-    layout->addWidget(m_preview, 1);
-    layout->addLayout(PageShared::labeledRow(tr("模型"), m_modelCombo,
+    // 界面重设计：中间大画面打点 + 底部时间轴，右边卡片放参数。
+    // 打点画布是 CompareViewer（单窗口看原片打点；上面视图切到
+    // “前景/Alpha/合成”时看跟踪出的 mask，见 onViewChanged）。
+    auto *mainLayout = new QHBoxLayout(this);
+    mainLayout->setContentsMargins(8, 8, 8, 8);
+    mainLayout->setSpacing(8);
+    auto *centre = new QVBoxLayout();
+    centre->setSpacing(6);
+    centre->addLayout(toolbar);
+    centre->addWidget(m_preview, 1);
+    m_timeline = new PageShared::TimelineBar(this);
+    centre->addWidget(m_timeline);
+    centre->addWidget(m_statusLabel);
+
+    auto *right = new QVBoxLayout();
+    right->setSpacing(8);
+    QVBoxLayout *modelCard = nullptr;
+    auto *modelCardBox = PageShared::makeParamCard(tr("模型"), this, &modelCard);
+    modelCard->addLayout(PageShared::labeledRow(tr("模型"), m_modelCombo,
                                  tr("模型：SAM2 各档。默认 base_plus（平衡，5060 Ti 推荐）。")));
-    layout->addLayout(PageShared::labeledRow(tr("打点帧"), m_frameSpin,
+    ActionButton *hintButton = nullptr;
+    m_modelHint = PageShared::makeModelHint(this, &hintButton);
+    connect(hintButton, &ActionButton::clicked, this,
+            [this] { emit openModelManagerRequested(); });
+    modelCard->addWidget(m_modelHint);
+    right->addWidget(modelCardBox);
+
+    QVBoxLayout *pointCard = nullptr;
+    auto *pointCardBox = PageShared::makeParamCard(tr("打点 / 框选"), this, &pointCard);
+    pointCard->addLayout(PageShared::labeledRow(tr("打点帧"), m_frameSpin,
                                  tr("打点帧：第几帧有问题就在第几帧补点。改了它预览会切到那帧。")));
-    layout->addWidget(m_pointsList);
+    pointCard->addWidget(m_pointsList);
+    // 点坐标、框选都拆行：原来一行塞 2 个数字框 + 2 个按钮 / 4 个数字框，
+    // 280 像素卡片根本放不下，截图里后面的框被窗口边裁掉。数字框定宽
+    // 72（像素坐标 4 位数 + 上下箭头够用了）。
+    for (auto *spin : {m_pointX, m_pointY, m_boxX1, m_boxY1, m_boxX2, m_boxY2}) {
+        spin->setFixedWidth(72);
+    }
     auto *pointRow = new QHBoxLayout();
-    pointRow->addWidget(new QLabel(tr("点坐标")));
+    pointRow->addWidget(new QLabel(tr("点坐标 X")));
     pointRow->addWidget(m_pointX);
+    pointRow->addWidget(new QLabel(tr("Y")));
     pointRow->addWidget(m_pointY);
+    pointRow->addStretch();
+    pointCard->addLayout(pointRow);
+    auto *pointBtnRow = new QHBoxLayout();
     auto *addPointButton = PageShared::makeButton(nullptr, tr("加前景点"),
                                       tr("按上面坐标加一个前景点。"), true, this);
-    pointRow->addWidget(addPointButton);
+    pointBtnRow->addWidget(addPointButton);
     auto *clearButton = PageShared::makeButton(nullptr, tr("清空点"),
                                    tr("清空已打的点和框。"), true, this);
-    pointRow->addWidget(clearButton);
-    pointRow->addStretch();
-    layout->addLayout(pointRow);
-    auto *boxRow = new QHBoxLayout();
-    boxRow->addWidget(new QLabel(tr("框选（x1 y1 x2 y2）")));
-    boxRow->addWidget(m_boxX1);
-    boxRow->addWidget(m_boxY1);
-    boxRow->addWidget(m_boxX2);
-    boxRow->addWidget(m_boxY2);
-    boxRow->addStretch();
-    layout->addLayout(boxRow);
-    layout->addLayout(PageShared::labeledRow(tr("mask 阈值（threshold）"), m_threshold,
+    pointBtnRow->addWidget(clearButton);
+    pointBtnRow->addStretch();
+    pointCard->addLayout(pointBtnRow);
+    auto *boxRow1 = new QHBoxLayout();
+    boxRow1->addWidget(new QLabel(tr("框选 x1")));
+    boxRow1->addWidget(m_boxX1);
+    boxRow1->addWidget(new QLabel(tr("y1")));
+    boxRow1->addWidget(m_boxY1);
+    boxRow1->addStretch();
+    pointCard->addLayout(boxRow1);
+    auto *boxRow2 = new QHBoxLayout();
+    boxRow2->addWidget(new QLabel(tr("x2")));
+    boxRow2->addWidget(m_boxX2);
+    boxRow2->addWidget(new QLabel(tr("y2")));
+    boxRow2->addWidget(m_boxY2);
+    boxRow2->addStretch();
+    pointCard->addLayout(boxRow2);
+    right->addWidget(pointCardBox);
+
+    QVBoxLayout *paramCard = nullptr;
+    auto *paramCardBox = PageShared::makeParamCard(tr("跟踪参数"), this, &paramCard);
+    paramCard->addLayout(PageShared::labeledRow(tr("mask 阈值"), m_threshold,
                                  tr("mask 阈值（threshold）：SAM2 logits 大于它才算前景。默认 0.0；mask 太胖调高。范围 -10 到 10。")));
-    auto *checkRow = new QHBoxLayout();
-    checkRow->addWidget(m_fillHole);
-    checkRow->addWidget(m_nonOverlap);
-    checkRow->addStretch();
-    layout->addLayout(checkRow);
-    layout->addLayout(PageShared::labeledRow(tr("跟踪方向"), m_directionCombo,
+    // 两个复选框各占一行：并排时“多目标不重叠（non_overlap_masks）”
+    // 太长，280 像素卡片放不下，截图里只剩“多目”几个字。
+    paramCard->addWidget(m_fillHole);
+    paramCard->addWidget(m_nonOverlap);
+    paramCard->addLayout(PageShared::labeledRow(tr("跟踪方向"), m_directionCombo,
                                  tr("跟踪方向：本版打点帧向前后都传（双向）。方向选择是 Phase 2 的事，先置灰。")));
-    layout->addLayout(toolbar);
-    layout->addWidget(m_statusLabel);
+    right->addWidget(paramCardBox);
+    right->addStretch();
+
+    auto *rightScroll = new QScrollArea(this);
+    rightScroll->setFrameShape(QFrame::NoFrame);
+    rightScroll->setWidgetResizable(true);
+    rightScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto *rightBody = new QWidget(this);
+    rightBody->setLayout(right);
+    rightScroll->setWidget(rightBody);
+    rightScroll->setFixedWidth(280);
+    mainLayout->addLayout(centre, 3);
+    mainLayout->addWidget(rightScroll);
 
     connect(m_frameSpin, QOverload<int>::of(&QSpinBox::valueChanged),
             this, &SelectPage::onFrameChanged);
-    connect(m_preview, &PreviewLabel::pointClicked, this,
+    connect(m_preview, &PageShared::CompareViewer::pointClicked, this,
             &SelectPage::onPointClicked);
     connect(addPointButton, &ActionButton::clicked, this,
             &SelectPage::onAddPointClicked);
@@ -136,6 +194,10 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
             &SelectPage::onResetClicked);
     connect(m_bridge, &MatteboxBridgeClient::requestFinished, this,
             &SelectPage::onBridgeRequestFinished);
+    connect(m_preview, &PageShared::CompareViewer::viewChanged, this,
+            &SelectPage::onViewChanged);
+    connect(m_timeline, &PageShared::TimelineBar::frameChanged, this,
+            &SelectPage::onTimelineFrameChanged);
     auto *shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+R")), this);
     connect(shortcut, &QShortcut::activated, this, &SelectPage::onTrackClicked);
     loadParams();
@@ -159,6 +221,10 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
         connect(box, QOverload<int>::of(&QSpinBox::valueChanged),
                 this, &SelectPage::saveParams);
     }
+    m_timeline->setFrames(m_project->frames, m_project->frameDir, m_project->fps);
+    // 粗选页打点用单窗口看原片（A/B 擦除是抠像/精修页的默认；
+    // 粗选页上面视图切到 mask 时 onViewChanged 会自己切回擦除）。
+    m_preview->setMode(PageShared::CompareViewer::Single);
     refreshModels();
     if (!m_project->firstFramePath.isEmpty()) {
         const QPixmap pix(m_project->firstFramePath);
@@ -279,14 +345,52 @@ void SelectPage::showEvent(QShowEvent *event) {
     m_frameSpin->setToolTip(tip);
 }
 
+void SelectPage::onTimelineFrameChanged(int frame) {
+    m_frameSpin->setValue(frame);
+    onFrameChanged(frame);
+}
+
+void SelectPage::onViewChanged(int index) {
+    if (index == 0) {
+        // 回到原片：B 清掉，只看单窗口原片打点。
+        m_preview->setResultImage(QPixmap(), tr("原片"));
+        m_preview->setMode(PageShared::CompareViewer::Single);
+        onFrameChanged(m_frameSpin->value());
+        return;
+    }
+    // 视图切到前景/Alpha/合成：看跟踪出的 mask。没跑出 mask 时
+    // 状态栏明说，别画一张假 mask。
+    if (m_project->maskPath.isEmpty()) {
+        m_statusLabel->setText(tr("还没有 mask：先点“开始跟踪”"));
+        return;
+    }
+    const int frame = m_frameSpin->value();
+    QString name = QStringLiteral("mask_%04d.png");
+    name.replace(QStringLiteral("%04d"),
+                 QStringLiteral("%1").arg(frame, 4, 10, QLatin1Char('0')));
+    const QString path = QDir(QFileInfo(m_project->maskPath).absolutePath())
+                             .filePath(name);
+    const QPixmap pix(path);
+    if (pix.isNull()) {
+        m_statusLabel->setText(tr("第 %1 帧还没有 mask").arg(frame));
+        return;
+    }
+    m_preview->setResultImage(pix.scaled(960, 540, Qt::KeepAspectRatio,
+                                         Qt::SmoothTransformation),
+                              tr("mask"));
+    m_preview->setMode(PageShared::CompareViewer::WipeCompare);
+}
+
 void SelectPage::onFrameChanged(int frame) {
     // 打点帧变了，预览切到那帧（帧文件夹里 frame_%04d.png）。
     // 以前没有帧选择器，所有点都只能打在第 0 帧。
     if (m_project->frameDir.isEmpty()) {
         return;
     }
-    const QString path = QDir(m_project->frameDir)
-                             .filePath(QStringLiteral("frame_%04d.png").arg(frame));
+    QString name = QStringLiteral("frame_%04d.png");
+    name.replace(QStringLiteral("%04d"),
+                 QStringLiteral("%1").arg(frame, 4, 10, QLatin1Char('0')));
+    const QString path = QDir(m_project->frameDir).filePath(name);
     const QPixmap pix(path);
     if (!pix.isNull()) {
         m_preview->setPreviewPixmap(pix.scaled(960, 540, Qt::KeepAspectRatio,
@@ -470,30 +574,13 @@ void SelectPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
             const QJsonArray models = payload.value(QStringLiteral("models")).toArray();
             const QString saved = PageShared::settingsValue("mattebox/sam/model",
                                                 "sam2.1_hiera_base_plus").toString();
-            for (const QJsonValue &v : models) {
-                const QJsonObject m = v.toObject();
-                if (m.value(QStringLiteral("module")).toString() != QStringLiteral("sam2")) {
-                    continue;
-                }
-                // B19：EfficientTAM / SAM3 在 Phase 1 的 SAM2 runner 里
-                // 跑不了，别放进下拉让用户下完才报错。
-                if (!m.value(QStringLiteral("supported")).toBool(true)) {
-                    continue;
-                }
-                const QString label = QStringLiteral("%1（%2）%3")
-                                          .arg(m.value(QStringLiteral("name")).toString(),
-                                               m.value(QStringLiteral("remark")).toString(),
-                                               m.value(QStringLiteral("installed")).toBool()
-                                                   ? QString()
-                                                   : tr("（未下载）"));
-                m_modelCombo->addItem(label, m.value(QStringLiteral("id")).toString());
-                if (m.value(QStringLiteral("id")).toString() == saved) {
-                    m_modelCombo->setCurrentIndex(m_modelCombo->count() - 1);
-                }
-            }
-            if (m_modelCombo->count() == 0) {
-                m_modelCombo->addItem(tr("没有可用模型（桥没回模型列表）"), QString());
-            }
+            // CC 2026-12-10 确认：下拉只列已下载的模型。一个都没装时
+            // 显示提示行（不是模型条目），“开始跟踪”也禁用，别让用户
+            // 选个“（未下载）”的条目再报错。
+            const int installedCount = PageShared::fillInstalledModels(
+                m_modelCombo, models, QStringLiteral("sam2"), saved);
+            m_modelHint->setVisible(installedCount == 0);
+            m_trackButton->setEnabled(installedCount > 0);
         }
         return;
     }

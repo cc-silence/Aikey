@@ -16,11 +16,17 @@ public:
     explicit MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                        QWidget *parent = nullptr);
 
+signals:
+    // 没装模型时提示行里的“打开模型管理”按钮点的：主窗口接住开弹窗。
+    void openModelManagerRequested();
+
 private slots:
     void onPresetChanged(int index);
     void onMatteClicked();
     void onBridgeRequestFinished(int id, bool ok, const QJsonObject &payload);
     void onBridgeEvent(const QString &name, const QJsonObject &data);
+    void onViewChanged(int index);
+    void onTimelineFrameChanged(int frame);
 
 private:
     void setBusy(bool busy);
@@ -29,6 +35,9 @@ private:
     void refreshModels();
     void loadPresets();
     void applyPreset(const QJsonObject &preset);
+    // 按视图（原片/前景/Alpha/合成）换 B 显示的图片：从工程里的
+    // 前景/alpha 序列取当前帧；没跑出结果时 B 留空，查看器显示“还没有结果”。
+    void updateResultPreview();
     MatteboxBridgeClient *m_bridge = nullptr;
     MatteBoxProjectPtr m_project;
     QComboBox *m_presetCombo = nullptr;
@@ -47,6 +56,10 @@ private:
     QSpinBox *m_deflicker = nullptr;
     QComboBox *m_previewCombo = nullptr;
     ActionButton *m_matteButton = nullptr;
+    // 界面重设计：中间大画面（默认 A/B 擦除）+ 底部时间轴 + 右边卡片。
+    PageShared::CompareViewer *m_viewer = nullptr;
+    PageShared::TimelineBar *m_timeline = nullptr;
+    QWidget *m_modelHint = nullptr;  // 没装模型时的提示行（不是模型条目）
     // 停止 + 导出日志在工具栏的 MatteTaskBar 里（mattebox_task_bar.h），
     // 不是这里的取消按钮：以前的 m_cancelButton 是置灰的 Phase 2 占位，
     // CC 2026-12-10 决定加真实停止按钮后由 MatteTaskBar 接替。

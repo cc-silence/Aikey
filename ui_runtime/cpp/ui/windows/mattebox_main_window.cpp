@@ -7,6 +7,7 @@
 #include "../controls/color_palette_popup.h"
 #include "../controls/navigation_splitter.h"
 #include "../controls/side_navigation.h"
+#include "../controls/title_menu_bar.h"
 #include "../controls/title_status.h"
 #include "../pages/files_page.h"
 #include "../pages/mattebox_pages.h"
@@ -51,11 +52,11 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge, QWidget *pa
     }
 
     m_navigation = new SideNavigation(shell);
-    m_navigation->setCollapsed(true);
+    m_navigation->setCollapsed(true);  // 瘦导航：图标 + 小字，约 56 像素宽
+    m_navigation->hideSettingsButton();  // 模型管理不在左导航里，改从顶部菜单栏开
 
-    setMinimumSize(640 + shadowInset() * 2, 278 + shadowInset() * 2);
-    setInitialSize(QSize(989, Theme::dp(604) + titleBar()->height() +
-                                  shadowInset() * 2));
+    setMinimumSize(1100, 620);
+    setInitialSize(QSize(1560, 920));
 
     m_viewport = new QScrollArea(shell);
     m_viewport->setObjectName("pageViewport");
@@ -162,6 +163,50 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge, QWidget *pa
     connect(titleBar()->paletteButton, &QAbstractButton::clicked, palette,
             [this, palette] { palette->toggleNear(titleBar()->paletteButton); });
     titleBar()->addStatusWidget(new TitleStatus(titleBar()));
+
+    // 顶部菜单栏（CC 2026-12-10：留着，以后能用到；头像、问号、设置
+    // 那些没用的图标不留）。模板规矩：菜单走 TitleMenuBar + AppMenu，
+    // 不自己 new QMenuBar。没有对应功能的菜单项不造假按钮：
+    // “编辑”现在确实没有编辑操作，就放一条禁用的说明，别点出空菜单。
+    auto *menus = new TitleMenuBar(titleBar());
+    titleBar()->addCommandWidget(menus);
+    connect(menus, &TitleMenuBar::commandAdded, titleBar(),
+            &TitleBar::commandWidgetAdded);
+    const auto menuAction = [this](const char *id, const QString &label) {
+        auto *item = new QAction(label, this);
+        item->setObjectName(QString::fromLatin1(id));
+        return item;
+    };
+    auto *goImport = menuAction("goImport", tr("导入视频"));
+    auto *quitApp = menuAction("quitApp", tr("退出"));
+    auto *noEdit = menuAction("noEdit", tr("暂无编辑操作"));
+    noEdit->setEnabled(false);
+    auto *toggleNav = menuAction("toggleNavigation", tr("显示 / 隐藏左侧导航"));
+    auto *openModels = menuAction("openModelManager", tr("打开模型管理"));
+    auto *aboutApp = menuAction("aboutApp", tr("关于 MatteBox"));
+    menus->addMenu("file", tr("文件"), {goImport, quitApp});
+    menus->addMenu("edit", tr("编辑"), {noEdit});
+    menus->addMenu("view", tr("视图"), {toggleNav});
+    menus->addMenu("window", tr("窗口"), {openModels});
+    menus->addMenu("help", tr("帮助"), {aboutApp});
+    menus->addMenu("models", tr("模型管理"), {openModels});
+    connect(goImport, &QAction::triggered, this, [this] {
+        navigateToPage(SideNavigation::ImportPage);
+    });
+    connect(quitApp, &QAction::triggered, this, &QWidget::close);
+    connect(toggleNav, &QAction::triggered, m_splitter,
+            &NavigationSplitter::toggleNavigationVisible);
+    connect(openModels, &QAction::triggered, this,
+            &MatteBoxMainWindow::openModelManagerWindow);
+    connect(aboutApp, &QAction::triggered, this, [this] {
+        AppToast::show(this, tr("MatteBox：影视抠像，SAM2 粗选 → ViTMatte 精修 → "
+                                "MatAnyone 2 时间抠像，导出给 Resolve / Nuke / AE。"),
+                       AppToast::Level::Success);
+    });
+    connect(menus, &TitleMenuBar::windowMoveRequested, this,
+            &FramelessWindow::beginTitleCommandMove);
+    connect(menus, &TitleMenuBar::popupActiveChanged, titleBar(),
+            &TitleBar::setAuxiliaryHold);
 }
 
 void MatteBoxMainWindow::onTaskRunningChanged(bool running) {
@@ -240,15 +285,27 @@ void MatteBoxMainWindow::showPage(int page) {
         case SideNavigation::ImportPage:
             content = new ImportPage(m_bridge, m_project, m_viewport);
             break;
-        case SideNavigation::SelectPage:
-            content = new SelectPage(m_bridge, m_project, m_viewport);
+        case SideNavigation::SelectPage: {
+            auto *selectPage = new SelectPage(m_bridge, m_project, m_viewport);
+            connect(selectPage, &SelectPage::openModelManagerRequested, this,
+                    &MatteBoxMainWindow::openModelManagerWindow);
+            content = selectPage;
             break;
-        case SideNavigation::MattePage:
-            content = new MattePage(m_bridge, m_project, m_viewport);
+        }
+        case SideNavigation::MattePage: {
+            auto *mattePage = new MattePage(m_bridge, m_project, m_viewport);
+            connect(mattePage, &MattePage::openModelManagerRequested, this,
+                    &MatteBoxMainWindow::openModelManagerWindow);
+            content = mattePage;
             break;
-        case SideNavigation::RefinePage:
-            content = new RefinePage(m_bridge, m_project, m_viewport);
+        }
+        case SideNavigation::RefinePage: {
+            auto *refinePage = new RefinePage(m_bridge, m_project, m_viewport);
+            connect(refinePage, &RefinePage::openModelManagerRequested, this,
+                    &MatteBoxMainWindow::openModelManagerWindow);
+            content = refinePage;
             break;
+        }
         case SideNavigation::ExportPage:
             content = new ExportPage(m_bridge, m_project, m_viewport);
             break;
@@ -328,9 +385,13 @@ void MatteBoxMainWindow::onSettingsRequested() {
 void MatteBoxMainWindow::openModelManagerWindow() {
     // 模板规矩：独立窗口走 ChildWindowHost + layout factory，不另造窗口壳；
     // 激活复用已开窗口，关闭销毁内容。
+    // 弹窗要够宽：里面 4 张卡并排，每张最少 300 像素，加间距和边距
+    // 要约 1290 宽；默认 720×560 的话卡片会被裁掉一半，横向滚动条
+    // 也藏在下面看不见。
     ChildWindowHost::forOwner(this)->open(
         "model-manager", tr("模型管理"),
-        [this] { return buildModelManagerBody(m_bridge, this); });
+        [this] { return buildModelManagerBody(m_bridge, this); },
+        QSize(1290, 700), QSize(860, 480));
 }
 
 void MatteBoxMainWindow::showSavedState() {

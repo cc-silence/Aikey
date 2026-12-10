@@ -73,8 +73,16 @@ protected:
     // settings（设置按钮）。
     const QString icon=m_kind==Import?"folder":m_kind==Select?"people":m_kind==Matte?"eye":m_kind==Refine?"details":m_kind==Export?"share":m_kind==TemplateDemo?"folder":"settings";
     const bool lightGlyph=attention||((glass||(Theme::dark&&isChecked()))?Theme::relativeLuminance(foreground)>.5:Theme::dark);
-    {
-      const auto image=RasterIcons::symbol(icon,lightGlyph,qRound(iconSize*devicePixelRatioF()),foreground);
+    const auto image=RasterIcons::symbol(icon,lightGlyph,qRound(iconSize*devicePixelRatioF()),foreground);
+    if (image.isNull() && compact) {
+      // 图标资源缺失时的兜底（Linux 本机没有模板图标文件，Windows
+      // 构建从模板仓库复制图标后走下面那条正常路）：图标画不出来
+      // 就画两个字，导航不能是空白。图标在时这里不画，不改瘦导航
+      // 图标-only 的样子。
+      p.setFont(Theme::font(11, isChecked() ? QFont::DemiBold : QFont::Normal));
+      p.setPen(foreground);
+      p.drawText(rect(), Qt::AlignCenter, text().left(2));
+    } else {
       p.setRenderHint(QPainter::SmoothPixmapTransform);
       p.drawPixmap(QRectF(x,y,iconSize,iconSize),image,QRectF(image.rect()));
     }
@@ -179,6 +187,12 @@ void SideNavigation::setNavigationLocked(bool locked) {
   m_navigationLocked = locked;
   refreshPageStates();
 }
+void SideNavigation::hideSettingsButton() {
+  m_settingsHidden = true;
+  if (m_settingsButton) {
+    m_settingsButton->setVisible(false);
+  }
+}
 void SideNavigation::refreshPageStates() {
   // 锁住优先：锁住时 6 个页 + 设置按钮全部禁用，tooltip 统一写锁的理由。
   // 解开后按 m_available 恢复：缺模块的页禁用 + 缺模块的 tooltip，
@@ -210,6 +224,7 @@ void SideNavigation::refreshPageStates() {
   }
   if (m_settingsButton) {
     m_settingsButton->setEnabled(!m_navigationLocked);
+    m_settingsButton->setVisible(!m_settingsHidden);
     m_settingsButton->setToolTip(m_navigationLocked
         ? QString::fromUtf16(u"\u4efb\u52a1\u8fdb\u884c\u4e2d\uff0c\u70b9\u201c\u505c\u6b62\u201d"
                              u"\u505c\u6389\u5b83\u518d\u5207\u9875\uff0c\u6216\u7b49\u5b83\u8dd1\u5b8c\u3002")

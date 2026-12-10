@@ -18,6 +18,7 @@
 #include <QJsonArray>
 #include <QLabel>
 #include <QLineEdit>
+#include <QScrollArea>
 #include <QSlider>
 #include <QSpinBox>
 #include <QtMath>
@@ -28,7 +29,7 @@
 ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                        QWidget *parent)
     : QWidget(parent), m_bridge(bridge), m_project(project) {
-    auto *layout = new QVBoxLayout(this);
+    // 控件先建好，布局在文件后面（mainLayout 那块）再排。
     m_formatCombo = new QComboBox(this);
     m_formatCombo->addItem(tr("PNG 序列（前景 + alpha，Nuke / AE 通用）"),
                            QStringLiteral("png_sequence"));
@@ -61,7 +62,9 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_fgCheck->setChecked(true);
     m_alphaCheck = new QCheckBox(tr("alpha 序列"), this);
     m_alphaCheck->setChecked(true);
-    m_previewCheck = new QCheckBox(tr("合成预览视频（只看效果，不当正式输出）"), this);
+    // 标签只留中文：长标签在 280 像素卡片里会被裁掉，说明放 tooltip。
+    m_previewCheck = new QCheckBox(tr("合成预览视频"), this);
+    m_previewCheck->setToolTip(tr("合成预览视频：只看效果，不当正式输出。"));
     m_outputView = new MarkdownView(this);
     m_outputView->setMarkdownText(tr("还没导出。先跑完抠像，再选格式导出。\n\nNuke 建议用 PNG / EXR 序列，别用 MOV；Resolve / AE 可以直接拖 ProRes 4444。"));
     m_statusLabel = new QLabel(tr("就绪"), this);
@@ -77,35 +80,77 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                                         m_statusLabel, this));
     toolbar->addStretch();
 
-    layout->addLayout(PageShared::labeledRow(tr("导出格式"), m_formatCombo,
+    // 界面重设计：中间大画面（默认 A/B 擦除，A 原片、B 前景/Alpha）+ 底部时间轴，右边卡片。
+    auto *mainLayout = new QHBoxLayout(this);
+    mainLayout->setContentsMargins(8, 8, 8, 8);
+    mainLayout->setSpacing(8);
+    auto *centre = new QVBoxLayout();
+    centre->setSpacing(6);
+    centre->addLayout(toolbar);
+    m_viewer = new PageShared::CompareViewer(this);
+    centre->addWidget(m_viewer, 1);
+    m_timeline = new PageShared::TimelineBar(this);
+    centre->addWidget(m_timeline);
+    centre->addWidget(m_outputView);
+    centre->addWidget(m_statusLabel);
+
+    auto *right = new QVBoxLayout();
+    right->setSpacing(8);
+    QVBoxLayout *formatCard = nullptr;
+    auto *formatCardBox = PageShared::makeParamCard(tr("格式"), this, &formatCard);
+    formatCard->addLayout(PageShared::labeledRow(tr("导出格式"), m_formatCombo,
                                   tr("导出格式：PNG 序列最通用，EXR 给 Nuke，ProRes 4444 给 Resolve / AE。")));
-    layout->addLayout(PageShared::labeledRow(tr("EXR 位深"), m_bitDepthCombo,
+    formatCard->addLayout(PageShared::labeledRow(tr("EXR 位深"), m_bitDepthCombo,
                                   tr("位深：16f 是生产主力；32f 只有真需要全精度时才用。")));
-    layout->addLayout(PageShared::labeledRow(tr("EXR 压缩"), m_compressionCombo,
+    formatCard->addLayout(PageShared::labeledRow(tr("EXR 压缩"), m_compressionCombo,
                                   tr("EXR 压缩：默认 ZIP（无损，最常用）。有颗粒用 PIZ；要小文件看效果用 DWAA。")));
     auto *dwaRow = new QHBoxLayout();
     dwaRow->addWidget(m_dwaLabel);
     dwaRow->addWidget(m_dwaQuality, 1);
-    layout->addLayout(dwaRow);
+    formatCard->addLayout(dwaRow);
+    right->addWidget(formatCardBox);
+
+    QVBoxLayout *outCard = nullptr;
+    auto *outCardBox = PageShared::makeParamCard(tr("输出"), this, &outCard);
+    // 目录框允许缩到 60 像素宽；“选择…”按钮单独放一行：原来一行里
+    // 标签 + 目录框 + 按钮的最小宽度加起来超了 280 像素卡片，按钮
+    // 被挤到卡片外面看不见。
+    m_outDirEdit->setMinimumWidth(60);
     auto *dirRow = new QHBoxLayout();
     dirRow->addWidget(new QLabel(tr("输出目录")));
     dirRow->addWidget(m_outDirEdit, 1);
+    outCard->addLayout(dirRow);
     auto *chooseDirButton = PageShared::makeButton(nullptr, tr("选择…"), tr("选输出目录。"), true, this);
-    dirRow->addWidget(chooseDirButton);
-    layout->addLayout(dirRow);
-    layout->addLayout(PageShared::labeledRow(tr("文件名前缀"), m_prefixEdit,
+    auto *dirBtnRow = new QHBoxLayout();
+    dirBtnRow->addWidget(chooseDirButton);
+    dirBtnRow->addStretch();
+    outCard->addLayout(dirBtnRow);
+    outCard->addLayout(PageShared::labeledRow(tr("文件名前缀"), m_prefixEdit,
                                   tr("文件名前缀：如 clip_fg_0000.png。")));
-    layout->addLayout(PageShared::labeledRow(tr("帧率"), m_fpsSpin,
+    outCard->addLayout(PageShared::labeledRow(tr("帧率"), m_fpsSpin,
                                   tr("帧率：跟原片走；没读到原片帧率时默认 25。")));
-    auto *checkRow = new QHBoxLayout();
-    checkRow->addWidget(m_fgCheck);
-    checkRow->addWidget(m_alphaCheck);
-    checkRow->addWidget(m_previewCheck);
-    checkRow->addStretch();
-    layout->addLayout(checkRow);
-    layout->addLayout(toolbar);
-    layout->addWidget(m_outputView, 1);
-    layout->addWidget(m_statusLabel);
+    right->addWidget(outCardBox);
+
+    QVBoxLayout *contentCard = nullptr;
+    auto *contentCardBox = PageShared::makeParamCard(tr("导出内容"), this, &contentCard);
+    // 三个复选框各占一行：“合成预览视频（只看效果，不当正式输出）”
+    // 一个就占大半行，并排会被卡片裁掉。
+    contentCard->addWidget(m_fgCheck);
+    contentCard->addWidget(m_alphaCheck);
+    contentCard->addWidget(m_previewCheck);
+    right->addWidget(contentCardBox);
+    right->addStretch();
+
+    auto *rightScroll = new QScrollArea(this);
+    rightScroll->setFrameShape(QFrame::NoFrame);
+    rightScroll->setWidgetResizable(true);
+    rightScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto *rightBody = new QWidget(this);
+    rightBody->setLayout(right);
+    rightScroll->setWidget(rightBody);
+    rightScroll->setFixedWidth(280);
+    mainLayout->addLayout(centre, 3);
+    mainLayout->addWidget(rightScroll);
 
     connect(m_formatCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &ExportPage::onFormatChanged);
@@ -122,6 +167,10 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
             &ExportPage::onOpenFolderClicked);
     connect(m_bridge, &MatteboxBridgeClient::requestFinished, this,
             &ExportPage::onBridgeRequestFinished);
+    connect(m_viewer, &PageShared::CompareViewer::viewChanged, this,
+            &ExportPage::onViewChanged);
+    connect(m_timeline, &PageShared::TimelineBar::frameChanged, this,
+            &ExportPage::onTimelineFrameChanged);
     loadParams();
     // 参数改了就存：页面切换会销毁本页。
     connect(m_formatCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
@@ -141,6 +190,56 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     connect(m_previewCheck, &QCheckBox::toggled, this, &ExportPage::saveParams);
     refreshCompressions();
     onFormatChanged(m_formatCombo->currentIndex());
+    m_timeline->setFrames(m_project->frames, m_project->frameDir, m_project->fps);
+    updateResultPreview();
+}
+
+void ExportPage::onViewChanged(int index) {
+    Q_UNUSED(index)
+    updateResultPreview();
+}
+
+void ExportPage::onTimelineFrameChanged(int frame) {
+    Q_UNUSED(frame)
+    updateResultPreview();
+}
+
+void ExportPage::updateResultPreview() {
+    const int frame = m_timeline ? m_timeline->frame() : 0;
+    auto source = QPixmap();
+    if (!m_project->frameDir.isEmpty()) {
+        QString name = QStringLiteral("frame_%04d.png");
+        name.replace(QStringLiteral("%04d"),
+                     QStringLiteral("%1").arg(frame, 4, 10, QLatin1Char('0')));
+        source = QPixmap(QDir(m_project->frameDir).filePath(name));
+    }
+    if (source.isNull() && !m_project->firstFramePath.isEmpty()) {
+        source = QPixmap(m_project->firstFramePath);
+    }
+    if (!source.isNull()) {
+        m_viewer->setSourceImage(source.scaled(960, 540, Qt::KeepAspectRatio,
+                                               Qt::SmoothTransformation));
+        m_viewer->setImageSize(source.size());
+    }
+    auto patternPixmap = [frame](const QString &pattern) {
+        if (pattern.isEmpty() || !pattern.contains(QStringLiteral("%04d"))) {
+            return QPixmap();
+        }
+        QString path = pattern;
+        path.replace(QStringLiteral("%04d"),
+                     QStringLiteral("%1").arg(frame, 4, 10, QLatin1Char('0')));
+        return QPixmap(path);
+    };
+    const int view = m_viewer->viewMode();
+    if (view == 0) {
+        m_viewer->setResultImage(source, tr("原片"));
+    } else if (view == 1) {
+        m_viewer->setResultImage(patternPixmap(m_project->fgPattern), tr("前景"));
+    } else if (view == 2) {
+        m_viewer->setResultImage(patternPixmap(m_project->alphaPattern), tr("Alpha"));
+    } else {
+        m_viewer->setResultImage(patternPixmap(m_project->fgPattern), tr("合成"));
+    }
 }
 
 void ExportPage::loadParams() {

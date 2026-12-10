@@ -15,6 +15,7 @@
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QLabel>
+#include <QScrollArea>
 #include <QShowEvent>
 #include <QSpinBox>
 #include <QVBoxLayout>
@@ -23,7 +24,7 @@
 RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                        QWidget *parent)
     : QWidget(parent), m_bridge(bridge), m_project(project) {
-    auto *layout = new QVBoxLayout(this);
+    // 控件先建好，布局在文件后面（mainLayout 那块）再排。
     m_frameSpin = new QSpinBox(this);
     m_frameSpin->setRange(0, 1000000);
     m_frameSpin->setToolTip(tr("关键帧：第几帧有问题就修第几帧，不要全片跑。"));
@@ -76,41 +77,91 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                                         m_statusLabel, this));
     toolbar->addStretch();
 
-    layout->addLayout(PageShared::labeledRow(tr("关键帧"), m_frameSpin,
-                                  tr("关键帧：第几帧有问题就修第几帧，不要全片跑。")));
-    layout->addLayout(PageShared::labeledRow(tr("模型"), m_modelCombo,
+    // B-L3：精修进度条。ViTMatte runner 只发开始/结束两个进度点
+    // （0% 和 100%），中间是不定进度，别干等。
+    m_progress = new TaskProgress(this);
+    m_progress->setProgress(0, 100);
+
+    // 界面重设计：中间大画面（默认 A/B 擦除，A 原片、B alpha）+ 底部时间轴，右边卡片。
+    auto *mainLayout = new QHBoxLayout(this);
+    mainLayout->setContentsMargins(8, 8, 8, 8);
+    mainLayout->setSpacing(8);
+    auto *centre = new QVBoxLayout();
+    centre->setSpacing(6);
+    centre->addLayout(toolbar);
+    m_viewer = new PageShared::CompareViewer(this);
+    centre->addWidget(m_viewer, 1);
+    m_timeline = new PageShared::TimelineBar(this);
+    centre->addWidget(m_timeline);
+    centre->addWidget(m_progress);
+    centre->addWidget(m_statusLabel);
+
+    auto *right = new QVBoxLayout();
+    right->setSpacing(8);
+    QVBoxLayout *modelCard = nullptr;
+    auto *modelCardBox = PageShared::makeParamCard(tr("模型"), this, &modelCard);
+    modelCard->addLayout(PageShared::labeledRow(tr("模型"), m_modelCombo,
                                   tr("模型：默认 ViTMatte 大版，头发丝更细。")));
-    layout->addLayout(PageShared::labeledRow(tr("切分阈值（threshold）"), m_threshold,
+    ActionButton *hintButton = nullptr;
+    m_modelHint = PageShared::makeModelHint(this, &hintButton);
+    connect(hintButton, &ActionButton::clicked, this,
+            [this] { emit openModelManagerRequested(); });
+    modelCard->addWidget(m_modelHint);
+    right->addWidget(modelCardBox);
+
+    QVBoxLayout *frameCard = nullptr;
+    auto *frameCardBox = PageShared::makeParamCard(tr("关键帧"), this, &frameCard);
+    frameCard->addLayout(PageShared::labeledRow(tr("关键帧"), m_frameSpin,
+                                  tr("关键帧：第几帧有问题就修第几帧，不要全片跑。")));
+    right->addWidget(frameCardBox);
+
+    QVBoxLayout *trimapCard = nullptr;
+    auto *trimapCardBox = PageShared::makeParamCard(tr("三分图（trimap）"), this, &trimapCard);
+    trimapCard->addLayout(PageShared::labeledRow(tr("切分阈值（threshold）"), m_threshold,
                                   tr("切分阈值（threshold）：粗 mask 在哪切开。默认 0.5；粗 mask 太胖调高。范围 0-1。")));
-    layout->addLayout(PageShared::labeledRow(tr("核心腐蚀（core_erode）"), m_coreErode,
+    trimapCard->addLayout(PageShared::labeledRow(tr("核心腐蚀（core_erode）"), m_coreErode,
                                   tr("核心腐蚀（core_erode）：白区往里缩的像素。默认 10；头发在粗 mask 里面就调大。范围 0-64。")));
-    layout->addLayout(PageShared::labeledRow(tr("外扩（outer_dilate）"), m_outerDilate,
+    trimapCard->addLayout(PageShared::labeledRow(tr("外扩（outer_dilate）"), m_outerDilate,
                                   tr("外扩（outer_dilate）：灰带往外扩的像素。默认 10；头发松调到 32。范围 0-64。")));
+    right->addWidget(trimapCardBox);
+
+    QVBoxLayout *despillCard = nullptr;
+    auto *despillCardBox = PageShared::makeParamCard(tr("去溢色"), this, &despillCard);
     auto *despillRow = new QHBoxLayout();
     despillRow->addWidget(m_despill);
     despillRow->addWidget(m_despillStrength);
     despillRow->addStretch();
-    layout->addLayout(despillRow);
-    layout->addLayout(PageShared::labeledRow(tr("羽化（px）"), m_feather,
+    despillCard->addLayout(despillRow);
+    right->addWidget(despillCardBox);
+
+    QVBoxLayout *edgeCard = nullptr;
+    auto *edgeCardBox = PageShared::makeParamCard(tr("边缘"), this, &edgeCard);
+    edgeCard->addLayout(PageShared::labeledRow(tr("羽化（px）"), m_feather,
                                   tr("羽化：边缘柔和几个像素。默认 0。范围 0-5。")));
-    layout->addLayout(PageShared::labeledRow(tr("模糊半径（px）"), m_blurRadius,
+    edgeCard->addLayout(PageShared::labeledRow(tr("模糊半径（px）"), m_blurRadius,
                                   tr("模糊半径：边缘模糊几个像素。默认 0。范围 0-5。")));
-    layout->addLayout(PageShared::labeledRow(tr("收缩/扩张（px）"), m_shrinkExpand,
+    edgeCard->addLayout(PageShared::labeledRow(tr("收缩/扩张（px）"), m_shrinkExpand,
                                   tr("收缩/扩张：负数往里缩，正数往外扩。默认 0。范围 -5 到 +5。")));
-    // B-L3：精修进度条（文字+进度条）。ViTMatte runner 只发开始/结束
-    // 两个进度点（0% 和 100%），中间是不定进度，别干等。
-    // 控制门禁：进度条归 TaskProgress 管，页面不准自己建原生进度条；
-    // 不定进度用 setProgress(0, 0) + setPendingText，TaskProgress 没总量
-    // 时就显示这段文字。
-    m_progress = new TaskProgress(this);
-    m_progress->setProgress(0, 100);
-    layout->addWidget(m_progress);
-    layout->addLayout(toolbar);
-    layout->addWidget(m_statusLabel);
-    layout->addStretch();
+    right->addWidget(edgeCardBox);
+    right->addStretch();
+
+    auto *rightScroll = new QScrollArea(this);
+    rightScroll->setFrameShape(QFrame::NoFrame);
+    rightScroll->setWidgetResizable(true);
+    rightScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto *rightBody = new QWidget(this);
+    rightBody->setLayout(right);
+    rightScroll->setWidget(rightBody);
+    rightScroll->setFixedWidth(280);
+    mainLayout->addLayout(centre, 3);
+    mainLayout->addWidget(rightScroll);
 
     connect(m_bridge, &MatteboxBridgeClient::bridgeEvent, this,
             &RefinePage::onBridgeEvent);
+    connect(m_viewer, &PageShared::CompareViewer::viewChanged, this,
+            &RefinePage::onViewChanged);
+    connect(m_timeline, &PageShared::TimelineBar::frameChanged, this,
+            &RefinePage::onTimelineFrameChanged);
     connect(m_refineButton, &ActionButton::clicked, this, &RefinePage::onRefineClicked);
     connect(m_undoButton, &ActionButton::clicked, this, &RefinePage::onUndoClicked);
     connect(m_resetButton, &ActionButton::clicked, this, &RefinePage::onResetClicked);
@@ -134,7 +185,74 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     // 备份路径记在 project 里就是为了不断这个。
     m_undoButton->setEnabled(!m_project->undoAlphaPath.isEmpty() &&
                              QFile::exists(m_project->undoAlphaPath));
+    m_timeline->setFrames(m_project->frames, m_project->frameDir, m_project->fps);
+    m_timeline->setFrame(m_frameSpin->value());
+    updateViewerForFrame();
     refreshModels();
+}
+
+void RefinePage::onViewChanged(int index) {
+    Q_UNUSED(index)
+    updateViewerForFrame();
+}
+
+void RefinePage::onTimelineFrameChanged(int frame) {
+    m_frameSpin->setValue(frame);
+    updateViewerForFrame();
+}
+
+void RefinePage::updateViewerForFrame() {
+    const int frame = m_frameSpin->value();
+    auto frameName = [frame](const QString &stem) {
+        QString name = stem;
+        name.replace(QStringLiteral("%04d"),
+                     QStringLiteral("%1").arg(frame, 4, 10, QLatin1Char('0')));
+        return name;
+    };
+    auto source = QPixmap();
+    if (!m_project->frameDir.isEmpty()) {
+        source = QPixmap(QDir(m_project->frameDir)
+                             .filePath(frameName(QStringLiteral("frame_%04d.png"))));
+    }
+    if (source.isNull() && !m_project->firstFramePath.isEmpty()) {
+        source = QPixmap(m_project->firstFramePath);
+    }
+    if (!source.isNull()) {
+        m_viewer->setSourceImage(source.scaled(960, 540, Qt::KeepAspectRatio,
+                                               Qt::SmoothTransformation));
+        m_viewer->setImageSize(source.size());
+    }
+    // B：那帧的 alpha。精修版（refined/alpha_XXXX.png）优先，没有就用
+    // 抠像出的 alpha；都没有时 B 留空，查看器显示“还没有结果”。
+    const int view = m_viewer->viewMode();
+    auto patternPixmap = [frame](const QString &pattern) {
+        if (pattern.isEmpty() || !pattern.contains(QStringLiteral("%04d"))) {
+            return QPixmap();
+        }
+        QString path = pattern;
+        path.replace(QStringLiteral("%04d"),
+                     QStringLiteral("%1").arg(frame, 4, 10, QLatin1Char('0')));
+        return QPixmap(path);
+    };
+    if (view == 0) {
+        m_viewer->setResultImage(source, tr("原片"));
+        return;
+    }
+    auto alpha = QPixmap();
+    if (!m_project->outDir.isEmpty()) {
+        alpha = QPixmap(QDir(QDir(m_project->outDir).filePath(QStringLiteral("refined")))
+                            .filePath(frameName(QStringLiteral("alpha_%04d.png"))));
+    }
+    if (alpha.isNull()) {
+        alpha = patternPixmap(m_project->alphaPattern);
+    }
+    if (view == 1) {
+        m_viewer->setResultImage(patternPixmap(m_project->fgPattern), tr("前景"));
+    } else if (view == 2) {
+        m_viewer->setResultImage(alpha, tr("Alpha"));
+    } else {
+        m_viewer->setResultImage(patternPixmap(m_project->fgPattern), tr("合成"));
+    }
 }
 
 void RefinePage::loadParams() {
@@ -438,27 +556,12 @@ void RefinePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
             const QJsonArray models = payload.value(QStringLiteral("models")).toArray();
             const QString saved = PageShared::settingsValue("mattebox/refine/model",
                                                  "vitmatte_base").toString();
-            for (const QJsonValue &v : models) {
-                const QJsonObject m = v.toObject();
-                if (m.value(QStringLiteral("module")).toString() != QStringLiteral("vitmatte")) {
-                    continue;
-                }
-                // B19：MEMatte / BiRefNet 在 Phase 1 的 ViTMatte runner
-                // 里跑不了，别放进下拉让用户下完 111MB 才报错。
-                if (!m.value(QStringLiteral("supported")).toBool(true)) {
-                    continue;
-                }
-                const QString label = QStringLiteral("%1（%2）%3")
-                                          .arg(m.value(QStringLiteral("name")).toString(),
-                                               m.value(QStringLiteral("remark")).toString(),
-                                               m.value(QStringLiteral("installed")).toBool()
-                                                   ? QString()
-                                                   : tr("（未下载）"));
-                m_modelCombo->addItem(label, m.value(QStringLiteral("id")).toString());
-                if (m.value(QStringLiteral("id")).toString() == saved) {
-                    m_modelCombo->setCurrentIndex(m_modelCombo->count() - 1);
-                }
-            }
+            // CC 2026-12-10 确认：下拉只列已下载的模型。一个都没装时
+            // 显示提示行（不是模型条目），“对这帧精修”也禁用。
+            const int installedCount = PageShared::fillInstalledModels(
+                m_modelCombo, models, QStringLiteral("vitmatte"), saved);
+            m_modelHint->setVisible(installedCount == 0);
+            m_refineButton->setEnabled(installedCount > 0);
         }
         return;
     }
@@ -524,5 +627,6 @@ void RefinePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
         done += tr("\n去溢色后的关键帧：%1").arg(despilled);
     }
     m_statusLabel->setText(done);
+    updateViewerForFrame();
 }
 

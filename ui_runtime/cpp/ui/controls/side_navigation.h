@@ -59,6 +59,9 @@ public:
   // “任务进行中，点“停止”停掉它再切页，或等它跑完。”；解开后恢复各自的可用状态。
   void setNavigationLocked(bool locked);
   bool navigationLocked() const { return m_navigationLocked; }
+  // 界面重设计（CC 2026-12-10）：模型管理不在左导航里，改从顶部菜单栏开。
+  // 左下角那个“设置”按钮（原来开模型管理）就藏起来，别让用户从两个地方进。
+  void hideSettingsButton();
 public slots:
   void setCurrentPage(int page);
   void setCollapsed(bool collapsed);
@@ -83,7 +86,11 @@ private:
   QAbstractButton *m_pages[PageCount];
   // 左下角设置按钮（打开模型管理）：不是页面，不参与 setCurrentPage；
   // 点它发 settingsRequested()。
+  // 界面重设计后主窗口会调 hideSettingsButton() 把它藏起来
+  // （模型管理改从顶部菜单栏开），m_settingsHidden 为 true 时
+  // refreshPageStates 不再把它亮出来。
   QAbstractButton *m_settingsButton = nullptr;
+  bool m_settingsHidden = false;
   QWidget *m_pageSlots[PageCount];
   QVariantAnimation *m_pageMotion[PageCount]={};
   SelectionSlide m_selectionSlide;
