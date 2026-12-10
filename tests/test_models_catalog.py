@@ -74,21 +74,12 @@ class TestCatalog(unittest.TestCase):
             m["url"],
             "https://github.com/pq-yang/MatAnyone2/releases/download/v1.0.0/matanyone2.pth")
 
-    def test_config_json_matches_catalog(self):
-        # config/models.json 是目录的副本，必须和 models_catalog.py 一致，
-        # 否则界面和桥会用两套不同的大小/地址。
-        import json
+    def test_no_duplicate_catalog_file(self):
+        # models_catalog.py 是模型目录的唯一事实来源；config/models.json
+        # 是重复副本，已删除（且它被 .gitignore 的 /config/ 忽略，
+        # 新克隆根本拿不到，留着只会和目录漂移）。
+        import os
         root = os.path.join(os.path.dirname(__file__), "..")
-        with open(os.path.join(root, "config", "models.json"),
-                  encoding="utf-8") as f:
-            data = json.load(f)
-        by_json_id = {m["id"]: m for m in data["models"]}
-        self.assertEqual(set(by_json_id), {m["id"] for m in MODELS})
-        for m in MODELS:
-            j = by_json_id[m["id"]]
-            for f in ("size_mb", "url", "mirror_url", "remark", "license"):
-                self.assertEqual(j[f], m[f], f"{m['id']} 的 {f} 在 json 和目录里不一致")
-
-
-if __name__ == "__main__":
-    unittest.main()
+        self.assertFalse(
+            os.path.exists(os.path.join(root, "config", "models.json")),
+            "config/models.json 是重复副本，不应存在")

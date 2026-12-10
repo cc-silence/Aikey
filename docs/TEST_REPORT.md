@@ -1,6 +1,6 @@
 # 测试报告（Phase 1）
 
-最后更新：2026-12-10（三轮核对后）。跑测试：`python3 tests/run_tests.py`（38 个测试，新增 config/models.json 与目录一致、MatAnyone2 地址两项）。
+最后更新：2026-12-10（三轮核对后）。跑测试：`python3 tests/run_tests.py`（38 个测试，新增 MatAnyone2 地址、无重复目录文件两项）。
 
 ## 三轮核对（2026-12-10 12:36）
 
@@ -10,7 +10,8 @@
   v1.0.0（HF 上的 model.safetensors 同样 141MB、35.3M 参数，Videomatte-HQ
   INSTALL 也写 ~135MB；之前 400MB 是错的）；MatAnyone v1 下载地址改成
   not-lain/matanyone-files 的 matanyone.pth（HF 官方仓库只有 safetensors）。
-  config/models.json 已从 models_catalog.py 重新生成，保持单一事实来源。
+  config/models.json 是重复副本且被 .gitignore 的 /config/ 忽略（新克隆拿不到），
+  已删除，models_catalog.py 是唯一事实来源。
   规格书两份（docs/ 和 mattebox-spec/）同步更正。
 
 ## 环境
@@ -26,7 +27,7 @@
 | 测试 | 数量 | 说明 |
 |---|---|---|
 | 桥协议往返 | 12 | ping、listModules、getModelStatus、getDefaults、listExrCompressions、未知方法、文件不存在、导出帧数不一致、导出没输入、三个模块缺失报错 |
-| 模型目录 | 10 | 17 个模型、字段、SAM2 大小（tiny 156MB / small 184MB / base_plus 324MB / large 898MB）、MatAnyone2 141MB、协议、推荐模型、分模块数量、门控标记、镜像地址、config/models.json 与目录一致 |
+| 模型目录 | 10 | 17 个模型、字段、SAM2 大小（tiny 156MB / small 184MB / base_plus 324MB / large 898MB）、MatAnyone2 141MB、协议、推荐模型、分模块数量、门控标记、镜像地址、目录唯一事实来源 |
 | trimap | 5 | 默认值、未知带宽、外扩越宽带越宽、阈值、cv2 缺失时的 numpy 兜底 |
 | 导出 | 6 | EXR 压缩列表、PNG 序列、EXR 10 种压缩全过、EXR 32f、坏压缩名报错、ProRes 命令形状 |
 | 下载器 | 4 | 本地小文件下载 + SHA256、断点续传、坏 SHA256 报错、国外直链失败自动换镜像 |

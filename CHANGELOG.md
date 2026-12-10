@@ -33,5 +33,5 @@
 ### 更正记录
 
 - 2026-12-10：SAM2 tiny 约 150MB（38.9M 参数），不是约 40MB。
-- 2026-12-10（三轮核对）：SAM2.1 large 856MB→898MB、base_plus 316MB→324MB、tiny 150MB→156MB（HF 文件页实测）；MatAnyone2 400MB→141MB，下载地址改成 GitHub release v1.0.0（HF 官方仓库只有 model.safetensors，格式不同）；MatAnyone v1 下载地址改成 not-lain/matanyone-files 的 matanyone.pth；config/models.json 已从 models_catalog.py 重新生成；测试 36→38 个。
+- 2026-12-10（三轮核对）：SAM2.1 large 856MB→898MB、base_plus 316MB→324MB、tiny 150MB→156MB（HF 文件页实测）；MatAnyone2 400MB→141MB，下载地址改成 GitHub release v1.0.0（HF 官方仓库只有 model.safetensors，格式不同）；MatAnyone v1 下载地址改成 not-lain/matanyone-files 的 matanyone.pth；删除重复副本 config/models.json（被 /config/ 忽略，新克隆拿不到），models_catalog.py 是唯一事实来源；测试 36→38 个。
 - 2026-12-10：CC 是手动抠像大师，tooltip 只写参数作用和范围，不科普基础概念。
