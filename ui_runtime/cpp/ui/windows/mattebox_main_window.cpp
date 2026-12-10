@@ -20,9 +20,11 @@
 #include "../../windowing/title_bar.h"
 #include "child_window_host.h"
 #include "mattebox_model_manager.h"
+#include "mattebox_shortcuts.h"
 
 #include <QAbstractButton>
 #include <QAction>
+#include <QShortcut>
 #include <memory>
 #include <QCloseEvent>
 #include <QHBoxLayout>
@@ -180,13 +182,14 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge, QWidget *pa
     };
     auto *goImport = menuAction("goImport", tr("导入视频"));
     auto *quitApp = menuAction("quitApp", tr("退出"));
-    auto *noEdit = menuAction("noEdit", tr("暂无编辑操作"));
-    noEdit->setEnabled(false);
+    // 第 3 轮：编辑菜单里放“快捷键设置”（Fusion 9.0.2 默认键位表，
+    // 点动作那行直接按新键改，改完切一次页生效）。
+    auto *shortcutSettings = menuAction("shortcutSettings", tr("快捷键设置…"));
     auto *toggleNav = menuAction("toggleNavigation", tr("显示 / 隐藏左侧导航"));
     auto *openModels = menuAction("openModelManager", tr("打开模型管理"));
     auto *aboutApp = menuAction("aboutApp", tr("关于 MatteBox"));
     menus->addMenu("file", tr("文件"), {goImport, quitApp});
-    menus->addMenu("edit", tr("编辑"), {noEdit});
+    menus->addMenu("edit", tr("编辑"), {shortcutSettings});
     menus->addMenu("view", tr("视图"), {toggleNav});
     menus->addMenu("window", tr("窗口"), {openModels});
     menus->addMenu("help", tr("帮助"), {aboutApp});
@@ -194,6 +197,8 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge, QWidget *pa
     connect(goImport, &QAction::triggered, this, [this] {
         navigateToPage(SideNavigation::ImportPage);
     });
+    connect(shortcutSettings, &QAction::triggered, this,
+            &MatteBoxMainWindow::openShortcutSettingsWindow);
     connect(quitApp, &QAction::triggered, this, &QWidget::close);
     connect(toggleNav, &QAction::triggered, m_splitter,
             &NavigationSplitter::toggleNavigationVisible);
@@ -204,6 +209,28 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge, QWidget *pa
                                 "MatAnyone 2 时间抠像，导出给 Resolve / Nuke / AE。"),
                        AppToast::Level::Success);
     });
+    // Fusion 快捷键（主窗口级）：F4 隐藏/显示面板（MatteBox 里是
+    // 左侧导航）、F7 切到抠像页（时间轴在那）、F12 渲染（切到抠像页
+    // + 点开始抠像）。键位按设置里的来。
+    {
+        auto *f4 = new QShortcut(MatteboxShortcuts::sequence(
+                                     QStringLiteral("toggle_views")), this);
+        connect(f4, &QShortcut::activated, m_splitter,
+                &NavigationSplitter::toggleNavigationVisible);
+        auto *f7 = new QShortcut(MatteboxShortcuts::sequence(
+                                     QStringLiteral("timeline_view")), this);
+        connect(f7, &QShortcut::activated, this, [this] {
+            navigateToPage(SideNavigation::MattePage);
+        });
+        auto *f12 = new QShortcut(MatteboxShortcuts::sequence(
+                                      QStringLiteral("render")), this);
+        connect(f12, &QShortcut::activated, this, [this] {
+            navigateToPage(SideNavigation::MattePage);
+            if (auto *page = qobject_cast<MattePage *>(m_viewport->widget())) {
+                page->requestStart();
+            }
+        });
+    }
     connect(menus, &TitleMenuBar::windowMoveRequested, this,
             &FramelessWindow::beginTitleCommandMove);
     connect(menus, &TitleMenuBar::popupActiveChanged, titleBar(),
@@ -301,6 +328,8 @@ void MatteBoxMainWindow::showPage(int page) {
             auto *mattePage = new MattePage(m_bridge, m_project, m_viewport);
             connect(mattePage, &MattePage::openModelManagerRequested, this,
                     &MatteBoxMainWindow::openModelManagerWindow);
+            connect(mattePage, &MattePage::importFileRequested, this,
+                    &MatteBoxMainWindow::onImportFileRequested);
             content = mattePage;
             break;
         }
@@ -397,6 +426,35 @@ void MatteBoxMainWindow::openModelManagerWindow() {
         "model-manager", tr("模型管理"),
         [this] { return buildModelManagerBody(m_bridge, this); },
         QSize(1290, 700), QSize(860, 480));
+}
+
+void MatteBoxMainWindow::openShortcutSettingsWindow() {
+    // 模板规矩：独立窗口走 ChildWindowHost + layout factory，不另造窗口壳；
+    // 激活复用已开窗口，关闭销毁内容。
+    ChildWindowHost::forOwner(this)->open(
+        "shortcuts", tr("快捷键设置"),
+        [this] { return MatteboxShortcuts::buildSettingsBody(this); },
+        QSize(880, 780), QSize(640, 460));
+}
+
+void MatteBoxMainWindow::onImportFileRequested(const QStringList &paths) {
+    // 别的页的大画面上拖进来的文件：在线网址导不了（没有本地文件），
+    // 先明说；本地文件收进工程、切到导入页，由导入页接手导。
+    QStringList localPaths;
+    for (const QString &path : paths) {
+        if (!path.startsWith(QStringLiteral("http://")) &&
+            !path.startsWith(QStringLiteral("https://"))) {
+            localPaths.append(path);
+        }
+    }
+    if (localPaths.isEmpty()) {
+        AppToast::show(this, tr("浏览器里的在线视频要先下载到本地再拖进来，"
+                                "直接拖网址导不了。"),
+                       AppToast::Level::Warning);
+        return;
+    }
+    m_project->pendingDropPaths = localPaths;
+    navigateToPage(SideNavigation::ImportPage);
 }
 
 void MatteBoxMainWindow::showSavedState() {

@@ -58,6 +58,15 @@ public:
     // 回包（或 15 秒超时）后发 stopFinished。
     bool stopCurrentTask();
     bool isStopInProgress() const { return m_stopId != -1; }
+    // 暂停 / 继续当前长任务（CC 2026-12-10 第 3 轮：时间轴行里的
+    // “暂停”/“继续”按钮）。和 stopTask 一样插队发，不占 m_pendingId；
+    // 桥在 Linux 下给 runner 发 SIGSTOP/SIGCONT 冻住/解冻，Windows
+    // 下回 state:unsupported（没有 SIGSTOP）。回包后发 pauseFinished，
+    // payload 是 result（paused/state/task/message）或 error。
+    // 暂停不是取消：导航继续锁着，任务位还占着，继续后从冻住处接着跑。
+    bool pauseCurrentTask();
+    bool resumeCurrentTask();
+    bool isPauseInProgress() const { return m_pauseId != -1; }
     // D-4：上一个请求超时了、但桥还在跑它（m_timedOutId != -1）。
     // 超时后 taskRunningChanged(false) 会解开导航，但停止按钮
     // 不能跟着变灰——超时旧任务仍然可以停。
@@ -82,6 +91,10 @@ signals:
     // ok=false 是 15 秒没回或桥退了（payload 带 code/message）。
     // 无论哪种，导航锁都已经解开（见实现里的 failsafe），不会永远锁死。
     void stopFinished(bool ok, const QJsonObject &payload);
+    // pauseCurrentTask() / resumeCurrentTask() 的结果：ok=true 是桥回了
+    // pauseTask / resumeTask，payload 是它的 result；ok=false 是 15 秒
+    // 没回或桥退了。暂停/继续不解导航锁，失败了也只是按钮状态不变。
+    void pauseFinished(bool ok, const QJsonObject &payload);
     // 桥主动推的事件（无 id 的行），如 downloadProgress / taskProgress。
     void bridgeEvent(const QString &name, const QJsonObject &data);
 
@@ -92,6 +105,10 @@ private slots:
     void onProcessError(QProcess::ProcessError error);
     void onRequestTimeout();
     void onStopTimeout();
+    void onPauseTimeout();
+    // pauseTask / resumeTask 的插队发送（和 stopCurrentTask 一个写法，
+    // 各走各的 id，互不抢占）。
+    bool sendControlRequest(const QString &method, int &slotId, QTimer &timer);
 
 private:
     QString bridgeScriptPath() const;
@@ -126,9 +143,15 @@ private:
     // 正在等的 stopTask 请求的 id（-1 表示没有）。stop 请求不占
     // m_pendingId，所以长任务的回包和 stop 的回包各走各的 id。
     int m_stopId = -1;
+    // 正在等的 pauseTask / resumeTask 请求的 id（-1 表示没有）。
+    // 暂停和继续共用这一个槽：界面一次只会点一个，不会同时发两个。
+    int m_pauseId = -1;
     // 停止的超时：15 秒。桥的 stopTask 最多等工作线程 10 秒收尾，
     // 15 秒足够；超过就按“停不下来”处理，解开导航，不让界面卡住。
     QTimer m_stopTimer;
+    // 暂停/继续的超时：也是 15 秒；超时只算这次操作没确认，
+    // 任务本身还在跑（冻住或没冻住以桥为准），导航锁不动。
+    QTimer m_pauseTimer;
     QByteArray m_stdoutBuffer;
     bool m_stopping = false;
     int m_restarts = 0;

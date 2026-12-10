@@ -364,10 +364,10 @@ add_library(frame_ui STATIC
   # 并且是 qFatal（产品里走不到，见那个文件的注释）。
   ui/windows/template_window_presentation.cpp
   ui/windows/mattebox_model_manager.h ui/windows/mattebox_model_manager.cpp
+  ui/windows/mattebox_shortcuts.h ui/windows/mattebox_shortcuts.cpp
   ui/pages/mattebox_pages.h
   ui/pages/mattebox_page_shared.h ui/pages/mattebox_page_shared.cpp
   ui/pages/mattebox_page_switch.h ui/pages/mattebox_page_switch.cpp
-  ui/pages/mattebox_page_thumb_strip.h ui/pages/mattebox_page_thumb_strip.cpp
   ui/pages/mattebox_page_import.h ui/pages/mattebox_page_import.cpp
   ui/pages/mattebox_page_select.h ui/pages/mattebox_page_select.cpp
   ui/pages/mattebox_page_matte.h ui/pages/mattebox_page_matte.cpp

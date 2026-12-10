@@ -35,7 +35,8 @@ from error_log import LOG_DIR, _log_error, do_get_error_log  # noqa: F401 (LOG_D
 from apply_refined import do_apply_refined
 from export_validation import do_export
 from task_control import (
-    LONG_METHODS, current_task, do_stop_task, finish_task, try_start_task,
+    LONG_METHODS, current_task, do_pause_task, do_resume_task,
+    do_stop_task, finish_task, try_start_task,
 )
 from matte_tasks import (
     _synth_matte_input_video,  # noqa: F401 (老测试直接调它)
@@ -249,6 +250,8 @@ METHODS = {
     "pauseDownload": do_pause_download,
     "cancelDownload": do_cancel_download,
     "stopTask": do_stop_task,
+    "pauseTask": do_pause_task,
+    "resumeTask": do_resume_task,
     "getErrorLog": do_get_error_log,
 }
 

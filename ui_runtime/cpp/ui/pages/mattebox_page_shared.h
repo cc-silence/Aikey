@@ -94,6 +94,9 @@ struct MatteBoxProject {
                          // 帧文件夹里的 frame_0000.png 就是原片第 startFrame 帧，
                          // 粗选/精修页的帧号都是从 0 开始数截取段里的帧。
     int endFrame = -1;   // R13-1：导入时截的结束帧（原片帧号）；-1 = 到结尾。
+    // 第 3 轮：别的页的大画面上拖进来的文件（主窗口先收下、切到导入页
+    // 再导）：导入页建好时取走这份、清空，别留着下次重进又导一遍。
+    QStringList pendingDropPaths;
 };
 using MatteBoxProjectPtr = QSharedPointer<MatteBoxProject>;
 
@@ -164,28 +167,29 @@ void sendWithRetry(QWidget *owner, const std::function<int()> &trySend);
 //   粗选页打点用：setClickable(true) 后，左键前景点、右键背景点，
 //   和原来 PreviewLabel 的用法一样（setPreviewPixmap / setPoints /
 //   pointClicked 信号都保留，粗选页不用改打点逻辑）。
-// - TimelineBar：底部细时间轴：播放/暂停 + 滑杆 + 帧号（如 000123 / 1800）
-//   + 一排帧缩略图。拖滑杆切帧时发 frameChanged，页面按帧号换预览图。
+// - TimelineBar：Fusion 风格时间轴：上行刻度尺（帧号 + 播放头 +
+//   入/出范围，可点、可拖），下行左是入点/出点 + 帧号/帧率/时间码，
+//   下行右是运输按钮（只有一套）+ 绿色主按钮。拖刻度尺切帧时发
+//   frameChanged，页面按帧号换预览图；改范围发 rangeChanged。
 QGroupBox *makeParamCard(const QString &title, QWidget *parent,
                          QVBoxLayout **contentOut);
 int fillInstalledModels(QComboBox *combo, const QJsonArray &models,
                         const QString &module, const QString &savedId);
 QWidget *makeModelHint(QWidget *parent, ActionButton **buttonOut);
 
-// 滑杆参数行：中文标签左、QSlider 中间撑满、数值右对齐（参考图样式：
-// 蓝色轨道 + 圆形手柄）。format 为空时数值显示为“数字 + 单位”
-// （如 10px、3帧）；传了 format 就按它显示（如平滑强度 0-100 存成 0.55）。
+// 滑杆参数行（第 3 轮：两段式——上行标签+数值、中间细滑条通栏、
+// 下行最小/最大值小字；返回 QLayout*，调用方只管 addLayout）。
+// format 为空时数值显示为“数字 + 单位”（如 10px、3帧）；
+// 传了 format 就按它显示（如平滑强度 0-100 存成 0.55）。
 // valueOut 不为空时回填数值标签（调用方想一起置灰它时用）。
-QHBoxLayout *makeSliderRow(const QString &label, int min, int max, int step,
-                           int value, const QString &unit, const QString &tooltip,
-                           QSlider **out, QLabel **valueOut = nullptr,
-                           const std::function<QString(int)> &format = {});
+QLayout *makeSliderRow(const QString &label, int min, int max, int step,
+                       int value, const QString &unit, const QString &tooltip,
+                       QSlider **out, QLabel **valueOut = nullptr,
+                       const std::function<QString(int)> &format = {});
 
-// 开关（44x24 药丸，开蓝关灰）已拆到 mattebox_page_switch.h/.cpp；
-// 缩略图条已拆到 mattebox_page_thumb_strip.h/.cpp。
-// 这里只留声明，TimelineBar / 抠像页拿指针用。
+// 开关（44x24 药丸，开蓝关灰）已拆到 mattebox_page_switch.h/.cpp。
+// 缩略图条已删（第 3 轮：CC 说缩略图没用，时间轴不再画缩略图）。
 class Switch;
-class ThumbStrip;
 
 class CompareViewer final : public QWidget {
     Q_OBJECT
@@ -194,6 +198,10 @@ public:
     // 2 A/B对比：单窗口擦除，竖线在中间；3 擦除：单窗口擦除，
     // 鼠标在图上按住拖动也能推竖线（A/B对比只拖竖线手柄）。
     enum Mode { Single = 0, Dual = 1, WipeCompare = 2, WipeErase = 3 };
+    // 通道显示（Fusion R/G/B/A/C）：0 全彩，1 只看红，2 只看绿，
+    // 3 只看蓝，4 只看 Alpha（灰度）。只改显示，不改数据。
+    enum Channel { ChannelFull = 0, ChannelRed, ChannelGreen, ChannelBlue,
+                   ChannelAlpha };
     explicit CompareViewer(QWidget *parent = nullptr);
     void setSourceImage(const QPixmap &pix);  // A：原片
     void setResultImage(const QPixmap &pix, const QString &label);  // B：结果
@@ -205,24 +213,48 @@ public:
     int mode() const { return m_mode; }
     void setViewMode(int index);  // 0 原片 / 1 前景 / 2 Alpha / 3 合成
     int viewMode() const { return m_view; }
+    // 预览切换条（顶栏中间，原片/前景/Alpha/合成）：默认隐藏，
+    // 只有抠像页开它；右边的“预览”卡已经拿掉了，预览只在这一处。
+    void setPreviewSwitchVisible(bool visible);
+    void setChannel(int channel);  // 见 Channel；改完重画，不改原图
+    int channel() const { return m_channel; }
+    // 导出日志按钮（顶栏最右，缩放组后面）：默认隐藏，只有抠像页开它；
+    // 别的页导出日志还在各自工具栏里。点它发 exportLogClicked。
+    void setExportLogVisible(bool visible);
     void setFrameText(const QString &text);
     // 缩放：0 = 适应；否则 25 / 50 / 100 / 200。
     void setZoomPercent(int percent);
+    int zoomPercent() const;  // 当前档位（0 = 适应）
+    int effectiveZoomPercent() const;  // 适应时按实际比例算出的百分比
 signals:
     void viewChanged(int index);
     void modeChanged(int mode);
     void pointClicked(const QPoint &pos, bool foreground);
+    void exportLogClicked();
+    // 视频/图片序列拖到大画面上：文件路径列表（本地文件）。
+    // 主窗口接住：不在导入页就先切到导入页，再由导入页导入。
+    void fileDropped(const QStringList &paths);
 
 protected:
     void resizeEvent(QResizeEvent *event) override;
+    void dragEnterEvent(QDragEnterEvent *event) override;
+    void dropEvent(QDropEvent *event) override;
 
 private:
     void updateZoomLabel();
+    // 通道过滤：只改显示用的那份图，原图存在 m_sourceOrig / m_resultOrig。
+    QPixmap applyChannel(const QPixmap &pix) const;
     class Canvas;
     Canvas *m_canvas = nullptr;
     SegmentedControl *m_modeSeg = nullptr;  // 模式切换条：页里代码切模式
                                             // （如粗选页设单窗口）时也要同步它
+    SegmentedControl *m_viewSeg = nullptr;  // 预览切换条（顶栏中间）
     QPushButton *m_zoomLabelButton = nullptr;
+    QPushButton *m_exportLogButton = nullptr;  // 顶栏“导出日志”
+    QPixmap m_sourceOrig;
+    QPixmap m_resultOrig;
+    QString m_resultLabel;
+    int m_channel = ChannelFull;
     int m_mode = WipeCompare;  // 默认就是 A/B 擦除（CC 2026-12-10 确认）
     int m_view = 0;
 };
@@ -230,13 +262,49 @@ private:
 class TimelineBar final : public QWidget {
     Q_OBJECT
 public:
+    // 时间轴主按钮的状态（CC 2026-12-10 第 3 轮：开始按钮搬到时间轴行
+    // 最右边）：Hidden 全藏（别的页）；Idle 绿色“▶ 开始抠像”；
+    // Running “❚❚ 暂停”+“✕ 取消”；Paused “▶ 继续”+“✕ 取消”。
+    enum PrimaryState { PrimaryHidden = 0, PrimaryIdle, PrimaryRunning,
+                        PrimaryPaused };
     explicit TimelineBar(QWidget *parent = nullptr);
     // totalFrames：总帧数；frameDir：帧文件夹（有就取缩略图，没有就只显示帧号）。
     void setFrames(int totalFrames, const QString &frameDir, double fps);
     void setFrame(int frame);
     int frame() const { return m_frame; }
+    // 渲染范围（in/out）：默认整段；播放在范围内循环（开了循环时），
+    // 跳到开头/结尾跳的是范围两端；抠像/预览用这个范围。
+    void setRange(int inFrame, int outFrame);
+    int inFrame() const { return m_in; }
+    int outFrame() const { return m_out; }
+    int totalFrames() const { return m_total; }
+    double fps() const { return m_fps; }
+    bool isPlaying() const { return m_playing; }
+    int direction() const { return m_direction; }
+    bool loop() const;
+    void setLoop(bool on);
+    // 主按钮：别的页默认全藏；抠像页开 Idle，跑起来切 Running/Paused。
+    void setPrimaryState(PrimaryState state);
+    PrimaryState primaryState() const { return m_primaryState; }
+    void setPrimaryEnabled(bool enabled);
+public slots:
+    // 快捷键入口（Fusion 9.0.2）：播放/暂停、倒放/正放、停播、逐帧、
+    // 跳 10 帧、到范围两端。页里建 QShortcut 直接连这些槽。
+    void playPause();
+    void playForward();
+    void playReverse();
+    void stopPlayback();
+    void stepFrame(int delta);
+    void jumpFrames(int delta);
+    void jumpToRangeStart();
+    void jumpToRangeEnd();
 signals:
     void frameChanged(int frame);
+    void rangeChanged(int inFrame, int outFrame);
+    void primaryStartClicked();
+    void primaryPauseClicked();
+    void primaryResumeClicked();
+    void primaryCancelClicked();
 
 private slots:
     void onPlayToggled();
@@ -244,26 +312,40 @@ private slots:
     void onStepFrame(int delta);
     void onJumpToStart();
     void onJumpToEnd();
-    void onThumbSelected(int frame);
+    void onLoopToggled(bool on);
+    void onRulerSeek(int frame);
+    void onRulerRangeChanged(int inFrame, int outFrame);
 
 private:
     void updateLabels();
     void updatePlayButtons();
+    void updatePrimaryButtons();
     QToolButton *makeTransportButton(const QString &text, const QString &tooltip,
                                      int minHeight = 0);
+    void setPlaying(bool playing, int direction);
 
-    QToolButton *m_playButton = nullptr;     // 第一行播放 / 暂停
-    QToolButton *m_playButtonBig = nullptr;  // 第二行大播放按钮
+    QToolButton *m_playButton = nullptr;     // 运输区播放 / 暂停
+    QToolButton *m_loopButton = nullptr;     // 循环开关
     QLabel *m_frameLabel = nullptr;
     QLabel *m_fpsLabel = nullptr;
     QLabel *m_timecodeLabel = nullptr;
     QLabel *m_markerLabel = nullptr;  // 播放头帧号（如 142）
-    ThumbStrip *m_strip = nullptr;
+    QWidget *m_ruler = nullptr;       // 刻度尺：帧号 + 播放头 + 范围
+    QSpinBox *m_inSpin = nullptr;     // 范围起点（入点）
+    QSpinBox *m_outSpin = nullptr;    // 范围终点（出点）
+    QPushButton *m_primaryStart = nullptr;   // 绿色“▶ 开始抠像”
+    QPushButton *m_primaryPause = nullptr;   // “❚❚ 暂停”
+    QPushButton *m_primaryResume = nullptr;  // “▶ 继续”
+    QPushButton *m_primaryCancel = nullptr;  // “✕ 取消”
+    PrimaryState m_primaryState = PrimaryHidden;
     QTimer *m_timer = nullptr;
     int m_frame = 0;
     int m_total = 0;
+    int m_in = 0;
+    int m_out = 0;
     double m_fps = 25.0;
     bool m_playing = false;
+    int m_direction = 1;  // 1 正放，-1 倒放
 };
 
 }  // namespace PageShared

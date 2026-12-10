@@ -38,6 +38,14 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
         tr("打开文件对话框选 MP4 / MOV / AVI。也可以直接把视频拖进来。"),
         true, this);
     toolbar->addWidget(m_chooseButton);
+    // 第 3 轮：图片序列导入——选一个放着 PNG/JPG 帧的文件夹，
+    // 按文件名排序当素材，时间轴按帧数走。
+    m_sequenceButton = PageShared::makeButton(
+        nullptr, tr("导入图片序列"),
+        tr("选一个图片序列文件夹（PNG / JPG / EXR 帧，按文件名排序）。"
+           "也可以直接把文件夹拖进来。"),
+        true, this);
+    toolbar->addWidget(m_sequenceButton);
     toolbar->addWidget(new MatteTaskBar(m_bridge, QStringLiteral("import"),
                                         m_statusLabel, this));
     toolbar->addStretch();
@@ -112,10 +120,35 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
 
     connect(m_chooseButton, &ActionButton::clicked, this,
             &ImportPage::onChooseClicked);
+    connect(m_sequenceButton, &ActionButton::clicked, this,
+            &ImportPage::onChooseSequenceClicked);
+    // 别的页的大画面上拖进来的文件：主窗口先收下、切到导入页，
+    // 这里取走就导，别留着下次重进又导一遍。
+    if (m_project && !m_project->pendingDropPaths.isEmpty()) {
+        const QStringList dropped = m_project->pendingDropPaths;
+        m_project->pendingDropPaths.clear();
+        if (dropped.size() == 1) {
+            // 一张图片单独拖进来：当 1 帧的序列导，别当视频去解（会报没有视频流）。
+            const QString suffix = QFileInfo(dropped.first()).suffix().toLower();
+            if (suffix == QStringLiteral("png") || suffix == QStringLiteral("jpg") ||
+                suffix == QStringLiteral("jpeg") || suffix == QStringLiteral("exr")) {
+                importVideo(QFileInfo(dropped.first()).absolutePath(), dropped);
+            } else {
+                importVideo(dropped.first());
+            }
+        } else {
+            importVideo(QFileInfo(dropped.first()).absolutePath(), dropped);
+        }
+    }
     connect(m_goSelectButton, &ActionButton::clicked, this,
             [this] { emit goSelectPageRequested(); });
     connect(m_timeline, &PageShared::TimelineBar::frameChanged, this,
             &ImportPage::onTimelineFrameChanged);
+    // 大画面（CompareViewer 的画布）自己接拖放：拖到画面上会发
+    // fileDropped，不经过页面的 dropEvent——这里接上，走同一套处理。
+    // 不接的话，拖到画面上就静默丢了（第 3 轮新加画布拖放时的回归）。
+    connect(m_preview, &PageShared::CompareViewer::fileDropped, this,
+            &ImportPage::handleDroppedPaths);
     connect(m_bridge, &MatteboxBridgeClient::requestFinished, this,
             &ImportPage::onBridgeRequestFinished);
     auto *shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+O")), this);
@@ -171,30 +204,70 @@ void ImportPage::dragEnterEvent(QDragEnterEvent *event) {
 }
 
 void ImportPage::dropEvent(QDropEvent *event) {
-    const QList<QUrl> urls = event->mimeData()->urls();
-    if (!urls.isEmpty()) {
+    QStringList paths;
+    for (const QUrl &url : event->mimeData()->urls()) {
+        if (url.isLocalFile()) {
+            paths.append(url.toLocalFile());
+        } else if (!url.isEmpty()) {
+            paths.append(url.toString());
+        }
+    }
+    handleDroppedPaths(paths);
+}
+
+void ImportPage::handleDroppedPaths(const QStringList &paths) {
+    // 浏览器里拖下来的在线视频只有网址、没有本地文件：导不了，
+    // 明说先下载到本地再拖，别等桥去读一个网址。
+    QStringList localPaths;
+    for (const QString &path : paths) {
+        if (!path.startsWith(QStringLiteral("http://")) &&
+            !path.startsWith(QStringLiteral("https://"))) {
+            localPaths.append(path);
+        }
+    }
+    if (localPaths.isEmpty()) {
+        m_statusLabel->setText(tr("浏览器里的在线视频要先下载到本地再拖进来，"
+                                  "直接拖网址导不了。"));
+        return;
+    }
+    static const QStringList kVideoSuffixes = {QStringLiteral("mp4"),
+        QStringLiteral("mov"), QStringLiteral("avi"), QStringLiteral("mkv")};
+    static const QStringList kImageSuffixes = {QStringLiteral("png"),
+        QStringLiteral("jpg"), QStringLiteral("jpeg"), QStringLiteral("exr")};
+    const QString first = localPaths.first();
+    // 文件夹 = 图片序列（按里面的帧排序导）。
+    if (QFileInfo(first).isDir()) {
+        importVideo(first);
+        return;
+    }
+    const QString suffix = QFileInfo(first).suffix().toLower();
+    if (kVideoSuffixes.contains(suffix)) {
         // A-L5：一次拖多个视频，以前一声不吭只导第一个——现在状态栏明说。
-        if (urls.size() > 1) {
+        if (localPaths.size() > 1) {
             m_statusLabel->setText(tr("一次拖了 %1 个视频，只导入第一个：%2；"
                                       "想导别的，一个一个拖。")
-                                       .arg(urls.size())
-                                       .arg(urls.first().fileName()));
+                                       .arg(localPaths.size())
+                                       .arg(QFileInfo(first).fileName()));
         }
-        // B23：以前拖什么都接，拖个音频/图片进来也要等桥走完
-        // ffprobe 才报错。文件对话框有扩展过滤，拖放也要有。
-        const QString path = urls.first().toLocalFile();
-        const QString suffix = QFileInfo(path).suffix().toLower();
-        static const QStringList kVideoSuffixes = {QStringLiteral("mp4"),
-            QStringLiteral("mov"), QStringLiteral("avi"), QStringLiteral("mkv")};
-        if (!kVideoSuffixes.contains(suffix)) {
-            m_statusLabel->setText(tr("拖进来的不是视频：只支持 MP4 / MOV / AVI / MKV"));
-            MatteBoxErrorLog::record(
-                QStringLiteral("import"), tr("拖入视频"), QStringLiteral("NOT_A_VIDEO"),
-                tr("拖进来的不是视频：只支持 MP4 / MOV / AVI / MKV：%1").arg(path));
-            return;
-        }
-        importVideo(path);
+        importVideo(first);
+        return;
     }
+    if (kImageSuffixes.contains(suffix)) {
+        // 多张图片 = 图片序列；一张图片 = 只有 1 帧的序列，也能导。
+        if (localPaths.size() == 1) {
+            importVideo(QFileInfo(first).absolutePath(), localPaths);
+        } else {
+            importVideo(QFileInfo(first).absolutePath(), localPaths);
+        }
+        return;
+    }
+    // B23：以前拖什么都接，拖个音频进来也要等桥走完 ffprobe 才报错。
+    // 文件对话框有扩展过滤，拖放也要有。
+    m_statusLabel->setText(tr("拖进来的不是视频也不是图片序列：只支持 MP4 / MOV / AVI / MKV，"
+                              "或 PNG / JPG / EXR 序列帧。"));
+    MatteBoxErrorLog::record(
+        QStringLiteral("import"), tr("拖入视频"), QStringLiteral("NOT_A_VIDEO"),
+        tr("拖进来的不是视频：只支持 MP4 / MOV / AVI / MKV：%1").arg(first));
 }
 
 void ImportPage::onChooseClicked() {
@@ -206,13 +279,29 @@ void ImportPage::onChooseClicked() {
     }
 }
 
-void ImportPage::importVideo(const QString &path) {
+void ImportPage::onChooseSequenceClicked() {
+    const QString dir = QFileDialog::getExistingDirectory(
+        this, tr("选择图片序列文件夹"),
+        QString(), QFileDialog::ShowDirsOnly);
+    if (!dir.isEmpty()) {
+        importVideo(dir);
+    }
+}
+
+void ImportPage::importVideo(const QString &path, const QStringList &sequenceFiles) {
     if (m_pendingRequest != -1) {
         m_statusLabel->setText(tr("上一个导入还没完，等它跑完再点"));
         return;
     }
     QJsonObject params;
     params[QStringLiteral("path")] = path;
+    if (!sequenceFiles.isEmpty()) {
+        QJsonArray files;
+        for (const QString &f : sequenceFiles) {
+            files.append(f);
+        }
+        params[QStringLiteral("sequence_files")] = files;
+    }
     // window：告诉桥这是哪个窗口调的，桥和 runner 的错按它分文件记
     // （logs/导入.log），导出日志时只导这个窗口的。
     params[QStringLiteral("window")] = QStringLiteral("导入");
@@ -235,6 +324,7 @@ void ImportPage::importVideo(const QString &path) {
 
 void ImportPage::setBusy(bool busy) {
     m_chooseButton->setEnabled(!busy);
+    m_sequenceButton->setEnabled(!busy);
     // R13-1：导入进行中把范围/代理也锁住——导入完 project 里记的
     // startFrame/endFrame 是发请求时那两个旋钮的值，导入途中改了
     // 旋钮，记下来的值就和实际解出来的帧对不上，粗选/精修页的帧号

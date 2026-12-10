@@ -121,6 +121,10 @@ def _run_interruptible(cmd, timeout=3600, label="任务"):
                     raise BridgeError(
                         "TASK_STOPPED",
                         "已停止：%s被用户停掉了，未完成的部分不算成功。" % label)
+                # 暂停时不计超时：runner 被 SIGSTOP 冻住了，时间在走、
+                # 活没干，暂停 10 分钟不能算成“跑了 10 分钟没完”。
+                if _task_paused():
+                    waited -= 0.2
                 if waited >= timeout:
                     _kill_current_proc()
                     raise BridgeError(
@@ -327,6 +331,9 @@ def run_runner(module, payload):
                             "runner 进程已杀掉，之前写出的文件还在输出目录里，"
                             "但不完整，不能当正式结果用；想继续就重新点开始。"
                             % module)
+                    # 暂停时不计超时（同 _run_interruptible：冻住的时间不算跑的时间）。
+                    if _task_paused():
+                        waited -= 0.2
                     if waited >= 3600:
                         proc.kill()
                         raise BridgeError("RUNNER_FAILED",
@@ -403,6 +410,92 @@ def run_runner(module, payload):
 
 
 
+def _task_paused():
+    with _task_lock:
+        task = _current_task
+        return bool(task is not None and task.get("paused"))
+
+
+def _signal_current_proc(sig):
+    """给正在跑的 runner / ffmpeg 子进程发一个信号（暂停用 SIGSTOP，
+    继续用 SIGCONT）。返回 (ok, pid)：没进程在跑回 (False, 0)。
+    Windows 没有 SIGSTOP/SIGCONT，调用方要先判断平台，别在这里炸。"""
+    with _current_runner_lock:
+        proc = _current_runner
+    target = proc
+    if target is None or target.poll() is not None:
+        with _current_proc_lock:
+            target = _current_proc
+    if target is None or target.poll() is not None:
+        return False, 0
+    try:
+        os.kill(target.pid, sig)
+    except (OSError, ProcessLookupError):
+        return False, target.pid
+    return True, target.pid
+
+
+def do_pause_task(params):
+    """暂停当前长任务（pauseTask）：Linux 下给 runner 发 SIGSTOP，
+    进程冻住不动，显存/已写文件原样保留；点“继续”发 SIGCONT 接着跑。
+    注意这不是“断点续跑”：runner 内部没有断点，暂停只是冻住进程，
+    恢复后从冻住的那一刻继续，不用重头来。
+    Windows 没有 SIGSTOP：回 state:unsupported，界面提示用户改点“取消”
+    （取消是真停止，半成品不完整，重跑要从头来）。"""
+    global _current_task
+    with _task_lock:
+        task = _current_task
+    if task is None:
+        return {"paused": False, "state": "idle", "task": None,
+                "message": "当前没有正在跑的任务，不用暂停。"}
+    if task["finished"].is_set():
+        return {"paused": False, "state": "finished",
+                "task": task["method"], "message": "任务已经跑完了，不用暂停。"}
+    if task.get("paused"):
+        return {"paused": True, "state": "paused", "task": task["method"],
+                "message": "任务已经暂停了，点“继续”接着跑。"}
+    if not hasattr(signal, "SIGSTOP"):
+        return {"paused": False, "state": "unsupported",
+                "task": task["method"],
+                "message": "这个系统不支持暂停任务（没有 SIGSTOP）："
+                "想停就点“取消”，取消后重跑要从头来。"}
+    ok, _pid = _signal_current_proc(signal.SIGSTOP)
+    if not ok:
+        return {"paused": False, "state": "idle", "task": task["method"],
+                "message": "任务还没真正开始跑（子进程没起来），不用暂停。"}
+    with _task_lock:
+        task["paused"] = True
+    return {"paused": True, "state": "paused", "task": task["method"],
+            "message": "已暂停：%s 冻住了，点“继续”接着跑。" % task["method"]}
+
+
+def do_resume_task(params):
+    """继续被暂停的任务（resumeTask）：发 SIGCONT 解冻。"""
+    with _task_lock:
+        task = _current_task
+    if task is None:
+        return {"resumed": False, "state": "idle", "task": None,
+                "message": "当前没有正在跑的任务，不用继续。"}
+    if task["finished"].is_set():
+        return {"resumed": False, "state": "finished",
+                "task": task["method"], "message": "任务已经跑完了，不用继续。"}
+    if not task.get("paused"):
+        return {"resumed": False, "state": "running", "task": task["method"],
+                "message": "任务没有暂停，正在跑。"}
+    if not hasattr(signal, "SIGCONT"):
+        return {"resumed": False, "state": "unsupported",
+                "task": task["method"],
+                "message": "这个系统不支持继续任务（没有 SIGCONT）。"}
+    ok, _pid = _signal_current_proc(signal.SIGCONT)
+    with _task_lock:
+        task["paused"] = False
+    if not ok:
+        return {"resumed": False, "state": "idle", "task": task["method"],
+                "message": "子进程已经没了，任务可能已经结束了。"}
+    return {"resumed": True, "state": "running", "task": task["method"],
+            "message": "已继续：%s 从暂停的地方接着跑。" % task["method"]}
+
+
 def do_stop_task(params):
     """停掉当前正在跑的长任务（stopTask）。
     界面上的“停止”按钮调它。流程：置停止标志 → 杀 runner/ffmpeg
@@ -435,6 +528,12 @@ def do_stop_task(params):
         return {"stopped": False, "state": "idle", "task": task["method"],
                 "message": "任务还没真正开始跑，不用停。"}
     task["stop_event"].set()
+    # 暂停中的任务要先解冻（SIGCONT）再杀：被 SIGSTOP 冻住的进程收不到
+    # SIGTERM，terminate 会等满 3 秒才升级成 SIGKILL，白白多等。
+    if task.get("paused") and hasattr(signal, "SIGCONT"):
+        _signal_current_proc(signal.SIGCONT)
+        with _task_lock:
+            task["paused"] = False
     _kill_current_proc()
     thread.join(timeout=10)
     partial = dict(task["partial"])

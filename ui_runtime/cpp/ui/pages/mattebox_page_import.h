@@ -28,12 +28,18 @@ protected:
 
 private slots:
     void onChooseClicked();
+    void onChooseSequenceClicked();
     void onBridgeRequestFinished(int id, bool ok, const QJsonObject &payload);
     void onTimelineFrameChanged(int frame);
+    // 拖放处理（页面 dropEvent 和大画面 fileDropped 都走这里）：
+    // 视频、图片序列文件夹、多张图片都接；在线网址明说导不了。
+    void handleDroppedPaths(const QStringList &paths);
 
 private:
     void setBusy(bool busy);
-    void importVideo(const QString &path);
+    // sequenceFiles：一串图片文件（拖了多个图片进来时当序列帧导）；
+    // path 是文件夹时也当序列帧导（桥按文件夹里的 PNG/JPG 排序取帧）。
+    void importVideo(const QString &path, const QStringList &sequenceFiles = {});
     void loadParams();
     void saveParams();
     // 把 m_project 里已导入的视频显示出来（首帧预览 + 信息行）。
@@ -53,6 +59,7 @@ private:
     QSpinBox *m_startFrame = nullptr;
     QSpinBox *m_endFrame = nullptr;
     ActionButton *m_chooseButton = nullptr;
+    ActionButton *m_sequenceButton = nullptr;  // “导入图片序列”：选文件夹
     QLabel *m_statusLabel = nullptr;
     int m_pendingRequest = -1;
 };

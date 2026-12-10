@@ -1,12 +1,15 @@
 #pragma once
 
 // 抠像页：MatAnyone2 出前景 + alpha。实现见 mattebox_page_matte.cpp。
+// 第 3 轮（CC 2026-12-10）：开始按钮搬到时间轴行最右（绿色大按钮，
+// 跑起来变暂停/取消），预览切换搬到查看器顶栏，右边不再有“预览”卡，
+// 工具栏那行（开始/停止/导出日志）整个拿掉：停止走时间轴的“取消”，
+// 导出日志走查看器顶栏。快捷键 Ctrl+R 开始抠像。
 
 #include "mattebox_page_shared.h"
 #include "../controls/task_progress.h"
 
 // 抠像页：MatAnyone 2 时间抠像。参数名见 docs/SPEC，默认值 5060 Ti 推荐。
-// 快捷键 Ctrl+R 开始抠像。
 
 class MatteboxBridgeClient;
 class SegmentedControl;
@@ -17,17 +20,28 @@ public:
     explicit MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                        QWidget *parent = nullptr);
 
+public slots:
+    // F12（渲染）从主窗口调进来：和点时间轴的“开始抠像”同一个动作。
+    void requestStart() { onMatteClicked(); }
+
 signals:
     // 没装模型时提示行里的“打开模型管理”按钮点的：主窗口接住开弹窗。
     void openModelManagerRequested();
+    // 视频/图片序列拖到大画面上：主窗口接住，切到导入页导入。
+    void importFileRequested(const QStringList &paths);
 
 private slots:
     void onPresetChanged(int index);
     void onMatteClicked();
+    void onPauseClicked();
+    void onResumeClicked();
+    void onPauseFinished(bool ok, const QJsonObject &payload);
     void onBridgeRequestFinished(int id, bool ok, const QJsonObject &payload);
     void onBridgeEvent(const QString &name, const QJsonObject &data);
     void onViewChanged(int index);
     void onTimelineFrameChanged(int frame);
+    void onTimelineRangeChanged(int inFrame, int outFrame);
+    void onExportLogClicked();
 
 private:
     void setBusy(bool busy);
@@ -39,14 +53,20 @@ private:
     // 按视图（原片/前景/Alpha/合成）换 B 显示的图片：从工程里的
     // 前景/alpha 序列取当前帧；没跑出结果时 B 留空，查看器显示“还没有结果”。
     void updateResultPreview();
+    // 快捷键改视图/通道时走这里：切查看器 + 刷新 B 预览。
+    void setView(int index);
+    void setChannel(int channel);
     MatteboxBridgeClient *m_bridge = nullptr;
     MatteBoxProjectPtr m_project;
+    int m_segmentBase = 0;  // 导入时截取段在原片里的起始帧：时间轴的
+                            // 入/出点是段内帧号，抠像发给桥的是绝对帧号，
+                            // 绝对 = 段内 + m_segmentBase。
     QComboBox *m_presetCombo = nullptr;
     QJsonArray m_presets;  // B7：从桥的 getDefaults 读来的预设，别在界面
                            // 里另写一份硬编码，否则两边迟早漂移。
     QComboBox *m_modelCombo = nullptr;
-    // 参数行都是 PageShared 的公用滑条（makeSliderRow）：标签左、
-    // 滑条中间、数值右对齐；页里不自己拼滑条。
+    // 参数行都是 PageShared 的公用滑条（makeSliderRow）：两段式——
+    // 上行标签+数值、中间细滑条通栏、下行最小/最大值小字。
     // 平滑强度是 0-100 的滑条，存取时 /100 换算成 0.00-1.00。
     QSlider *m_warmup = nullptr;
     QSlider *m_erode = nullptr;
@@ -58,21 +78,17 @@ private:
     PageShared::Switch *m_temporalSmooth = nullptr;
     QSlider *m_smoothStrength = nullptr;
     QSlider *m_deflicker = nullptr;
-    // 预览切换：SegmentedControl 原片 / 前景 / Alpha / 合成，
-    // 点哪个 B 就显示哪个（以前是置灰的下拉）。
-    SegmentedControl *m_previewSeg = nullptr;
-    ActionButton *m_matteButton = nullptr;
     // 界面重设计：中间大画面（默认 A/B 擦除）+ 底部时间轴 + 右边卡片。
     PageShared::CompareViewer *m_viewer = nullptr;
     PageShared::TimelineBar *m_timeline = nullptr;
     QWidget *m_modelHint = nullptr;  // 没装模型时的提示行（不是模型条目）
-    // 停止 + 导出日志在工具栏的 MatteTaskBar 里（mattebox_task_bar.h），
-    // 不是这里的取消按钮：以前的 m_cancelButton 是置灰的 Phase 2 占位，
-    // CC 2026-12-10 决定加真实停止按钮后由 MatteTaskBar 接替。
+    // 停止 + 导出日志：工具栏那行拿掉了，但停止逻辑还在 MatteTaskBar
+    // 里（不占布局、隐藏着）：时间轴的“取消”按钮调它的 requestStop()，
+    // 走同一条停止协议；导出日志走查看器顶栏的按钮。
+    MatteTaskBar *m_taskBar = nullptr;
     TaskProgress *m_progress = nullptr;
     QLabel *m_statusLabel = nullptr;
     MarkdownView *m_outputView = nullptr;
     int m_pendingRequest = -1;
     QString m_pendingAction;
 };
-

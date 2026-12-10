@@ -13,6 +13,7 @@
 #include <QImageReader>
 #include <QLabel>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPixmapCache>
 #include <QApplication>
 #include <QMouseEvent>
@@ -20,6 +21,7 @@
 #include <QContextMenuEvent>
 #include <QVariantAnimation>
 #include <QScopedValueRollback>
+#include <cmath>
 #include <QMenu>
 #include <QWindow>
 #include <algorithm>
@@ -67,10 +69,69 @@ protected:
         if(m_kind=="Command")icon().paint(&p,target,Qt::AlignCenter,isEnabled()?QIcon::Normal:QIcon::Disabled);
         else {
             const auto pixmap=captionIcon(name,Theme::dark||(m_kind=="Close"&&hovered),devicePixelRatioF());
-            p.drawPixmap(QRectF(center-QPointF(size.width()/2,size.height()/2),size),pixmap,QRectF(pixmap.rect()));
+            if(!pixmap.isNull()){
+                p.drawPixmap(QRectF(center-QPointF(size.width()/2,size.height()/2),size),pixmap,QRectF(pixmap.rect()));
+            }else{
+                // 图标文件缺失时的矢量兜底（CC 2026-12-10：第 3 轮）：
+                // ui_runtime/resources/icons/ui/dark/*.png 在这台 Linux
+                // 上是空目录，RasterIcons 读不到图，标题栏 6 个按钮
+                // （主题色/主题/固定/最小化/最大化/关闭）全都画不出来，
+                // 用户以为按钮不存在。图标文件在就用文件，没有就画线条，
+                // 按钮功能不变，Windows 上有了图标文件还是走图标。
+                drawFallbackGlyph(p,center,size.width());
+            }
         }
         if(hasFocus()&&window()->testAttribute(Qt::WA_KeyboardFocusChange)){
             PixelPaint::roundedSurface(p,QRectF(rect()).adjusted(1,1,-1,-1),6,Qt::transparent,Theme::accent);
+        }
+    }
+    // 没图标文件时按种类画线条字形：最小化一条横线，最大化一个方框
+    // （还原是两个叠方框），关闭一个叉，主题是太阳/月亮，主题色是
+    // 调色盘，固定是图钉。颜色跟主题走，深色白线、浅色黑线。
+    void drawFallbackGlyph(QPainter &p,const QPointF &center,qreal size) const {
+        const QColor ink=(m_kind=="Close"&&PopupSurface::pointerOver(this,QCursor::pos()))
+            ?QColor("#ffffff"):(Theme::dark?QColor("#e8e8e8"):QColor("#222222"));
+        const qreal h=size/2;  // 字形半宽
+        QPen pen(ink,2,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin);
+        p.setPen(pen);
+        p.setBrush(Qt::NoBrush);
+        if(m_kind=="Minimize"){
+            p.drawLine(QPointF(center.x()-h,center.y()),QPointF(center.x()+h,center.y()));
+        }else if(m_kind=="Maximize"){
+            if(restored){
+                p.drawRect(QRectF(center.x()-h*0.4,center.y()-h*0.7,h*1.2,h*1.2));
+                p.drawRect(QRectF(center.x()-h*0.8,center.y()-h*0.3,h*1.2,h*1.2));
+            }else{
+                p.drawRect(QRectF(center.x()-h,center.y()-h,h*2,h*2));
+            }
+        }else if(m_kind=="Close"){
+            p.drawLine(QPointF(center.x()-h,center.y()-h),QPointF(center.x()+h,center.y()+h));
+            p.drawLine(QPointF(center.x()+h,center.y()-h),QPointF(center.x()-h,center.y()+h));
+        }else if(m_kind=="Theme"){
+            if(Theme::dark){
+                // 太阳：圆 + 8 根短射线
+                p.drawEllipse(QPointF(center),h*0.45,h*0.45);
+                for(int i=0;i<8;++i){
+                    const qreal a=i*3.141592653589793/4;
+                    const QPointF d(std::cos(a),std::sin(a));
+                    p.drawLine(center+d*h*0.65,center+d*h);
+                }
+            }else{
+                // 月亮：两个圆相减的月牙
+                QPainterPath outer;outer.addEllipse(QPointF(center),h,h);
+                QPainterPath inner;inner.addEllipse(center+QPointF(h*0.45,-h*0.25),h*0.85,h*0.85);
+                p.fillPath(outer.subtracted(inner),ink);
+            }
+        }else if(m_kind=="Palette"){
+            p.drawEllipse(QPointF(center),h,h);
+            p.setBrush(ink);
+            for(const QPointF &dot:{QPointF(-h*0.4,-h*0.3),QPointF(h*0.35,-h*0.45),QPointF(h*0.15,h*0.35)}){
+                p.drawEllipse(center+dot,1.5,1.5);
+            }
+        }else if(m_kind=="Pin"){
+            p.drawLine(QPointF(center.x()-h*0.5,center.y()+h*0.8),QPointF(center.x()+h*0.5,center.y()-h*0.8));
+            p.setBrush(ink);
+            p.drawEllipse(QPointF(center.x()-h*0.5,center.y()+h*0.8),2.2,2.2);
         }
     }
 };
@@ -106,6 +167,14 @@ TitleBar::TitleBar(QWidget *parent):QWidget(parent){
     minimizeButton=new CaptionButton("Minimize",this);
     maximizeButton=new CaptionButton("Maximize",this);
     closeButton=new CaptionButton("Close",this);
+    // 标题栏按钮的中文提示（CC 2026-12-10：第 3 轮）：以前最小化/
+    // 最大化/关闭三个按钮根本没 tooltip，鼠标放上去不知道是干嘛的。
+    themeButton->setToolTip(tr("切换主题（深色 / 浅色）"));
+    paletteButton->setToolTip(tr("主题颜色"));
+    pinButton->setToolTip(tr("固定窗口（置顶）"));
+    minimizeButton->setToolTip(tr("最小化"));
+    maximizeButton->setToolTip(tr("最大化 / 还原"));
+    closeButton->setToolTip(tr("关闭"));
     for(auto *button:{paletteButton,themeButton,pinButton,minimizeButton,maximizeButton,closeButton}){
         if(button==minimizeButton){
             auto *separator=new CaptionSeparator(this,8);

@@ -29,6 +29,12 @@ public:
     // 导出日志按它分文件；statusLabel：显示“已停止：……”那行字的地方。
     explicit MatteTaskBar(MatteboxBridgeClient *bridge, const QString &windowKey,
                           QLabel *statusLabel, QWidget *parent = nullptr);
+    // 抠像页的“取消”按钮（查看器顶栏）和这里的“停止”是同一个动作：
+    // 顶栏点了取消就调它，和点工具栏的停止走同一条停止协议。
+    void requestStop() { onStopClicked(); }
+    // 抠像页把停止收进顶栏的“取消”按钮后，工具栏里只留“导出日志”：
+    // 两个停止按钮摆在一起是重复的。别的页不动，停止还在这里。
+    void setStopVisible(bool visible);
 
 private slots:
     void onStopClicked();

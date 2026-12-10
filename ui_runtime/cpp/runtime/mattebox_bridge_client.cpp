@@ -28,6 +28,9 @@ MatteboxBridgeClient::MatteboxBridgeClient(const QString &appDir,
     m_stopTimer.setSingleShot(true);
     connect(&m_stopTimer, &QTimer::timeout, this,
             &MatteboxBridgeClient::onStopTimeout);
+    m_pauseTimer.setSingleShot(true);
+    connect(&m_pauseTimer, &QTimer::timeout, this,
+            &MatteboxBridgeClient::onPauseTimeout);
 }
 
 MatteboxBridgeClient::~MatteboxBridgeClient() { stop(); }
@@ -75,6 +78,8 @@ void MatteboxBridgeClient::stop() {
     m_timeoutTimer.stop();
     m_stopTimer.stop();
     m_stopId = -1;
+    m_pauseTimer.stop();
+    m_pauseId = -1;
     failPending(QStringLiteral("正在退出"));
     m_timedOutId = -1;  // 桥都要停了，没有“还在跑的旧任务”了
     // 先关 stdin，让桥自己收尾退出；等 2 秒，超时 terminate，再超时 kill。
@@ -167,6 +172,55 @@ bool MatteboxBridgeClient::stopCurrentTask() {
     return true;
 }
 
+bool MatteboxBridgeClient::sendControlRequest(const QString &method,
+                                              int &slotId, QTimer &timer) {
+    // 插队请求（stop / pause / resume）的公共发送：不占 m_pendingId，
+    // 不碰任务锁；没任务在跑、或这一个槽已经在等回包，返回 false。
+    if (!isRunning() || (m_pendingId == -1 && m_timedOutId == -1)) {
+        return false;
+    }
+    if (slotId != -1) {
+        return false;  // 已经在等这个操作的回包了，别连点发两遍。
+    }
+    const int id = m_nextId++;
+    QJsonObject request;
+    request[QStringLiteral("id")] = id;
+    request[QStringLiteral("method")] = method;
+    request[QStringLiteral("params")] = QJsonObject();
+    const QByteArray line =
+        QJsonDocument(request).toJson(QJsonDocument::Compact) + "\n";
+    slotId = id;
+    if (m_process->write(line) != line.size()) {
+        slotId = -1;
+        emit bridgeError(QStringLiteral("控制请求没发出去（管道可能断了），请重试。"));
+        return false;
+    }
+    timer.start(15000);
+    return true;
+}
+
+bool MatteboxBridgeClient::pauseCurrentTask() {
+    return sendControlRequest(QStringLiteral("pauseTask"), m_pauseId,
+                              m_pauseTimer);
+}
+
+bool MatteboxBridgeClient::resumeCurrentTask() {
+    return sendControlRequest(QStringLiteral("resumeTask"), m_pauseId,
+                              m_pauseTimer);
+}
+
+void MatteboxBridgeClient::onPauseTimeout() {
+    // 暂停/继续 15 秒没回：只算这次操作没确认，任务本身还在桥里跑
+    // （冻住还是没冻住，以桥为准，下次点暂停/继续会再问一次）。
+    // 导航锁不动——暂停本来就不解开导航。
+    m_pauseId = -1;
+    QJsonObject payload;
+    payload[QStringLiteral("code")] = QStringLiteral("PAUSE_TIMEOUT");
+    payload[QStringLiteral("message")] =
+        QStringLiteral("暂停/继续 15 秒没回：桥可能正忙，再点一次试试。");
+    emit pauseFinished(false, payload);
+}
+
 void MatteboxBridgeClient::onStopTimeout() {
     // 停止 15 秒没回：不能让界面一直等着——解开导航锁（failsafe），
     // 任务的回包晚到了会被当成超时旧任务丢掉（m_timedOutId），
@@ -246,6 +300,18 @@ void MatteboxBridgeClient::handleLine(const QByteArray &line) {
         // 页面以为用户点了停止。没 id 的行直接忽略。
         emit bridgeError(QStringLiteral("桥回了一行没有 id 的数据，已忽略"
                                         "（看桥日志）。"));
+        return;
+    }
+    if (m_pauseId != -1 && id == m_pauseId) {
+        // pauseTask / resumeTask 的回包：只告诉点了按钮的页面结果，
+        // 不碰导航锁、不碰 m_pendingId（长任务的回包另走）。
+        m_pauseId = -1;
+        m_pauseTimer.stop();
+        const bool pauseOk = obj.value(QStringLiteral("ok")).toBool(false);
+        const QJsonObject pausePayload =
+            pauseOk ? obj.value(QStringLiteral("result")).toObject()
+                    : obj.value(QStringLiteral("error")).toObject();
+        emit pauseFinished(pauseOk, pausePayload);
         return;
     }
     if (m_stopId != -1 && id == m_stopId) {
@@ -341,6 +407,15 @@ void MatteboxBridgeClient::onProcessFinished(int exitCode,
         payload[QStringLiteral("message")] =
             QStringLiteral("桥退出了，任务已随桥一起停了，导航已解开。");
         emit stopFinished(false, payload);
+    }
+    if (m_pauseId != -1) {
+        m_pauseId = -1;
+        m_pauseTimer.stop();
+        QJsonObject payload;
+        payload[QStringLiteral("code")] = QStringLiteral("BRIDGE_GONE");
+        payload[QStringLiteral("message")] =
+            QStringLiteral("桥退出了，任务已随桥一起停了。");
+        emit pauseFinished(false, payload);
     }
     if (m_stopping) {
         return;

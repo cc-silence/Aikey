@@ -1,0 +1,268 @@
+// MatteBox 快捷键：Fusion 9.0.2 默认表 + 设置窗口。见 .h 的说明。
+
+#include "mattebox_shortcuts.h"
+
+#include <QCoreApplication>
+#include <QObject>
+
+#include "../pages/mattebox_page_shared.h"
+
+#include <QHeaderView>
+#include <QKeySequenceEdit>
+#include <QLabel>
+#include <QPushButton>
+#include <QTableWidget>
+#include <QVBoxLayout>
+
+namespace MatteboxShortcuts {
+
+QList<Action> actions() {
+    // implemented=false 的行：快捷键栏不给改，状态写清没有这个功能。
+    return {
+        {QStringLiteral("play_pause"), QCoreApplication::translate("MatteboxShortcuts", "播放 / 暂停"), QCoreApplication::translate("MatteboxShortcuts", "播放"),
+         QStringLiteral("Space"), QString(), true, QString()},
+        {QStringLiteral("reverse"), QCoreApplication::translate("MatteboxShortcuts", "倒放"), QCoreApplication::translate("MatteboxShortcuts", "播放"),
+         QStringLiteral("J"), QString(), true,
+         QCoreApplication::translate("MatteboxShortcuts", "未在 Fusion 9 手册中证实，待 CC 在 Fusion 9.0.2 上核实")},
+        {QStringLiteral("stop_play"), QCoreApplication::translate("MatteboxShortcuts", "停止播放"), QCoreApplication::translate("MatteboxShortcuts", "播放"),
+         QStringLiteral("K"), QString(), true,
+         QCoreApplication::translate("MatteboxShortcuts", "未在 Fusion 9 手册中证实，待 CC 在 Fusion 9.0.2 上核实")},
+        {QStringLiteral("forward"), QCoreApplication::translate("MatteboxShortcuts", "正放"), QCoreApplication::translate("MatteboxShortcuts", "播放"),
+         QStringLiteral("L"), QString(), true,
+         QCoreApplication::translate("MatteboxShortcuts", "未在 Fusion 9 手册中证实，待 CC 在 Fusion 9.0.2 上核实")},
+        {QStringLiteral("prev_frame"), QCoreApplication::translate("MatteboxShortcuts", "上一帧"), QCoreApplication::translate("MatteboxShortcuts", "播放"),
+         QStringLiteral("["), QStringLiteral("Left"), true, QString()},
+        {QStringLiteral("next_frame"), QCoreApplication::translate("MatteboxShortcuts", "下一帧"), QCoreApplication::translate("MatteboxShortcuts", "播放"),
+         QStringLiteral("]"), QStringLiteral("Right"), true, QString()},
+        {QStringLiteral("jump10_back"), QCoreApplication::translate("MatteboxShortcuts", "后退 10 帧"), QCoreApplication::translate("MatteboxShortcuts", "播放"),
+         QStringLiteral("Shift+Left"), QString(), true,
+         QCoreApplication::translate("MatteboxShortcuts", "MatteBox 自定义默认（非 Fusion 9 默认），可改键")},
+        {QStringLiteral("jump10_fwd"), QCoreApplication::translate("MatteboxShortcuts", "前进 10 帧"), QCoreApplication::translate("MatteboxShortcuts", "播放"),
+         QStringLiteral("Shift+Right"), QString(), true,
+         QCoreApplication::translate("MatteboxShortcuts", "MatteBox 自定义默认（非 Fusion 9 默认），可改键")},
+        {QStringLiteral("range_start"), QCoreApplication::translate("MatteboxShortcuts", "到渲染范围开头"), QCoreApplication::translate("MatteboxShortcuts", "播放"),
+         QStringLiteral("Ctrl+["), QString(), true, QString()},
+        {QStringLiteral("range_end"), QCoreApplication::translate("MatteboxShortcuts", "到渲染范围结尾"), QCoreApplication::translate("MatteboxShortcuts", "播放"),
+         QStringLiteral("Ctrl+]"), QString(), true, QString()},
+        {QStringLiteral("prev_keyframe"), QCoreApplication::translate("MatteboxShortcuts", "上一个关键帧"), QCoreApplication::translate("MatteboxShortcuts", "播放"),
+         QStringLiteral("Alt+["), QString(), false,
+         QCoreApplication::translate("MatteboxShortcuts", "MatteBox 没有关键帧轨道")},
+        {QStringLiteral("next_keyframe"), QCoreApplication::translate("MatteboxShortcuts", "下一个关键帧"), QCoreApplication::translate("MatteboxShortcuts", "播放"),
+         QStringLiteral("Alt+]"), QString(), false,
+         QCoreApplication::translate("MatteboxShortcuts", "MatteBox 没有关键帧轨道")},
+        {QStringLiteral("viewer_left"), QCoreApplication::translate("MatteboxShortcuts", "左查看器（A 原片）"), QCoreApplication::translate("MatteboxShortcuts", "查看器"),
+         QStringLiteral("1"), QString(), true, QString()},
+        {QStringLiteral("viewer_right"), QCoreApplication::translate("MatteboxShortcuts", "右查看器（B 结果）"), QCoreApplication::translate("MatteboxShortcuts", "查看器"),
+         QStringLiteral("2"), QString(), true, QString()},
+        {QStringLiteral("buffer_a"), QCoreApplication::translate("MatteboxShortcuts", "A 缓冲"), QCoreApplication::translate("MatteboxShortcuts", "查看器"),
+         QStringLiteral(","), QString(), true, QString()},
+        {QStringLiteral("buffer_b"), QCoreApplication::translate("MatteboxShortcuts", "B 缓冲"), QCoreApplication::translate("MatteboxShortcuts", "查看器"),
+         QStringLiteral("."), QString(), true, QString()},
+        {QStringLiteral("toggle_wipe"), QCoreApplication::translate("MatteboxShortcuts", "切换擦除（A/B 对比开关）"), QCoreApplication::translate("MatteboxShortcuts", "查看器"),
+         QStringLiteral("/"), QString(), true, QString()},
+        {QStringLiteral("channel_r"), QCoreApplication::translate("MatteboxShortcuts", "看红色通道"), QCoreApplication::translate("MatteboxShortcuts", "通道"),
+         QStringLiteral("R"), QString(), true, QString()},
+        {QStringLiteral("channel_g"), QCoreApplication::translate("MatteboxShortcuts", "看绿色通道"), QCoreApplication::translate("MatteboxShortcuts", "通道"),
+         QStringLiteral("G"), QString(), true, QString()},
+        {QStringLiteral("channel_b"), QCoreApplication::translate("MatteboxShortcuts", "看蓝色通道"), QCoreApplication::translate("MatteboxShortcuts", "通道"),
+         QStringLiteral("B"), QString(), true, QString()},
+        {QStringLiteral("channel_a"), QCoreApplication::translate("MatteboxShortcuts", "看 Alpha 通道"), QCoreApplication::translate("MatteboxShortcuts", "通道"),
+         QStringLiteral("A"), QString(), true, QString()},
+        {QStringLiteral("channel_c"), QCoreApplication::translate("MatteboxShortcuts", "看全彩"), QCoreApplication::translate("MatteboxShortcuts", "通道"),
+         QStringLiteral("C"), QString(), true, QString()},
+        {QStringLiteral("channel_m"), QCoreApplication::translate("MatteboxShortcuts", "看遮罩"), QCoreApplication::translate("MatteboxShortcuts", "通道"),
+         QStringLiteral("M"), QString(), true,
+         QCoreApplication::translate("MatteboxShortcuts", "遮罩即 Alpha，显示 Alpha 灰度")},
+        {QStringLiteral("channel_z"), QCoreApplication::translate("MatteboxShortcuts", "看深度"), QCoreApplication::translate("MatteboxShortcuts", "通道"),
+         QStringLiteral("Z"), QString(), false,
+         QCoreApplication::translate("MatteboxShortcuts", "MatteBox 不出深度通道")},
+        {QStringLiteral("fit_viewer"), QCoreApplication::translate("MatteboxShortcuts", "适应窗口"), QCoreApplication::translate("MatteboxShortcuts", "查看器"),
+         QStringLiteral("Ctrl+F"), QString(), true,
+         QCoreApplication::translate("MatteboxShortcuts", "查看器里是适应；流程面板里 Ctrl+F 是查找（MatteBox 没有流程面板）")},
+        {QStringLiteral("zoom_100"), QCoreApplication::translate("MatteboxShortcuts", "100% 显示"), QCoreApplication::translate("MatteboxShortcuts", "查看器"),
+         QStringLiteral("Ctrl+1"), QString(), true, QString()},
+        {QStringLiteral("zoom_in"), QCoreApplication::translate("MatteboxShortcuts", "放大"), QCoreApplication::translate("MatteboxShortcuts", "查看器"),
+         QStringLiteral("="), QStringLiteral("Num++"), true, QString()},
+        {QStringLiteral("zoom_out"), QCoreApplication::translate("MatteboxShortcuts", "缩小"), QCoreApplication::translate("MatteboxShortcuts", "查看器"),
+         QStringLiteral("-"), QStringLiteral("Num+-"), true, QString()},
+        {QStringLiteral("toggle_views"), QCoreApplication::translate("MatteboxShortcuts", "隐藏 / 显示面板"), QCoreApplication::translate("MatteboxShortcuts", "视图"),
+         QStringLiteral("F4"), QString(), true,
+         QCoreApplication::translate("MatteboxShortcuts", "MatteBox 里是隐藏/显示左侧导航")},
+        {QStringLiteral("flow_view"), QCoreApplication::translate("MatteboxShortcuts", "流程视图（Flow）"), QCoreApplication::translate("MatteboxShortcuts", "视图"),
+         QStringLiteral("F5"), QString(), false,
+         QCoreApplication::translate("MatteboxShortcuts", "MatteBox 没有节点流程视图")},
+        {QStringLiteral("timeline_view"), QCoreApplication::translate("MatteboxShortcuts", "时间轴（切到抠像页）"), QCoreApplication::translate("MatteboxShortcuts", "视图"),
+         QStringLiteral("F7"), QString(), true, QString()},
+        {QStringLiteral("spline_view"), QCoreApplication::translate("MatteboxShortcuts", "样条视图（Spline）"), QCoreApplication::translate("MatteboxShortcuts", "视图"),
+         QStringLiteral("F8"), QString(), false,
+         QCoreApplication::translate("MatteboxShortcuts", "MatteBox 没有样条视图")},
+        {QStringLiteral("tool_controls"), QCoreApplication::translate("MatteboxShortcuts", "工具控制"), QCoreApplication::translate("MatteboxShortcuts", "视图"),
+         QStringLiteral("F10"), QString(), false,
+         QCoreApplication::translate("MatteboxShortcuts", "MatteBox 没有 Fusion 工具面板")},
+        {QStringLiteral("render"), QCoreApplication::translate("MatteboxShortcuts", "渲染（开始抠像）"), QCoreApplication::translate("MatteboxShortcuts", "视图"),
+         QStringLiteral("F12"), QString(), true, QString()},
+        {QStringLiteral("add_tool"), QCoreApplication::translate("MatteboxShortcuts", "加工具（MatteBox 自定义）"), QCoreApplication::translate("MatteboxShortcuts", "视图"),
+         QStringLiteral("Shift+Space"), QString(), false,
+         QCoreApplication::translate("MatteboxShortcuts", "MatteBox 自定义默认，非 Fusion 9 原生；MatteBox 没有工具箱，未接通")},
+        {QStringLiteral("save"), QCoreApplication::translate("MatteboxShortcuts", "保存（抠像页参数）"), QCoreApplication::translate("MatteboxShortcuts", "文件"),
+         QStringLiteral("Ctrl+S"), QString(), true, QString()},
+        {QStringLiteral("open"), QCoreApplication::translate("MatteboxShortcuts", "打开（去导入页选视频）"), QCoreApplication::translate("MatteboxShortcuts", "文件"),
+         QStringLiteral("Ctrl+O"), QString(), true, QString()},
+        {QStringLiteral("undo"), QCoreApplication::translate("MatteboxShortcuts", "撤销"), QCoreApplication::translate("MatteboxShortcuts", "文件"),
+         QStringLiteral("Ctrl+Z"), QString(), false,
+         QCoreApplication::translate("MatteboxShortcuts", "MatteBox 还没有撤销栈")},
+        {QStringLiteral("redo"), QCoreApplication::translate("MatteboxShortcuts", "重做"), QCoreApplication::translate("MatteboxShortcuts", "文件"),
+         QStringLiteral("Ctrl+Y"), QString(), false,
+         QCoreApplication::translate("MatteboxShortcuts", "MatteBox 还没有撤销栈")},
+    };
+}
+
+const Action *findAction(const QString &id) {
+    // 返回指向静态表的指针：actions() 每次建新表，指针不能跨调用留。
+    // 这里用函数内静态表，调用方只读、不存。
+    static const QList<Action> kActions = actions();
+    for (const Action &a : kActions) {
+        if (a.id == id) {
+            return &a;
+        }
+    }
+    return nullptr;
+}
+
+static QString settingsKey(const QString &id, bool alt) {
+    return QStringLiteral("mattebox/shortcuts/%1%2")
+        .arg(id, alt ? QStringLiteral("_alt") : QString());
+}
+
+QKeySequence sequence(const QString &id, bool alt) {
+    const Action *action = findAction(id);
+    if (!action) {
+        return QKeySequence();
+    }
+    const QString saved =
+        PageShared::settingsValue(settingsKey(id, alt), QString()).toString();
+    if (saved.isEmpty() && PageShared::settingsValue(settingsKey(id, alt),
+                                                      QVariant()).isValid()) {
+        // 存了空字符串 = 用户主动清空了这个键，不回落到默认。
+        return QKeySequence();
+    }
+    if (!saved.isEmpty()) {
+        return QKeySequence(saved);
+    }
+    return QKeySequence(alt ? action->defaultAlt : action->defaultSeq);
+}
+
+void setSequence(const QString &id, const QKeySequence &seq, bool alt) {
+    PageShared::setSettingsValue(settingsKey(id, alt),
+                                 seq.toString(QKeySequence::NativeText));
+}
+
+void restoreDefaults() {
+    for (const Action &a : actions()) {
+        PageShared::setSettingsValue(settingsKey(a.id, false), a.defaultSeq);
+        PageShared::setSettingsValue(settingsKey(a.id, true), a.defaultAlt);
+    }
+}
+
+QWidget *buildSettingsBody(QWidget *parent) {
+    auto *body = new QWidget(parent);
+    auto *layout = new QVBoxLayout(body);
+    layout->setContentsMargins(16, 16, 16, 16);
+    layout->setSpacing(12);
+    auto *hint = new QLabel(
+        QCoreApplication::translate("MatteboxShortcuts", "Fusion 9（2017）手册核实的默认键位；9.0.2 的小差别以 CC 机器上的为准。点一下快捷键那格，直接按新键就改好了，"
+           "改完立刻保存；切一次页后新键生效。标“未接通”的动作 MatteBox "
+           "里没有对应功能，改不了。"), body);
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+    auto *table = new QTableWidget(body);
+    const QList<Action> list = actions();
+    table->setRowCount(list.size());
+    table->setColumnCount(4);
+    table->setHorizontalHeaderLabels(
+        {QCoreApplication::translate("MatteboxShortcuts", "分组"), QCoreApplication::translate("MatteboxShortcuts", "动作"), QCoreApplication::translate("MatteboxShortcuts", "快捷键"), QCoreApplication::translate("MatteboxShortcuts", "状态")});
+    table->horizontalHeader()->setStretchLastSection(true);
+    table->verticalHeader()->setVisible(false);
+    table->setSelectionMode(QTableWidget::NoSelection);
+    table->setEditTriggers(QTableWidget::NoEditTriggers);
+    // 第 3 轮：状态栏有长备注（JKL 未证实、MatteBox 自定义等），允许换行、
+    // 行高按内容来，别截成“已接通：未在…”。表格至少 430 高，不然窗口
+    // 按 sizeHint 只开 640x545，恢复按钮会盖住第 8 行。
+    table->setWordWrap(true);
+    table->verticalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    table->setMinimumHeight(400);
+    auto *status = new QLabel(QCoreApplication::translate("MatteboxShortcuts", "就绪"), body);
+    for (int row = 0; row < list.size(); ++row) {
+        const Action &a = list[row];
+        auto *groupItem = new QTableWidgetItem(a.group);
+        auto *labelItem = new QTableWidgetItem(a.label);
+        for (auto *item : {groupItem, labelItem}) {
+            item->setFlags(Qt::ItemIsEnabled);
+        }
+        table->setItem(row, 0, groupItem);
+        table->setItem(row, 1, labelItem);
+        if (a.implemented) {
+            auto *edit = new QKeySequenceEdit(table);
+            edit->setKeySequence(sequence(a.id));
+            edit->setToolTip(QCoreApplication::translate("MatteboxShortcuts", "点一下，直接按新键；按 Backspace 清空（不绑定）。"));
+            QObject::connect(edit, &QKeySequenceEdit::keySequenceChanged,
+                             [a, status](const QKeySequence &seq) {
+                                 setSequence(a.id, seq);
+                                 status->setText(
+                                     QCoreApplication::translate("MatteboxShortcuts", "已保存：%1 改成 %2，切一次页后生效。")
+                                         .arg(a.label)
+                                         .arg(seq.toString(QKeySequence::NativeText)));
+                             });
+            table->setCellWidget(row, 2, edit);
+            if (!a.defaultAlt.isEmpty()) {
+                edit->setToolTip(
+                    QCoreApplication::translate("MatteboxShortcuts", "主快捷键（备用键 %1 也能按，在表里改不了，恢复默认可还原）。")
+                        .arg(a.defaultAlt));
+            }
+            auto *stateItem = new QTableWidgetItem(
+                a.note.isEmpty()
+                    ? QCoreApplication::translate("MatteboxShortcuts", "已接通")
+                    : QCoreApplication::translate("MatteboxShortcuts", "已接通：") + a.note);
+            stateItem->setFlags(Qt::ItemIsEnabled);
+            table->setItem(row, 3, stateItem);
+        } else {
+            auto *emptyItem = new QTableWidgetItem(QCoreApplication::translate("MatteboxShortcuts", "—"));
+            emptyItem->setFlags(Qt::ItemIsEnabled);
+            table->setItem(row, 2, emptyItem);
+            auto *stateItem = new QTableWidgetItem(QCoreApplication::translate("MatteboxShortcuts", "未接通：%1").arg(a.note));
+            stateItem->setFlags(Qt::ItemIsEnabled);
+            table->setItem(row, 3, stateItem);
+        }
+    }
+    // 前三列按内容宽，状态列占剩下的宽（备注长了就换行，不挤掉前三列）。
+    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
+    layout->addWidget(table, 1);
+    auto *bottomRow = new QHBoxLayout();
+    auto *restoreButton = new QPushButton(QCoreApplication::translate("MatteboxShortcuts", "恢复 Fusion 9.0.2 默认"), body);
+    restoreButton->setToolTip(QCoreApplication::translate("MatteboxShortcuts", "全部快捷键回到 Fusion 9.0.2 独立版默认，"
+                                 "切一次页后生效。"));
+    QObject::connect(restoreButton, &QPushButton::clicked, [table, status] {
+        restoreDefaults();
+        // 表里的编辑框也要跟着回默认，不然显示的还是旧键。
+        for (int row = 0; row < table->rowCount(); ++row) {
+            if (auto *edit = qobject_cast<QKeySequenceEdit *>(
+                    table->cellWidget(row, 2))) {
+                edit->blockSignals(true);
+                const QString id = actions().at(row).id;
+                edit->setKeySequence(sequence(id));
+                edit->blockSignals(false);
+            }
+        }
+        status->setText(QCoreApplication::translate("MatteboxShortcuts", "已恢复 Fusion 9.0.2 默认，切一次页后生效。"));
+    });
+    bottomRow->addWidget(restoreButton);
+    bottomRow->addStretch();
+    layout->addLayout(bottomRow);
+    layout->addWidget(status);
+    return body;
+}
+
+}  // namespace MatteboxShortcuts

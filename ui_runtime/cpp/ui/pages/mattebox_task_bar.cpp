@@ -5,10 +5,17 @@
 #include "../../runtime/mattebox_bridge_client.h"
 #include "../../runtime/mattebox_error_log.h"
 #include "../controls/action_button.h"
+#include "../controls/app_toast.h"
 
 #include <QAction>
 #include <QHBoxLayout>
 #include <QLabel>
+
+void MatteTaskBar::setStopVisible(bool visible) {
+    if (m_stopButton) {
+        m_stopButton->setVisible(visible);
+    }
+}
 
 MatteTaskBar::MatteTaskBar(MatteboxBridgeClient *bridge, const QString &windowKey,
                            QLabel *statusLabel, QWidget *parent)

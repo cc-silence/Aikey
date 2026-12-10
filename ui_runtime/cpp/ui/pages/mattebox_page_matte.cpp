@@ -2,6 +2,9 @@
 
 #include "mattebox_page_matte.h"
 #include "mattebox_page_switch.h"
+#include "../windows/mattebox_shortcuts.h"
+
+#include "../controls/app_toast.h"
 
 #include "../../runtime/mattebox_bridge_client.h"
 #include "../../runtime/mattebox_error_log.h"
@@ -25,13 +28,20 @@
 // ------------------------------------------------------------------ 抠像页
 MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                      QWidget *parent)
-    : QWidget(parent), m_bridge(bridge), m_project(project) {
+    : QWidget(parent), m_bridge(bridge), m_project(project),
+      m_segmentBase(project ? project->startFrame : 0) {
     m_presetCombo = new QComboBox(this);
-    m_presetCombo->addItem(tr("1080p 画质（默认推荐）"), QStringLiteral("1080p_quality"));
+    // “1080p 画质（默认推荐）”比框宽 5 像素，整行宽也放不下，改叫
+    // “1080p 画质（默认）”，完整显示；全名放提示里。
+    m_presetCombo->addItem(tr("1080p 画质（默认）"), QStringLiteral("1080p_quality"));
     m_presetCombo->addItem(tr("1080p 快速"), QStringLiteral("1080p_fast"));
     m_presetCombo->addItem(tr("4K 代理"), QStringLiteral("4k_proxy"));
     m_presetCombo->addItem(tr("存档"), QStringLiteral("archive"));
-    m_presetCombo->setToolTip(tr("预设：一键套一组参数，套完还能再单项改。"));
+    m_presetCombo->setToolTip(tr("预设：一键套一组参数，套完还能再单项改。当前：1080p 画质（默认推荐）。"));
+    // 第 3 轮：预设名别截断——以前“1080p 画质（默认…”只剩一半。
+    // 下拉按内容定宽，卡片里也给它撑满。
+    m_presetCombo->setSizeAdjustPolicy(QComboBox::AdjustToContentsOnFirstShow);
+    m_presetCombo->setMinimumWidth(170);
     m_modelCombo = new QComboBox(this);
     // B-L4：以前 tooltip 说“RVM 是商用安全备选”——RVM 是 Phase 2 未接通，
     // 本版只能用 MatAnyone / MatAnyone 2，别让用户以为 RVM 能当备选。
@@ -39,15 +49,15 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     // 参数行全部走 PageShared 的公用滑条（makeSliderRow）：中文标签左、
     // 滑条中间、数值右对齐；页里不自己拼滑条。英文只放 tooltip 里。
     // 注意：这里只建滑条、记行布局，值由后面的 loadParams() 从配置里恢复。
-    QHBoxLayout *warmupRow = PageShared::makeSliderRow(
+    QLayout *warmupRow = PageShared::makeSliderRow(
         tr("预热帧数"), 0, 30, 1, 10, QString(),
         tr("预热帧数（warmup）：首帧重复跑的次数。默认 10；首帧不稳调大。范围 0-30。"),
         &m_warmup);
-    QHBoxLayout *erodeRow = PageShared::makeSliderRow(
+    QLayout *erodeRow = PageShared::makeSliderRow(
         tr("腐蚀"), 0, 30, 1, 10, QStringLiteral("px"),
         tr("腐蚀（erode）：把 mask 往里缩的像素数。默认 10；头发在 mask 里面就调大。范围 0-30。"),
         &m_erode);
-    QHBoxLayout *dilateRow = PageShared::makeSliderRow(
+    QLayout *dilateRow = PageShared::makeSliderRow(
         tr("膨胀"), 0, 30, 1, 10, QStringLiteral("px"),
         tr("膨胀（dilate）：把 mask 往外扩的像素数。默认 10；边缘丢了就调大。范围 0-30。"),
         &m_dilate);
@@ -58,8 +68,9 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_maxSizeCombo->addItem(tr("1280（4K 代理）"), 1280);
     m_maxSizeCombo->addItem(tr("原片（不限）"), -1);
     m_maxSizeCombo->setToolTip(tr("处理尺寸（max-size）：短边超过这个值就降采样。1080p 默认 1080，4K 代理 1280；显存不够降到 720。"));
+    m_maxSizeCombo->setSizeAdjustPolicy(QComboBox::AdjustToContentsOnFirstShow);
     QLabel *memoryValue = nullptr;
-    QHBoxLayout *memoryRow = PageShared::makeSliderRow(
+    QLayout *memoryRow = PageShared::makeSliderRow(
         tr("短期记忆帧数"), 1, 32, 1, 8, tr("帧"),
         tr("短期记忆帧数（memory frames）：越多时间越稳、显存越大。默认 8。Phase 2 接入，本版先置灰。"),
         &m_memoryFrames, &memoryValue);
@@ -72,7 +83,7 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_longTerm->setToolTip(tr("长期记忆（long-term memory）：长镜头开，短镜头可关。默认开。Phase 2 接入，本版先置灰。"));
     m_longTerm->setEnabled(false);
     QLabel *anchorValue = nullptr;
-    QHBoxLayout *anchorRow = PageShared::makeSliderRow(
+    QLayout *anchorRow = PageShared::makeSliderRow(
         tr("锚点间隔"), 0, 240, 1, 48, tr("帧"),
         tr("锚点间隔（帧）：长镜头每 N 帧加一个锚点帧，前后双向传。默认 48；0 表示只用第 0 帧。Phase 2 接入，本版先置灰。"),
         &m_anchorEvery, &anchorValue);
@@ -82,13 +93,13 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     }
     m_temporalSmooth = new PageShared::Switch(this);
     m_temporalSmooth->setToolTip(tr("时间平滑（temporal smooth）：平掉逐帧闪烁。默认开。"));
-    QHBoxLayout *smoothRow = PageShared::makeSliderRow(
+    QLayout *smoothRow = PageShared::makeSliderRow(
         tr("平滑强度"), 0, 100, 1, 55, QString(),
         tr("平滑强度：0-1，默认 0.55；越大越稳，越大越糊。"),
         &m_smoothStrength, nullptr,
         [](int v) { return QString::number(v / 100.0, 'f', 2); });
     QLabel *deflickerValue = nullptr;
-    QHBoxLayout *deflickerRow = PageShared::makeSliderRow(
+    QLayout *deflickerRow = PageShared::makeSliderRow(
         tr("去闪烁半径"), 0, 2, 1, 1, QString(),
         tr("去闪烁半径：0 关，1 是 3 帧中值，2 是 5 帧。默认 1。Phase 2 接入，本版先置灰（时间平滑已接通，见下面）。"),
         &m_deflicker, &deflickerValue);
@@ -100,6 +111,8 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     auto switchRow = [](const QString &label, PageShared::Switch *sw,
                         const QString &tooltip) {
         auto *row = new QHBoxLayout();
+        row->setContentsMargins(0, 6, 0, 6);  // 第 3 轮：开关行上下留空，别贴着
+        row->setSpacing(8);
         auto *text = new QLabel(label);
         text->setToolTip(tooltip);
         sw->setToolTip(tooltip);
@@ -125,41 +138,66 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_statusLabel = new QLabel(tr("就绪"), this);
 
     auto *mainLayout = new QHBoxLayout(this);
-    mainLayout->setContentsMargins(8, 8, 8, 8);
-    mainLayout->setSpacing(8);
+    mainLayout->setContentsMargins(12, 12, 12, 12);
+    mainLayout->setSpacing(12);
     auto *centre = new QVBoxLayout();
-    centre->setSpacing(6);
+    centre->setSpacing(8);
     auto *right = new QVBoxLayout();
-    right->setSpacing(8);
+    right->setSpacing(16);  // 第 3 轮：卡和卡之间留 16，别挤在一起
 
-    auto *toolbar = new QHBoxLayout();
-    m_matteButton = PageShared::makeButton(nullptr, tr("开始抠像（Ctrl+R）"),
-                                tr("用第一帧 mask 跑 MatAnyone 2，全片出软 alpha。"), true, this);
-    toolbar->addWidget(m_matteButton);
-    // 停止 + 导出日志：以前这里是置灰的“取消”按钮（Phase 2 占位），
-    // CC 2026-12-10 决定加真实停止按钮，由 MatteTaskBar 接替。
-    toolbar->addWidget(new MatteTaskBar(m_bridge, QStringLiteral("matte"),
-                                        m_statusLabel, this));
-    toolbar->addStretch();
-    centre->addLayout(toolbar);
+    // 第 3 轮：左上那行工具栏（开始抠像 / 停止 / 导出日志）整个拿掉。
+    // 开始按钮在时间轴行最右（绿色大按钮），停止是它旁边的“取消”，
+    // 导出日志在查看器顶栏最右。MatteTaskBar 只留逻辑（不占布局、
+    // 不显示），“取消”按钮调它的 requestStop() 走同一条停止协议。
+    m_taskBar = new MatteTaskBar(m_bridge, QStringLiteral("matte"),
+                                 m_statusLabel, this);
+    m_taskBar->setVisible(false);
 
     // 中间大画面：默认 A/B 擦除（左边 A 原片、右边 B 结果，拖竖线对比）。
     m_viewer = new PageShared::CompareViewer(this);
     m_viewer->setToolTip(tr("大画面：左边 A 原片，右边 B 结果。上面切单窗口 / 双窗口 / A/B对比 / 擦除；"
-                            "B 显示什么在右边“预览”卡里切。"));
+                            "B 显示什么在顶栏的预览切换里切（原片/前景/Alpha/合成）。"));
+    m_viewer->setPreviewSwitchVisible(true);  // 预览切换只在抠像页显示
+    m_viewer->setExportLogVisible(true);      // 导出日志在顶栏最右
+    connect(m_viewer, &PageShared::CompareViewer::exportLogClicked, this,
+            &MattePage::onExportLogClicked);
+    connect(m_viewer, &PageShared::CompareViewer::fileDropped, this,
+            [this](const QStringList &paths) { emit importFileRequested(paths); });
     centre->addWidget(m_viewer, 1);
     m_timeline = new PageShared::TimelineBar(this);
+    m_timeline->setPrimaryState(PageShared::TimelineBar::PrimaryIdle);
+    connect(m_timeline, &PageShared::TimelineBar::primaryStartClicked, this,
+            &MattePage::onMatteClicked);
+    connect(m_timeline, &PageShared::TimelineBar::primaryPauseClicked, this,
+            &MattePage::onPauseClicked);
+    connect(m_timeline, &PageShared::TimelineBar::primaryResumeClicked, this,
+            &MattePage::onResumeClicked);
+    connect(m_timeline, &PageShared::TimelineBar::primaryCancelClicked, this,
+            [this] { if (m_taskBar) { m_taskBar->requestStop(); } });
+    connect(m_timeline, &PageShared::TimelineBar::rangeChanged, this,
+            &MattePage::onTimelineRangeChanged);
     centre->addWidget(m_timeline);
     centre->addWidget(m_progress);
     centre->addWidget(m_statusLabel);
 
     // 右边参数面板（约 280 像素）：按功能分卡片，一张卡一件事。
+    // 第 3 轮：下拉框占整行宽（标签在上面、框在下面），别和标签挤一行——
+    // 以前“预设”那行框只有 150 像素，“1080p 画质（默认推荐）”被截成
+    // “1080p 画质（默…”，处理尺寸也一样。整行宽 240 像素，全名放得下。
+    auto fullWidthRow = [](QVBoxLayout *card, const QString &label,
+                           QWidget *control, const QString &tooltip) {
+        auto *text = new QLabel(label);
+        text->setToolTip(tooltip);
+        control->setToolTip(tooltip);
+        card->addWidget(text);
+        card->addWidget(control);
+    };
     QVBoxLayout *modelCard = nullptr;
     auto *modelCardBox = PageShared::makeParamCard(tr("模型"), this, &modelCard);
-    modelCard->addLayout(PageShared::labeledRow(tr("预设"), m_presetCombo,
-                                  tr("预设：一键套一组参数，套完还能再单项改。")));
-    modelCard->addLayout(PageShared::labeledRow(tr("模型"), m_modelCombo,
-                                  tr("模型：本版只能用 MatAnyone / MatAnyone 2（RVM 是 Phase 2 未接通）。")));
+    fullWidthRow(modelCard, tr("预设"), m_presetCombo,
+                 tr("预设：一键套一组参数，套完还能再单项改。"));
+    fullWidthRow(modelCard, tr("模型"), m_modelCombo,
+                 tr("模型：本版只能用 MatAnyone / MatAnyone 2（RVM 是 Phase 2 未接通）。"));
     // 没装模型时不列假条目，只显示这行提示（CC 2026-12-10 确认：
     // 下拉只列已下载的模型）。
     ActionButton *hintButton = nullptr;
@@ -174,8 +212,8 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     processCard->addLayout(warmupRow);
     processCard->addLayout(erodeRow);
     processCard->addLayout(dilateRow);
-    processCard->addLayout(PageShared::labeledRow(tr("处理尺寸"), m_maxSizeCombo,
-                                  tr("处理尺寸（max-size）：短边超过这个值就降采样。1080p 默认 1080，4K 代理 1280；显存不够降到 720。")));
+    fullWidthRow(processCard, tr("处理尺寸"), m_maxSizeCombo,
+                 tr("处理尺寸（max-size）：短边超过这个值就降采样。1080p 默认 1080，4K 代理 1280；显存不够降到 720。"));
     right->addWidget(processCardBox);
 
     QVBoxLayout *timeCard = nullptr;
@@ -189,20 +227,8 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     timeCard->addLayout(deflickerRow);
     right->addWidget(timeCardBox);
 
-    QVBoxLayout *previewCard = nullptr;
-    auto *previewCardBox = PageShared::makeParamCard(tr("预览"), this, &previewCard);
-    // 预览切换：SegmentedControl 原片 / 前景 / Alpha / 合成，
-    // 点哪个 B 就显示哪个（以前是置灰的下拉）。
-    m_previewSeg = new SegmentedControl(
-        {tr("原片"), tr("前景"), tr("Alpha"), tr("合成")}, this);
-    m_previewSeg->setToolTip(tr("B 显示什么：原片 / 前景 / Alpha / 合成。检查头发先看 Alpha。"));
-    m_previewSeg->setCurrentIndex(0);
-    connect(m_previewSeg, &SegmentedControl::activated, this, [this](int index) {
-        m_viewer->setViewMode(index);
-        onViewChanged(index);
-    });
-    previewCard->addWidget(m_previewSeg);
-    right->addWidget(previewCardBox);
+    // 第 3 轮：右边的“预览”卡拿掉了——预览切换搬到查看器顶栏中间，
+    // 只留一处，不留两处。
     right->addStretch();
 
     auto *rightScroll = new QScrollArea(this);
@@ -219,17 +245,91 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
 
     connect(m_presetCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &MattePage::onPresetChanged);
-    connect(m_matteButton, &ActionButton::clicked, this, &MattePage::onMatteClicked);
     connect(m_bridge, &MatteboxBridgeClient::requestFinished, this,
             &MattePage::onBridgeRequestFinished);
     connect(m_bridge, &MatteboxBridgeClient::bridgeEvent, this,
             &MattePage::onBridgeEvent);
+    connect(m_bridge, &MatteboxBridgeClient::pauseFinished, this,
+            &MattePage::onPauseFinished);
     connect(m_viewer, &PageShared::CompareViewer::viewChanged, this,
             &MattePage::onViewChanged);
     connect(m_timeline, &PageShared::TimelineBar::frameChanged, this,
             &MattePage::onTimelineFrameChanged);
-    auto *shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+R")), this);
-    connect(shortcut, &QShortcut::activated, this, &MattePage::onMatteClicked);
+    // 快捷键（Fusion 9.0.2，见 mattebox_shortcuts.h）：键位存在设置里，
+    // 用户在“编辑 → 快捷键设置”里改过就按改过的来，没改过按 Fusion 默认。
+    // 主键 + 备用键都接（[ 和 ← 都是上一帧）。
+    auto addShortcut = [this](const QString &id, bool alt, auto slot) {
+        const QKeySequence seq = MatteboxShortcuts::sequence(id, alt);
+        if (seq.isEmpty()) {
+            return;
+        }
+        auto *sc = new QShortcut(seq, this);
+        connect(sc, &QShortcut::activated, this, slot);
+    };
+    addShortcut(QStringLiteral("play_pause"), false, [this] { m_timeline->playPause(); });
+    addShortcut(QStringLiteral("reverse"), false, [this] { m_timeline->playReverse(); });
+    addShortcut(QStringLiteral("stop_play"), false, [this] { m_timeline->stopPlayback(); });
+    addShortcut(QStringLiteral("forward"), false, [this] { m_timeline->playForward(); });
+    addShortcut(QStringLiteral("prev_frame"), false, [this] { m_timeline->stepFrame(-1); });
+    addShortcut(QStringLiteral("prev_frame"), true, [this] { m_timeline->stepFrame(-1); });
+    addShortcut(QStringLiteral("next_frame"), false, [this] { m_timeline->stepFrame(1); });
+    addShortcut(QStringLiteral("next_frame"), true, [this] { m_timeline->stepFrame(1); });
+    addShortcut(QStringLiteral("jump10_back"), false, [this] { m_timeline->jumpFrames(-10); });
+    addShortcut(QStringLiteral("jump10_fwd"), false, [this] { m_timeline->jumpFrames(10); });
+    addShortcut(QStringLiteral("range_start"), false, [this] { m_timeline->jumpToRangeStart(); });
+    addShortcut(QStringLiteral("range_end"), false, [this] { m_timeline->jumpToRangeEnd(); });
+    addShortcut(QStringLiteral("viewer_left"), false, [this] { setView(0); });
+    addShortcut(QStringLiteral("viewer_right"), false, [this] { setView(3); });
+    addShortcut(QStringLiteral("buffer_a"), false, [this] { setView(0); });
+    addShortcut(QStringLiteral("buffer_b"), false, [this] { setView(3); });
+    addShortcut(QStringLiteral("toggle_wipe"), false, [this] {
+        m_viewer->setMode(m_viewer->mode() == PageShared::CompareViewer::WipeCompare
+                              ? PageShared::CompareViewer::Single
+                              : PageShared::CompareViewer::WipeCompare);
+    });
+    addShortcut(QStringLiteral("channel_r"), false, [this] { setChannel(1); });
+    addShortcut(QStringLiteral("channel_g"), false, [this] { setChannel(2); });
+    addShortcut(QStringLiteral("channel_b"), false, [this] { setChannel(3); });
+    addShortcut(QStringLiteral("channel_a"), false, [this] { setChannel(4); });
+    addShortcut(QStringLiteral("channel_c"), false, [this] { setChannel(0); });
+    addShortcut(QStringLiteral("channel_m"), false, [this] { setChannel(4); });
+    // 小键盘 +/- 也能缩放（Fusion 9 核实：=/- 和小键盘 +/- 都行）。
+    addShortcut(QStringLiteral("zoom_in"), true, [this] {
+        const int cur = m_viewer->zoomPercent();
+        for (const int level : {25, 50, 100, 200}) {
+            if (level > cur) { m_viewer->setZoomPercent(level); return; }
+        }
+    });
+    addShortcut(QStringLiteral("zoom_out"), true, [this] {
+        const int cur = m_viewer->zoomPercent();
+        int target = 0;
+        for (const int level : {25, 50, 100, 200}) {
+            if (level < cur) { target = level; }
+        }
+        m_viewer->setZoomPercent(target);
+    });
+    addShortcut(QStringLiteral("fit_viewer"), false, [this] { m_viewer->setZoomPercent(0); });
+    addShortcut(QStringLiteral("zoom_100"), false, [this] { m_viewer->setZoomPercent(100); });
+    addShortcut(QStringLiteral("zoom_in"), false, [this] {
+        const int cur = m_viewer->zoomPercent();
+        for (const int level : {25, 50, 100, 200}) {
+            if (level > cur) { m_viewer->setZoomPercent(level); return; }
+        }
+    });
+    addShortcut(QStringLiteral("zoom_out"), false, [this] {
+        const int cur = m_viewer->zoomPercent();
+        int target = 0;
+        for (const int level : {25, 50, 100, 200}) {
+            if (level < cur) { target = level; }
+        }
+        m_viewer->setZoomPercent(target);
+    });
+    addShortcut(QStringLiteral("save"), false, [this] {
+        saveParams();
+        m_statusLabel->setText(tr("已保存"));
+    });
+    auto *startShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+R")), this);
+    connect(startShortcut, &QShortcut::activated, this, &MattePage::onMatteClicked);
     loadParams();
     // B7：预设从桥的 getDefaults 读（loadModels 回来后接着问），
     // 别在界面里另写一份硬编码，否则两边迟早漂移。
@@ -404,9 +504,9 @@ void MattePage::applyPreset(const QJsonObject &preset) {
                           exp.value(QStringLiteral("exr_bit_depth")).toString());
     }
     saveParams();
-    m_statusLabel->setText(tr("已套用预设：%1（%2）")
-                               .arg(preset.value(QStringLiteral("name")).toString(),
-                                    preset.value(QStringLiteral("remark")).toString()));
+    // 第 3 轮：底下那行“已套用预设：1080p 画质（默认推荐：…)”拿掉了，
+    // 参考图里没有这行；套完参数本身已经变了，状态栏回“就绪”就行。
+    m_statusLabel->setText(tr("就绪"));
 }
 
 void MattePage::onPresetChanged(int index) {
@@ -457,6 +557,12 @@ void MattePage::onMatteClicked() {
     if (m_pendingRequest != -1) {
         return;
     }
+    // 暂停中点“开始抠像”没用：要按“继续”，不是重跑一遍。
+    if (m_timeline &&
+        m_timeline->primaryState() == PageShared::TimelineBar::PrimaryPaused) {
+        m_statusLabel->setText(tr("任务暂停中：点“继续”接着跑，不用重按开始。"));
+        return;
+    }
     if (m_project->videoPath.isEmpty() || m_project->maskPath.isEmpty()) {
         m_statusLabel->setText(tr("先在粗选页跟踪出第一帧 mask，再来抠像"));
         MatteBoxErrorLog::record(QStringLiteral("matte"), tr("开始抠像"),
@@ -505,8 +611,79 @@ void MattePage::onMatteClicked() {
 }
 
 void MattePage::setBusy(bool busy) {
-    m_matteButton->setEnabled(!busy);
+    if (m_timeline) {
+        m_timeline->setPrimaryState(
+            busy ? PageShared::TimelineBar::PrimaryRunning
+                 : PageShared::TimelineBar::PrimaryIdle);
+    }
     m_statusLabel->setText(busy ? tr("正在抠像…（时间比较长，别关窗口）") : tr("就绪"));
+}
+
+void MattePage::onPauseClicked() {
+    if (!m_bridge->pauseCurrentTask()) {
+        m_statusLabel->setText(tr("没有正在跑的任务，不用暂停。"));
+    }
+}
+
+void MattePage::onResumeClicked() {
+    if (!m_bridge->resumeCurrentTask()) {
+        m_statusLabel->setText(tr("没有暂停的任务，不用继续。"));
+    }
+}
+
+void MattePage::onPauseFinished(bool ok, const QJsonObject &payload) {
+    const QString state = payload.value(QStringLiteral("state")).toString();
+    const QString message = payload.value(QStringLiteral("message")).toString();
+    if (!ok) {
+        // 15 秒没回 / 桥退了：按钮状态不动，用户再点一次。
+        m_statusLabel->setText(message.isEmpty() ? tr("暂停/继续没确认，再点一次试试。")
+                                                 : message);
+        return;
+    }
+    if (state == QStringLiteral("paused")) {
+        if (m_timeline) {
+            m_timeline->setPrimaryState(PageShared::TimelineBar::PrimaryPaused);
+        }
+    } else if (state == QStringLiteral("running")) {
+        if (m_timeline) {
+            m_timeline->setPrimaryState(PageShared::TimelineBar::PrimaryRunning);
+        }
+    }
+    // unsupported（Windows 没 SIGSTOP）等状态：只提示，不改按钮。
+    if (!message.isEmpty()) {
+        m_statusLabel->setText(message);
+    }
+}
+
+void MattePage::onTimelineRangeChanged(int inFrame, int outFrame) {
+    // 时间轴的入/出点是段内帧号，抠像发给桥的是原片绝对帧号。
+    if (m_project) {
+        m_project->startFrame = m_segmentBase + inFrame;
+        m_project->endFrame = m_segmentBase + outFrame;
+    }
+    m_statusLabel->setText(tr("渲染范围：第 %1 – %2 帧").arg(inFrame).arg(outFrame));
+}
+
+void MattePage::onExportLogClicked() {
+    const QString message = MatteBoxErrorLog::exportLog(QStringLiteral("matte"), this);
+    // 空字符串 = 用户在保存框里点了取消，状态不用改。
+    if (!message.isEmpty()) {
+        m_statusLabel->setText(message);
+    }
+}
+
+void MattePage::setView(int index) {
+    m_viewer->setViewMode(index);
+    onViewChanged(index);
+}
+
+void MattePage::setChannel(int channel) {
+    m_viewer->setChannel(channel);
+    m_statusLabel->setText(channel == 0   ? tr("全彩")
+                             : channel == 1 ? tr("红色通道")
+                             : channel == 2 ? tr("绿色通道")
+                             : channel == 3 ? tr("蓝色通道")
+                                            : tr("Alpha 通道"));
 }
 
 void MattePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &payload) {
@@ -543,7 +720,7 @@ void MattePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &payl
             const int installedCount = PageShared::fillInstalledModels(
                 m_modelCombo, models, QStringLiteral("matanyone2"), saved);
             m_modelHint->setVisible(installedCount == 0);
-            m_matteButton->setEnabled(installedCount > 0);
+            m_timeline->setPrimaryEnabled(installedCount > 0);
             // 模型读回来了，接着问桥要预设（getDefaults）：预设不能在
             // 界面里硬编码，见 loadPresets。
             loadPresets();

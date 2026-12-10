@@ -44,6 +44,8 @@ private:
     void showPage(int page);
     void releasePage();
     void openModelManagerWindow();
+    void openShortcutSettingsWindow();
+    void onImportFileRequested(const QStringList &paths);
 
     MatteboxBridgeClient *m_bridge = nullptr;
     MatteBoxProjectPtr m_project;

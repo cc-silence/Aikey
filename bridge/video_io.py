@@ -17,8 +17,117 @@ from common import (
 from process_tools import _pid_alive, _remove_quiet
 from task_control import _check_stop, _run_interruptible, _set_partial
 
+_SEQ_SUFFIXES = (".png", ".jpg", ".jpeg")
+
+
+def _import_image_sequence(params, seq_files, path):
+    """图片序列当素材导入：返回和视频导入一样的 info（frame_dir /
+    frame_count / first_frame / fps / frames），界面不用分两路。
+    files 为空时从 path 文件夹里按名字排序取 PNG/JPG；EXR 单独处理。"""
+    import shutil
+    import tempfile
+
+    if seq_files:
+        files = [f for f in seq_files if os.path.isfile(f)]
+        files.sort()
+        base_dir = os.path.dirname(files[0]) if files else ""
+        stem = os.path.basename(base_dir) if base_dir else "sequence"
+    else:
+        base_dir = path
+        stem = os.path.basename(os.path.normpath(path)) or "sequence"
+        files = []
+        try:
+            names = sorted(os.listdir(path))
+        except OSError:
+            raise BridgeError("FILE_NOT_FOUND", "打不开这个文件夹：%s" % path)
+        for name in names:
+            full = os.path.join(path, name)
+            if os.path.isfile(full) and name.lower().endswith(_SEQ_SUFFIXES + (".exr",)):
+                files.append(full)
+    if not files:
+        raise BridgeError(
+            "NOT_A_SEQUENCE",
+            "这里面没有图片序列帧：%s\n只认 PNG / JPG / EXR，文件名按顺序排"
+            "（比如 frame_0001.png、frame_0002.png……）。" % (path or base_dir))
+    fps = _as_float(params, "fps", 25.0, 0.1, 240.0, "帧率") if params.get("fps") else 25.0
+    # 帧范围（界面上的开始/结束帧）对序列同样生效：只取这一段。
+    start0 = _as_int(params, "start_frame", 0, 0, 10 ** 9, "起始帧")
+    end0 = _as_int(params, "end_frame", -1, -1, 10 ** 9, "结束帧")
+    if start0 >= len(files):
+        raise BridgeError(
+            "PARAM_INVALID",
+            "起始帧 %d 超出范围：这个序列总共只有 %d 帧（0 到 %d）。"
+            % (start0, len(files), len(files) - 1))
+    if end0 >= len(files):
+        end0 = len(files) - 1
+    chosen = files[start0:] if end0 < 0 else files[start0:end0 + 1]
+    frame_dir = os.path.join(os.path.dirname(base_dir) or ".", stem + "_frames")
+    os.makedirs(frame_dir, exist_ok=True)
+    _set_partial(video=path or base_dir, frame_dir=frame_dir)
+    for old in _expand_pattern(os.path.join(frame_dir, "frame_%04d.png")):
+        try:
+            os.remove(old)
+        except OSError:
+            pass
+    for idx, src in enumerate(chosen):
+        _check_stop("导入序列帧")
+        dest = os.path.join(frame_dir, "frame_%04d.png" % idx)
+        suffix = os.path.splitext(src)[1].lower()
+        if suffix == ".exr":
+            # EXR 先转 PNG：ffmpeg 能读 OpenEXR；转不动就明说，
+            # 别把 .exr 直接改名成 .png 骗过后面（那样读出来是坏图）。
+            proc = subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-i", src, dest],
+                capture_output=True, text=True, timeout=120)
+            if proc.returncode != 0 or not os.path.isfile(dest):
+                raise BridgeError(
+                    "SEQUENCE_EXR_FAILED",
+                    "这帧 EXR 转不成 PNG：%s\n"
+                    "先在外面把 EXR 序列转成 PNG 序列再导（或装 ffmpeg 再试）。"
+                    % src)
+        else:
+            shutil.copyfile(src, dest)
+    # 第一帧尺寸：ffprobe 读 frame_0000.png；读不到就只报帧数，
+    # 尺寸留 0，界面按实际图算。
+    width, height = 0, 0
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json",
+             "-show_streams", os.path.join(frame_dir, "frame_0000.png")],
+            capture_output=True, text=True, timeout=30)
+        if proc.returncode == 0:
+            stream = next(s for s in json.loads(proc.stdout)["streams"]
+                          if s["codec_type"] == "video")
+            width, height = int(stream["width"]), int(stream["height"])
+    except (OSError, ValueError, KeyError, StopIteration, subprocess.SubprocessError):
+        width, height = 0, 0
+    info = {
+        "path": path or base_dir,
+        "first_frame": os.path.join(frame_dir, "frame_0000.png"),
+        "frame_dir": frame_dir,
+        "frame_count": len(chosen),
+        "frames": len(chosen),
+        "fps": fps,
+        "duration": len(chosen) / fps if fps else 0,
+        "width": width, "height": height,
+        "codec": "sequence",
+    }
+    if fps and len(chosen) / fps > 10:
+        info["warning"] = ("这段序列 %.1f 秒，超过 10 秒：建议先切成 5-10 秒一段跑，"
+                           "显存和稳定性都好很多。" % (len(chosen) / fps))
+    return info
+
+
 def do_import_video(params):
     path = params.get("path", "")
+    # 图片序列（序列帧）导入：拖进来的是一个文件夹，或一串图片文件，
+    # 不是视频。帧按文件名排序拷进帧文件夹（frame_%04d.png），
+    # 时间轴按帧数走；帧率默认 25（界面没给就按 25 算，时长 = 帧数/帧率）。
+    # EXR 帧先用 ffmpeg 转 PNG（流水线只认 frame_%04d.png）；
+    # 没 ffmpeg 又碰上 EXR 就明说，别静默跳过那几帧。
+    seq_files = params.get("sequence_files") or []
+    if seq_files or (path and os.path.isdir(path)):
+        return _import_image_sequence(params, seq_files, path)
     if not path or not os.path.isfile(path):
         raise BridgeError("FILE_NOT_FOUND", "找不到视频文件：%s" % path)
     # 优先用 ffprobe（快，不解码）；没有就用 OpenCV 兜底。
