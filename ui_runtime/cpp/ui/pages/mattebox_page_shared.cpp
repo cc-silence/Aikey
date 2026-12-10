@@ -283,9 +283,9 @@ QWidget *makeModelHint(QWidget *parent, ActionButton **buttonOut) {
 }
 
 // 滑杆参数行（第 3 轮重排，参考图样式）：一行两段式——
-// 上行：中文标签左、当前值右对齐；中间：细滑条通栏；下行：
-// 最小值左、最大值右的小灰字。以前是标签+滑条+数值挤在一行，
-// 又矮又挤，参考图是一行占两行高、很透气。
+// 上行：中文标签左、当前值右对齐；中间：细滑条通栏。
+// 第 5 轮：去掉下行的最小/最大值小字（CC 2026-12-10 22:08），
+// 面板更紧凑；范围仍在 tooltip 里说明，滑条本身可拖到两端。
 // 返回 QLayout*（不再是 QHBoxLayout*）：外层是 QVBoxLayout，
 // 调用方只管 addLayout，不用管里面是横是竖。
 QLayout *makeSliderRow(const QString &label, int min, int max, int step,
@@ -325,26 +325,6 @@ QLayout *makeSliderRow(const QString &label, int min, int max, int step,
     QObject::connect(slider, &QSlider::valueChanged, slider,
                      [slider, tooltip] { slider->setToolTip(tooltip); });
     column->addWidget(slider);
-    // 下行最小/最大值小字（参考图样式）：最小值左、最大值右。
-    // 第 4 轮：不用手写 QLabel QSS（模板 Theme 管样式），只把字号
-    // 收到 11px；颜色走默认文本色。
-    auto *minMaxRow = new QHBoxLayout();
-    minMaxRow->setContentsMargins(0, 0, 0, 0);
-    auto *minLabel = new QLabel(format ? format(min)
-                                       : QStringLiteral("%1%2").arg(min).arg(unit));
-    auto *maxLabel = new QLabel(format ? format(max)
-                                       : QStringLiteral("%1%2").arg(max).arg(unit));
-    for (auto *edge : {minLabel, maxLabel}) {
-        QFont edgeFont = edge->font();
-        edgeFont.setPixelSize(11);
-        edge->setFont(edgeFont);
-        edge->setToolTip(tooltip);
-    }
-    maxLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    minMaxRow->addWidget(minLabel);
-    minMaxRow->addStretch();
-    minMaxRow->addWidget(maxLabel);
-    column->addLayout(minMaxRow);
     if (out) {
         *out = slider;
     }
