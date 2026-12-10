@@ -39,6 +39,34 @@ def main():
         fail("SAM2 权重不存在：%s\n去模型管理里下载对应模型再试。" % model_path)
     if not frame_dir or not os.path.isdir(frame_dir):
         fail("没有帧文件夹：先在导入页把视频解成帧（frame_dir），再来跟踪。")
+    if not out_dir:
+        fail("没给 mask 输出目录（out_dir）。")
+    # 提示校验放加载模型之前：以前是先加载 torch、建好 predictor 才发现
+    # 没给点/框，白白等几十秒。现在先拦下来。
+    points = payload.get("points") or None
+    labels = payload.get("labels") or None
+    box = payload.get("box") or None
+    if points is None and box is None:
+        fail("没给提示：至少要在第一帧点一个前景点，或拖一个框。")
+    try:
+        frame_idx = int(payload.get("frame_idx", 0))
+        obj_id = int(payload.get("obj_id", 1))
+        threshold = float(payload.get("threshold", 0.0))
+    except (TypeError, ValueError):
+        fail("frame_idx / obj_id / threshold 里有不是数字的："
+             "frame_idx=%r obj_id=%r threshold=%r"
+             % (payload.get("frame_idx"), payload.get("obj_id"),
+                payload.get("threshold")))
+    if frame_idx < 0:
+        fail("起始帧号不能是负数：%d" % frame_idx)
+    # 目录里 sam2 模块下还挂着 EfficientTAM 和 SAM3：它们的权重不是
+    # SAM2 格式，build_sam2_video_predictor 一定会炸。以前按名字猜
+    # config，未知名字默认当成 "s"，错得悄无声息；现在直接拦下来讲清楚。
+    name = os.path.basename(model_path).lower()
+    if "efficienttam" in name or "sam3" in name:
+        fail("这个权重不是 SAM2 格式，不能用 SAM2 跟踪：%s\n"
+             "EfficientTAM / SAM3 各有自己的推理代码，Phase 1 只接了 SAM2.1，"
+             "请在粗选页换 SAM2.1 的模型。" % model_path)
     try:
         import torch
         from sam2.build_sam import build_sam2_video_predictor
@@ -53,7 +81,6 @@ def main():
 
     config = payload.get("config") or ""
     if not config:
-        name = os.path.basename(model_path)
         size = "s" if "tiny" in name else "l" if "large" in name else \
             "b+" if "base_plus" in name else "s"
         config = "configs/sam2.1/sam2.1_hiera_%s.yaml" % size
@@ -63,26 +90,20 @@ def main():
     with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16,
                                                 enabled=(device == "cuda")):
         state = predictor.init_state(video_path=frame_dir)
-        points = payload.get("points") or None
-        labels = payload.get("labels") or None
-        box = payload.get("box") or None
         kwargs = {}
         if points is not None:
             kwargs["points"] = np.array(points, dtype=np.float32)
             kwargs["labels"] = np.array(labels or [1] * len(points), dtype=np.int32)
         if box is not None:
             kwargs["box"] = np.array(box, dtype=np.float32)
-        if not kwargs:
-            fail("没给提示：至少要在第一帧点一个前景点，或拖一个框。")
         predictor.add_new_points_or_box(
             inference_state=state,
-            frame_idx=int(payload.get("frame_idx", 0)),
-            obj_id=int(payload.get("obj_id", 1)),
+            frame_idx=frame_idx,
+            obj_id=obj_id,
             **kwargs)
-        threshold = float(payload.get("threshold", 0.0))
         os.makedirs(out_dir, exist_ok=True)
         masks = []
-        for frame_idx, obj_ids, mask_logits in predictor.propagate_in_video(state):
+        for f_idx, obj_ids, mask_logits in predictor.propagate_in_video(state):
             mask = (mask_logits[0] > threshold).cpu().numpy().squeeze()
             if payload.get("fill_hole", True):
                 mask_u8 = (mask.astype(np.uint8)) * 255
@@ -93,7 +114,7 @@ def main():
                     if cv2.contourArea(cnt) < mask.size * 0.001:
                         cv2.drawContours(mask_u8, [cnt], -1, 255, -1)
                 mask = mask_u8 > 0
-            path = os.path.join(out_dir, "mask_%04d.png" % frame_idx)
+            path = os.path.join(out_dir, "mask_%04d.png" % f_idx)
             cv2.imwrite(path, (mask.astype(np.uint8)) * 255)
             masks.append(path)
     print(json.dumps({"ok": True, "masks": masks, "frames": len(masks)},

@@ -142,8 +142,41 @@ def require_model(model_id):
     return model, path
 
 
+def _as_int(params, key, default, minimum, maximum, label):
+    """取整型参数：不是数字、超出范围都报清楚错，不让它在后面炸成
+    INTERNAL_ERROR 或静默变成别的值。"""
+    raw = params.get(key, default)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise BridgeError("PARAM_INVALID",
+                          "参数 %s 不是数字：%r，请改成 %d 到 %d 之间的整数。"
+                          % (label, raw, minimum, maximum))
+    if value < minimum or value > maximum:
+        raise BridgeError("PARAM_INVALID",
+                          "参数 %s 超出范围：%d，只能在 %d 到 %d 之间。"
+                          % (label, value, minimum, maximum))
+    return value
+
+
+def _as_float(params, key, default, minimum, maximum, label):
+    raw = params.get(key, default)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise BridgeError("PARAM_INVALID",
+                          "参数 %s 不是数字：%r。" % (label, raw))
+    if value < minimum or value > maximum:
+        raise BridgeError("PARAM_INVALID",
+                          "参数 %s 超出范围：%s，只能在 %s 到 %s 之间。"
+                          % (label, value, minimum, maximum))
+    return value
+
+
 def run_runner(module, payload):
-    """调 modules/<module>/runner.py 子进程，传 JSON，收 JSON。"""
+    """调 modules/<module>/runner.py 子进程，传 JSON，收 JSON。
+    runner 说 ok:true 也要验：fg/alpha/mask 列表是空的就等于没跑成，
+    不能当成功回给界面。"""
     runner = os.path.join(module_dir(module), "runner.py")
     proc = subprocess.run(
         [sys.executable, runner],
@@ -153,10 +186,24 @@ def run_runner(module, payload):
         raise BridgeError("RUNNER_FAILED",
                           "模块 %s 跑失败了：\n%s" % (module, err or "没有报错信息"))
     try:
-        return json.loads(proc.stdout.strip().splitlines()[-1])
+        result = json.loads(proc.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
         raise BridgeError("RUNNER_BAD_OUTPUT",
                           "模块 %s 的输出不是合法 JSON，请看日志。" % module)
+    if isinstance(result, dict) and result.get("ok") is True:
+        empty = False
+        if module == "sam2":
+            empty = not result.get("masks")
+        elif module in ("matanyone2", "rvm"):
+            empty = not result.get("fg") or not result.get("alpha")
+        elif module == "vitmatte":
+            empty = not result.get("alpha")
+        if empty:
+            raise BridgeError(
+                "RUNNER_EMPTY_RESULT",
+                "模块 %s 说跑完了，但没产出任何文件（输出列表是空的），"
+                "这不算成功。请检查输入路径和模型，再看桥日志。" % module)
+    return result
 
 
 # ---------------- 业务方法 ----------------
@@ -270,11 +317,115 @@ def do_import_video(params):
             info["first_frame"] = preview
     except (OSError, subprocess.SubprocessError):
         pass
+    # 解帧：SAM2 跟踪要的是帧文件夹，不是视频文件。
+    # 以前这步根本没做，导入完直接去跟踪一定会报“没有帧文件夹”。
+    # 帧范围和代理从界面传：start_frame / end_frame（-1 = 到结尾）、
+    # proxy = none / half / quarter（4K 先降一半/四分之一跑，省显存）。
+    frame_dir, frame_count = _extract_frames(
+        path, info,
+        start_frame=_as_int(params, "start_frame", 0, 0, 10 ** 9, "起始帧"),
+        end_frame=_as_int(params, "end_frame", -1, -1, 10 ** 9, "结束帧"),
+        proxy=params.get("proxy", "none"))
+    info["frame_dir"] = frame_dir
+    info["frame_count"] = frame_count
     return info
+
+
+def _extract_frames(path, info, start_frame=0, end_frame=-1, proxy="none"):
+    """把视频解成 PNG 帧，返回 (帧文件夹, 帧数)。优先 ffmpeg，没有就用 cv2。
+    帧文件夹放在视频旁边：<视频名>_frames，重复导入会覆盖重解。"""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    frame_dir = os.path.join(os.path.dirname(path) or ".", stem + "_frames")
+    os.makedirs(frame_dir, exist_ok=True)
+    pattern = os.path.join(frame_dir, "frame_%04d.png")
+    if proxy not in ("none", "half", "quarter"):
+        raise BridgeError("PARAM_INVALID",
+                          "代理模式只能是 none / half / quarter，收到的是：%s" % proxy)
+    total = info.get("frames") or 0
+    if end_frame >= 0 and end_frame < start_frame:
+        raise BridgeError("PARAM_INVALID",
+                          "帧范围不对：结束帧 %d 比起始帧 %d 还小。"
+                          % (end_frame, start_frame))
+    count = None
+    if end_frame >= 0:
+        count = end_frame - start_frame + 1
+    elif total:
+        count = total - start_frame
+    # 优先 ffmpeg（快，还能直接做代理缩放）；帧率未知时 -ss 算不出秒数，
+    # 直接走 cv2 兜底按帧号跳。
+    use_ffmpeg = bool(info.get("fps"))
+    if use_ffmpeg:
+        try:
+            cmd = ["ffmpeg", "-y", "-v", "error"]
+            if start_frame:
+                cmd += ["-ss", str(start_frame / info["fps"])]
+            cmd += ["-i", path]
+            vf = []
+            if proxy == "half":
+                vf.append("scale=iw/2:ih/2")
+            elif proxy == "quarter":
+                vf.append("scale=iw/4:ih/4")
+            if vf:
+                cmd += ["-vf", ",".join(vf)]
+            if count:
+                cmd += ["-frames:v", str(count)]
+            cmd += [pattern]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+            if proc.returncode != 0:
+                raise BridgeError(
+                    "VIDEO_EXTRACT_FAILED",
+                    "解帧失败了：%s\n%s" % (path, proc.stderr.strip()[-500:]))
+        except FileNotFoundError:
+            use_ffmpeg = False
+    if not use_ffmpeg:
+        # 没有 ffmpeg：cv2 兜底，一帧一帧读出来写 PNG。
+        try:
+            import cv2
+        except ImportError:
+            raise BridgeError(
+                "NO_EXTRACT_TOOL",
+                "没有 ffmpeg 也没有 OpenCV，解不了帧。\n"
+                "装 ffmpeg（加进 PATH）或装 OpenCV 再试。")
+        cap = cv2.VideoCapture(path)
+        if not cap.isOpened():
+            raise BridgeError("VIDEO_UNREADABLE",
+                              "打不开这个视频：%s\n换个 MP4/MOV 再试。" % path)
+        if start_frame:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+        idx = 0
+        while count is None or idx < count:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            if proxy == "half":
+                frame = cv2.resize(frame, None, fx=0.5, fy=0.5,
+                                   interpolation=cv2.INTER_AREA)
+            elif proxy == "quarter":
+                frame = cv2.resize(frame, None, fx=0.25, fy=0.25,
+                                   interpolation=cv2.INTER_AREA)
+            cv2.imwrite(os.path.join(frame_dir, "frame_%04d.png" % idx), frame)
+            idx += 1
+        cap.release()
+    import glob
+    files = sorted(glob.glob(os.path.join(frame_dir, "frame_*.png")))
+    if not files:
+        raise BridgeError("VIDEO_EXTRACT_FAILED",
+                          "解帧后一帧都没出来：%s\n换个 MP4/MOV 再试。" % path)
+    return frame_dir, len(files)
 
 
 def do_sam2_track(params):
     model_id = params.get("model", "sam2.1_hiera_base_plus")
+    # 校验放前面：参数错了先报参数错，别让“缺模型”把它盖住。
+    frame_dir = params.get("frame_dir", "")
+    if not frame_dir or not os.path.isdir(frame_dir):
+        raise BridgeError(
+            "NO_FRAME_DIR",
+            "没有帧文件夹：先在导入页导入视频（导入时会把视频解成帧），"
+            "再来跟踪。")
+    _as_int(params, "frame_idx", 0, 0, 10 ** 9, "起始帧号")
+    _as_int(params, "obj_id", 1, 1, 10 ** 9, "目标编号")
+    _as_float(params, "threshold", 0.0, -10.0, 10.0, "mask 阈值")
     require_module("sam2")
     model, path = require_model(model_id)
     payload = dict(params)
@@ -285,17 +436,45 @@ def do_sam2_track(params):
 
 def do_matanyone2_matte(params):
     model_id = params.get("model", "matanyone2")
-    module = "rvm" if model_id.startswith("rvm_") else "matanyone2"
-    require_module(module)
+    if model_id.startswith("rvm_"):
+        # RVM 还没接通：桥在这里直接拦下来，别等进了 runner 才报，
+        # 也别让界面以为点了就能跑。
+        raise BridgeError(
+            "RVM_NOT_IMPLEMENTED",
+            "RVM 还是 Phase 2，还没接通：先用 MatAnyone2，RVM 的视频读/写"
+            "还没接好。模型可以先下载着，等 Phase 2。")
+    # 参数校验放 require_model 前面：参数错了先报参数错。
+    _as_int(params, "warmup", 10, 0, 60, "预热帧数")
+    _as_int(params, "erode", 10, 0, 64, "腐蚀")
+    _as_int(params, "dilate", 10, 0, 64, "膨胀")
+    max_size = params.get("max_size", 1080)
+    try:
+        max_size = int(max_size)
+    except (TypeError, ValueError):
+        raise BridgeError("PARAM_INVALID", "参数 最大边 不是数字：%r。" % (max_size,))
+    if max_size != -1 and max_size < 64:
+        raise BridgeError("PARAM_INVALID",
+                          "参数 最大边 超出范围：%d，只能是 -1（不限）或不小于 64。"
+                          % max_size)
+    _as_float(params, "temporal_smooth_strength", 0.55, 0.0, 1.0, "时间平滑强度")
+    require_module("matanyone2")
     model, path = require_model(model_id)
     payload = dict(params)
     payload["model_path"] = path
-    payload["module"] = module
-    return run_runner(module, payload)
+    payload["module"] = "matanyone2"
+    return run_runner("matanyone2", payload)
 
 
 def do_vitmatte_refine(params):
     model_id = params.get("model", "vitmatte_base")
+    # 参数校验放 require_model 前面：参数错了先报参数错。
+    _as_float(params, "threshold", 0.5, 0.0, 1.0, "trimap 阈值")
+    _as_int(params, "core_erode", 10, 0, 64, "核心腐蚀")
+    _as_int(params, "outer_dilate", 10, 0, 64, "外扩")
+    _as_int(params, "despill_strength", 50, 0, 100, "去溢色强度")
+    _as_int(params, "feather", 0, 0, 64, "羽化")
+    _as_int(params, "blur_radius", 0, 0, 64, "模糊半径")
+    _as_int(params, "shrink_expand", 0, -64, 64, "收缩/扩张")
     require_module("vitmatte")
     model, path = require_model(model_id)
     payload = dict(params)
@@ -315,55 +494,136 @@ def _expand_pattern(pattern):
     return files
 
 
-def do_export(params):
+_PREFIX_BAD = set('/\\:*?"<>|')
+
+
+def _validate_export_params(params):
+    """导出参数校验：不在这里拦，错误会变成含糊的 INTERNAL_ERROR，
+    或者更糟——静默写出错误的结果。"""
     fmt = params.get("format", "png_sequence")
+    if fmt not in ("png_sequence", "exr_sequence", "prores4444"):
+        raise BridgeError("EXPORT_UNKNOWN_FORMAT", "不支持的导出格式：%s" % fmt)
+    out_dir = params.get("out_dir", "")
+    if not out_dir:
+        raise BridgeError("EXPORT_NO_OUT_DIR",
+                          "没给导出目录：先在导出页选一个输出文件夹。")
+    prefix = params.get("prefix", "clip")
+    if (not prefix or prefix in (".", "..") or ".." in prefix.split(os.sep)
+            or any(c in _PREFIX_BAD for c in prefix)):
+        raise BridgeError("EXPORT_BAD_PREFIX",
+                          "文件名前缀不能用：%r\n前缀只能用字母、数字、中文、"
+                          "下划线、横杠、空格，不能带 / \\ : * ? \" < > |，"
+                          "也不能是 ..。" % prefix)
+    try:
+        fps = int(params.get("fps", 25))
+    except (TypeError, ValueError):
+        raise BridgeError("PARAM_INVALID",
+                          "参数 帧率 不是数字：%r。" % (params.get("fps"),))
+    if fps < 1 or fps > 120:
+        raise BridgeError("PARAM_INVALID",
+                          "参数 帧率 超出范围：%d，只能在 1 到 120 之间。" % fps)
+    dwa = params.get("dwa_quality", 45)
+    try:
+        dwa = int(dwa)
+    except (TypeError, ValueError):
+        raise BridgeError("PARAM_INVALID",
+                          "参数 DWAA 质量 不是数字：%r。" % (dwa,))
+    if dwa < 0 or dwa > 100:
+        raise BridgeError("PARAM_INVALID",
+                          "参数 DWAA 质量 超出范围：%d，只能在 0 到 100 之间。"
+                          % dwa)
+    bit_depth = params.get("exr_bit_depth", "16f")
+    if fmt == "exr_sequence" and bit_depth not in ("16f", "32f"):
+        raise BridgeError("PARAM_INVALID",
+                          "EXR 位深只能是 16f 或 32f，收到的是：%s" % bit_depth)
+    compression = params.get("exr_compression", "ZIP")
+    if fmt == "exr_sequence" and compression not in exporters.EXR_COMPRESSIONS:
+        raise BridgeError("PARAM_INVALID",
+                          "不支持的 EXR 压缩：%s" % compression)
+    return fmt, out_dir, prefix, fps, dwa, bit_depth, compression
+
+
+def do_export(params):
     fg_pattern = params.get("fg_pattern", "")
     alpha_pattern = params.get("alpha_pattern", "")
-    out_dir = params.get("out_dir", "")
-    prefix = params.get("prefix", "clip")
-    fps = int(params.get("fps", 25))
     if not fg_pattern or not alpha_pattern:
         raise BridgeError("EXPORT_NO_INPUT",
                           "导出没有输入：先在抠像页跑出前景 + alpha 序列再导出。")
+    fmt, out_dir, prefix, fps, dwa, bit_depth, compression = \
+        _validate_export_params(params)
+    # 前景/alpha 勾选：只对 PNG 序列有意义（能单导一边）；
+    # EXR 是前景+alpha 合成的一个文件、ProRes 必须两路都有，缺一边就报错。
+    export_fg = params.get("export_fg", True)
+    export_alpha = params.get("export_alpha", True)
+    if isinstance(export_fg, str):
+        export_fg = export_fg.lower() in ("1", "true", "yes")
+    if isinstance(export_alpha, str):
+        export_alpha = export_alpha.lower() in ("1", "true", "yes")
+    if not export_fg and not export_alpha:
+        raise BridgeError("EXPORT_NOTHING_SELECTED",
+                          "前景和 alpha 都没勾：至少勾一个再导出。")
+    if fmt in ("exr_sequence", "prores4444") and not (export_fg and export_alpha):
+        raise BridgeError(
+            "EXPORT_NEEDS_BOTH",
+            "%s 必须同时有前景和 alpha 才能导：%s 是合成文件，缺一边"
+            "写不出来；只想导一边请换 PNG 序列。"
+            % ("EXR" if fmt == "exr_sequence" else "ProRes 4444",
+               "EXR" if fmt == "exr_sequence" else "ProRes 4444"))
+    os.makedirs(out_dir, exist_ok=True)
     if fmt == "prores4444":
         out_path = os.path.join(out_dir, prefix + "_prores4444.mov")
-        os.makedirs(out_dir, exist_ok=True)
-        return {"out_path": exporters.export_prores4444(
-            fg_pattern, alpha_pattern, out_path, fps=fps)}
-    if fmt in ("png_sequence", "exr_sequence"):
+        exporters.export_prores4444(fg_pattern, alpha_pattern, out_path, fps=fps)
+        result = {"files": [out_path], "frames": _count_pattern(fg_pattern),
+                  "out_path": out_path}
+    elif fmt == "png_sequence":
         fg_files = _expand_pattern(fg_pattern)
         al_files = _expand_pattern(alpha_pattern)
-        if not fg_files or not al_files:
-            raise BridgeError(
-                "EXPORT_NO_FRAMES",
-                "没找到前景/alpha 序列文件：\n前景：%s（%d 帧）\n"
-                "alpha：%s（%d 帧）" % (fg_pattern, len(fg_files),
-                                       alpha_pattern, len(al_files)))
-        if len(fg_files) != len(al_files):
-            raise BridgeError(
-                "EXPORT_FRAME_MISMATCH",
-                "前景和 alpha 帧数不一样：前景 %d 帧，alpha %d 帧，"
-                "先检查抠像输出，别硬转。" % (len(fg_files), len(al_files)))
-        try:
-            from PIL import Image
-            import numpy as np
-        except ImportError as e:
-            raise BridgeError("EXPORT_NO_PILLOW",
-                              "没装 Pillow，序列导出不可用：pip install Pillow") from e
-        frames = [np.asarray(Image.open(p).convert("RGB")) for p in fg_files]
-        alphas = [np.asarray(Image.open(p).convert("L")) for p in al_files]
-        if fmt == "png_sequence":
-            written = exporters.write_png_sequence(
-                frames, alphas, out_dir, prefix)
-            return {"files": [p for pair in written for p in pair],
-                    "frames": len(written)}
+        _check_sequences(fg_files, al_files, fg_pattern, alpha_pattern)
+        which = ("both" if export_fg and export_alpha
+                 else "fg" if export_fg else "alpha")
+        written = exporters.write_png_sequence(
+            fg_files, al_files, out_dir, prefix, which=which)
+        files = []
+        for pair in written:
+            files.extend([p for p in pair if p])
+        result = {"files": files, "frames": len(written)}
+    else:  # exr_sequence
+        fg_files = _expand_pattern(fg_pattern)
+        al_files = _expand_pattern(alpha_pattern)
+        _check_sequences(fg_files, al_files, fg_pattern, alpha_pattern)
         written = exporters.write_exr_sequence(
-            frames, alphas, out_dir, prefix,
-            bit_depth=params.get("exr_bit_depth", "16f"),
-            compression=params.get("exr_compression", "ZIP"),
-            dwa_quality=int(params.get("dwa_quality", 45)))
-        return {"files": written, "frames": len(written)}
-    raise BridgeError("EXPORT_UNKNOWN_FORMAT", "不支持的导出格式：%s" % fmt)
+            fg_files, al_files, out_dir, prefix,
+            bit_depth=bit_depth, compression=compression, dwa_quality=dwa)
+        result = {"files": written, "frames": len(written)}
+    # MP4 预览（导出页勾选时才出）：黑底合成，只看效果，不当正式输出。
+    preview_mp4 = params.get("preview_mp4", False)
+    if isinstance(preview_mp4, str):
+        preview_mp4 = preview_mp4.lower() in ("1", "true", "yes")
+    if preview_mp4:
+        preview_path = os.path.join(out_dir, prefix + "_preview.mp4")
+        exporters.export_mp4_preview(
+            fg_pattern, alpha_pattern, preview_path, fps=fps)
+        result["preview_mp4"] = preview_path
+        result["files"] = result["files"] + [preview_path]
+    return result
+
+
+def _count_pattern(pattern):
+    return len(_expand_pattern(pattern))
+
+
+def _check_sequences(fg_files, al_files, fg_pattern, alpha_pattern):
+    if not fg_files or not al_files:
+        raise BridgeError(
+            "EXPORT_NO_FRAMES",
+            "没找到前景/alpha 序列文件：\n前景：%s（%d 帧）\n"
+            "alpha：%s（%d 帧）" % (fg_pattern, len(fg_files),
+                                   alpha_pattern, len(al_files)))
+    if len(fg_files) != len(al_files):
+        raise BridgeError(
+            "EXPORT_FRAME_MISMATCH",
+            "前景和 alpha 帧数不一样：前景 %d 帧，alpha %d 帧，"
+            "先检查抠像输出，别硬转。" % (len(fg_files), len(al_files)))
 
 
 # 下载管理器（单例，桥进程内常驻；并行任务跑在线程里，进度走事件）。

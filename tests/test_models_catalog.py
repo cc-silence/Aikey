@@ -20,8 +20,10 @@ class TestCatalog(unittest.TestCase):
         for m in MODELS:
             for f in ("id", "module", "name", "file", "remark", "license"):
                 self.assertTrue(m.get(f), f"{m.get('id')} 缺字段 {f}")
-            # 除了手动放置的 mematte_vitb，其他都要有下载地址
-            if m["id"] != "mematte_vitb":
+            # 手动下载的三个不给 url 是设计如此，不是缺失：
+            # mematte_vitb 只有 Google Drive；videomama 是文件夹下载，
+            # 仓库主页不是文件链接；birefnet 同理，仓库主页下到的是 HTML。
+            if m["id"] not in ("mematte_vitb", "videomama", "birefnet"):
                 self.assertTrue(m.get("url"), f"{m['id']} 缺下载地址")
                 self.assertTrue(m["url"].startswith("http"),
                                 f"{m['id']} 的下载地址不是 http(s)：{m['url']}")
@@ -73,6 +75,19 @@ class TestCatalog(unittest.TestCase):
         self.assertEqual(
             m["url"],
             "https://github.com/pq-yang/MatAnyone2/releases/download/v1.0.0/matanyone2.pth")
+
+    def test_urls_point_at_files_not_repo_pages(self):
+        # 回归测试：BiRefNet / VideoMaMa 曾经把仓库主页当下载地址，
+        # 下到的是 HTML。所有 url 必须指向具体文件（resolve / releases
+        # download / 带文件后缀），不能是光秃秃的仓库页。
+        for m in MODELS:
+            url = m.get("url")
+            if not url:
+                continue
+            self.assertTrue(
+                "/resolve/" in url or "/releases/download/" in url
+                or url.rsplit("/", 1)[-1].count(".") >= 1,
+                f"{m['id']} 的 url 像仓库主页而不是文件：{url}")
 
     def test_no_duplicate_catalog_file(self):
         # models_catalog.py 是模型目录的唯一事实来源；config/models.json

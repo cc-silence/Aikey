@@ -57,22 +57,48 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
     // shared_ptr：窗口关了、连接断了就一起释放，不留泄漏。
     auto bars = std::make_shared<QMap<QString, QProgressBar *>>();
     auto reqId = std::make_shared<int>(-1);
+    auto downloadReqId = std::make_shared<int>(-1);
     QObject::connect(bridge, &MatteboxBridgeClient::bridgeEvent, list,
-                     [bars](const QString &name, const QJsonObject &data) {
+                     [bars, status](const QString &name, const QJsonObject &data) {
                          if (name != QStringLiteral("downloadProgress")) {
                              return;
                          }
                          const QString id = data.value(QStringLiteral("model_id")).toString();
+                         // 任务失败（没链接、下到网页、SHA256 对不上）走事件：
+                         // 以前没人看这个状态，点了下载、失败了，界面一声不吭。
+                         if (data.value(QStringLiteral("status")).toString() ==
+                             QStringLiteral("error")) {
+                             status->setText(QStringLiteral("下载失败：%1")
+                                                 .arg(data.value(QStringLiteral("error")).toString()));
+                         }
                          QProgressBar *bar = bars->value(id, nullptr);
                          if (bar) {
-                             bar->setValue(qBound(0, data.value(QStringLiteral("percent")).toInt(), 100));
-                             bar->setFormat(QStringLiteral("%1%  %2 MB/s")
-                                                .arg(data.value(QStringLiteral("percent")).toDouble(), 0, 'f', 1)
-                                                .arg(data.value(QStringLiteral("speed_bps")).toDouble() / 1048576.0, 0, 'f', 1));
+                             const double total = data.value(QStringLiteral("total")).toDouble();
+                             const double downloaded = data.value(QStringLiteral("downloaded")).toDouble();
+                             if (total > 0) {
+                                 bar->setValue(qBound(0, data.value(QStringLiteral("percent")).toInt(), 100));
+                                 bar->setFormat(QStringLiteral("%1%  %2 MB/s")
+                                                    .arg(data.value(QStringLiteral("percent")).toDouble(), 0, 'f', 1)
+                                                    .arg(data.value(QStringLiteral("speed_bps")).toDouble() / 1048576.0, 0, 'f', 1));
+                             } else {
+                                 // 总大小未知（size_mb 是 None 的模型）：百分比没有意义，
+                                 // 显示已下载多少 MB，别一直显示 0%。
+                                 bar->setRange(0, 0);  // 不确定进度条
+                                 bar->setFormat(QStringLiteral("已下 %1 MB（总大小未知）  %2 MB/s")
+                                                    .arg(downloaded / 1048576.0, 0, 'f', 1)
+                                                    .arg(data.value(QStringLiteral("speed_bps")).toDouble() / 1048576.0, 0, 'f', 1));
+                             }
                          }
                      });
     QObject::connect(bridge, &MatteboxBridgeClient::requestFinished, list,
-                     [bridge, list, bars, status, reqId](int id, bool ok, const QJsonObject &payload) {
+                     [bridge, list, bars, status, reqId, downloadReqId](int id, bool ok, const QJsonObject &payload) {
+                         // 下载请求的回包（比如 SAM3 没过门控）：以前没人接，
+                         // 点了下载没反应，也不知道为什么。
+                         if (id == *downloadReqId && !ok) {
+                             status->setText(QStringLiteral("下载失败：") +
+                                             payload.value(QStringLiteral("message")).toString());
+                             return;
+                         }
                          if (id != *reqId) {
                              return;  // 不是模型管理这次要的回包，别乱清列表。
                          }
@@ -82,23 +108,49 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                              return;
                          }
                          const QJsonArray models = payload.value(QStringLiteral("models")).toArray();
+                         // 先清 bars 再清列表：以前只清列表，bars 里留的是
+                         // 已删 QProgressBar 的悬空指针，进度事件一来就
+                         // 解引用，随机崩溃。
+                         bars->clear();
                          list->clear();
                          for (const QJsonValue &v : models) {
                              const QJsonObject m = v.toObject();
                              const QString modelId = m.value(QStringLiteral("id")).toString();
                              const bool installed = m.value(QStringLiteral("installed")).toBool();
-                             const QString text = QStringLiteral("%1（%2）— %3")
-                                                      .arg(m.value(QStringLiteral("name")).toString(),
-                                                           m.value(QStringLiteral("remark")).toString(),
-                                                           installed ? QStringLiteral("已安装")
-                                                                     : QStringLiteral("未安装"));
-                             auto *row = new QListWidgetItem(text, list);
-                             row->setData(Qt::UserRole, modelId);
-                             auto *bar = new QProgressBar(list);
+                             const bool hasUrl = !m.value(QStringLiteral("url")).toString().isEmpty();
+                             // 每行是一个小 widget：名字 + 备注 + 状态 + 进度条。
+                             // 以前是 setItemWidget(row, bar)，整行只剩一个
+                             // 进度条，名字和备注全看不见。
+                             auto *rowWidget = new QWidget(list);
+                             auto *rowLayout = new QVBoxLayout(rowWidget);
+                             rowLayout->setContentsMargins(Theme::dp(4), Theme::dp(4),
+                                                          Theme::dp(4), Theme::dp(4));
+                             auto *nameLabel = new QLabel(
+                                 QStringLiteral("%1（%2）").arg(
+                                     m.value(QStringLiteral("name")).toString(),
+                                     m.value(QStringLiteral("remark")).toString()),
+                                 rowWidget);
+                             nameLabel->setWordWrap(true);
+                             rowLayout->addWidget(nameLabel);
+                             auto *stateLabel = new QLabel(
+                                 installed ? QStringLiteral("已安装")
+                                           : hasUrl ? QStringLiteral("未安装")
+                                                    : QStringLiteral("未安装，需手动下载"),
+                                 rowWidget);
+                             rowLayout->addWidget(stateLabel);
+                             auto *bar = new QProgressBar(rowWidget);
                              bar->setRange(0, 100);
                              bar->setValue(installed ? 100 : 0);
+                             rowLayout->addWidget(bar);
+                             auto *row = new QListWidgetItem(list);
+                             row->setData(Qt::UserRole, modelId);
+                             row->setData(Qt::UserRole + 1,
+                                          m.value(QStringLiteral("url")).toString());
+                             row->setData(Qt::UserRole + 2,
+                                          m.value(QStringLiteral("module")).toString());
+                             row->setSizeHint(rowWidget->sizeHint());
+                             list->setItemWidget(row, rowWidget);
                              bars->insert(modelId, bar);
-                             list->setItemWidget(row, bar);
                          }
                          status->setText(QStringLiteral("共 %1 个模型。点一行再点下面的“下载选中模型”。")
                                              .arg(models.size()));
@@ -106,14 +158,21 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
     auto *downloadButton = new ActionButton(
         new QAction(QStringLiteral("下载选中模型"), body), QString(), 0, body);
     downloadButton->setToolTip(QStringLiteral("下载列表里选中的那个模型。"));
-    QObject::connect(downloadButton, &ActionButton::clicked, list, [bridge, list] {
+    QObject::connect(downloadButton, &ActionButton::clicked, list, [bridge, list, status, downloadReqId] {
         QListWidgetItem *current = list->currentItem();
         if (!current) {
             return;
         }
+        // 没有直接下载链接的模型（仓库主页不是文件链接，见模型目录）：
+        // 点了也没用，以前是发给桥再报错，现在直接在界面上讲清楚。
+        if (current->data(Qt::UserRole + 1).toString().isEmpty()) {
+            status->setText(QStringLiteral("这个模型没有直接下载链接，请手动下载后放到 models/%1/ 里。")
+                                .arg(current->data(Qt::UserRole + 2).toString()));
+            return;
+        }
         QJsonObject params;
         params[QStringLiteral("model_id")] = current->data(Qt::UserRole).toString();
-        bridge->sendRequest(QStringLiteral("downloadModel"), params);
+        *downloadReqId = bridge->sendRequest(QStringLiteral("downloadModel"), params);
     });
     layout->addWidget(downloadButton);
     *reqId = bridge->sendRequest(QStringLiteral("getModelStatus"), {});
@@ -176,6 +235,31 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge, QWidget *pa
             &MatteBoxMainWindow::onBridgeError);
     connect(m_bridge, &MatteboxBridgeClient::bridgeEvent, this,
             &MatteBoxMainWindow::onBridgeEvent);
+
+    // 启动时问桥一次哪些模块装了：缺 sam2 就藏起“粗选”页，
+    // 缺 matanyone2 藏“抠像”页，缺 vitmatte 藏“精修”页。
+    // 以前没人调 setPageAvailable，缺模块也能点进去，到跑的时候才报错。
+    auto startupReqId = std::make_shared<int>(-1);
+    connect(m_bridge, &MatteboxBridgeClient::requestFinished, this,
+            [this, startupReqId](int id, bool ok, const QJsonObject &payload) {
+                if (id != *startupReqId || !ok) {
+                    return;
+                }
+                const QJsonArray modules = payload.value(QStringLiteral("modules")).toArray();
+                QMap<QString, bool> installed;
+                for (const QJsonValue &v : modules) {
+                    const QJsonObject m = v.toObject();
+                    installed[m.value(QStringLiteral("module")).toString()] =
+                        m.value(QStringLiteral("installed")).toBool();
+                }
+                m_navigation->setPageAvailable(SideNavigation::SelectPage,
+                                               installed.value(QStringLiteral("sam2"), false));
+                m_navigation->setPageAvailable(SideNavigation::MattePage,
+                                               installed.value(QStringLiteral("matanyone2"), false));
+                m_navigation->setPageAvailable(SideNavigation::RefinePage,
+                                               installed.value(QStringLiteral("vitmatte"), false));
+            });
+    *startupReqId = m_bridge->sendRequest(QStringLiteral("listModules"), {});
 
     setContent(shell);
     showPage(0);
@@ -274,27 +358,6 @@ void MatteBoxMainWindow::openModelManagerWindow() {
     ChildWindowHost::forOwner(this)->open(
         "model-manager", tr("模型管理"),
         [this] { return buildModelManagerBody(m_bridge, this); });
-}
-
-void MatteBoxMainWindow::openSettingsWindow() {
-    ChildWindowHost::forOwner(this)->open(
-        "settings", tr("设置"),
-        [] {
-            auto *body = new QWidget;
-            auto *layout = new QVBoxLayout(body);
-            layout->setContentsMargins(Theme::dp(16), Theme::dp(16),
-                                       Theme::dp(16), Theme::dp(16));
-            auto *label = new QLabel(
-                tr("设置（Phase 1）\n\n"
-                   "语言：中文（界面已全中文）。\n"
-                   "主题和缩放：跟模板走，标题栏月亮/太阳按钮切换亮/暗。\n"
-                   "模型下载源、并行数、输出目录：在模型管理和导出页里改。\n"
-                   "更多设置页是 Phase 2。"));
-            label->setWordWrap(true);
-            layout->addWidget(label);
-            layout->addStretch();
-            return body;
-        });
 }
 
 void MatteBoxMainWindow::showSavedState() {

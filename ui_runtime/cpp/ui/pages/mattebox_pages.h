@@ -105,6 +105,8 @@ private slots:
 private:
     void setBusy(bool busy);
     void importVideo(const QString &path);
+    void loadParams();
+    void saveParams();
     MatteboxBridgeClient *m_bridge = nullptr;
     MatteBoxProjectPtr m_project;
     PreviewLabel *m_preview = nullptr;
@@ -137,6 +139,8 @@ private:
     void setBusy(bool busy);
     void loadParams();
     void saveParams();
+    void savePoints();
+    void loadPoints();
     void refreshModels();
     MatteboxBridgeClient *m_bridge = nullptr;
     MatteBoxProjectPtr m_project;

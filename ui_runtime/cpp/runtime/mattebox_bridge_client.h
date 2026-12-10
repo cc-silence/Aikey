@@ -71,6 +71,7 @@ private:
     QProcess *m_process = nullptr;
     int m_nextId = 1;
     int m_pendingId = -1;
+    int m_pendingTimeoutMs = 30000;  // 当前等的那次请求的超时（报错里要写对秒数）
     QTimer m_timeoutTimer;
     QByteArray m_stdoutBuffer;
     bool m_stopping = false;

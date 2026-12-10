@@ -49,20 +49,34 @@ docs/  tests/  dev/
 
 事件（没 id，桥主动推）：
 ```json
-{"event": "downloadProgress", "data": {"model_id": "matanyone2", "done": 123456, "total": 400000000, "speed": 1234567}}
+{"event": "downloadProgress", "data": {"model_id": "matanyone2", "status": "downloading", "downloaded": 123456, "total": 400000000, "percent": 12.3, "speed_bps": 1234567}}
 ```
 
 方法一览：ping、listModules、getModelStatus、getDefaults、listExrCompressions、
 importVideo、sam2Track、matanyone2Matte、vitmatteRefine、export、
 downloadModel、getDownloadStatus、pauseDownload、cancelDownload。
 
+流程关键点：`importVideo` 不只读视频信息，还会把视频解成帧
+（`frame_dir`，视频旁边的 `<视频名>_frames` 文件夹），`sam2Track`
+必须传这个 `frame_dir`；`vitmatteRefine` 要传 `image`（关键帧图）/
+`mask`（这帧的粗 mask）/`out`（输出 alpha），不是 `frame_dir`。
+
 错误码（以 bridge/mattebox_bridge.py 的实际实现为准）：
 MODULE_NOT_INSTALLED（模块文件夹缺失）、MODEL_NOT_INSTALLED（权重缺失）、
 MODEL_UNKNOWN（不认识这个模型）、MODEL_GATED（门控仓库，先申请权限）、
 FILE_NOT_FOUND（视频文件不存在）、METHOD_UNKNOWN（没有这个方法）、
+PARAM_INVALID（参数不是数字或超出范围）、NO_FRAME_DIR（没有帧文件夹，
+先在导入页导入视频）、RVM_NOT_IMPLEMENTED（RVM 还是 Phase 2）、
+RUNNER_FAILED（模块跑失败了）、RUNNER_BAD_OUTPUT（模块输出不是合法 JSON）、
+RUNNER_EMPTY_RESULT（模块说跑完了但没产出文件）、
+VIDEO_EXTRACT_FAILED（解帧失败）、NO_EXTRACT_TOOL（没有 ffmpeg 也没有 OpenCV）、
 EXPORT_NO_INPUT（导出没有输入）、EXPORT_NO_FRAMES（没找到序列文件）、
 EXPORT_FRAME_MISMATCH（前景和 alpha 帧数不一样）、
-EXPORT_UNKNOWN_FORMAT（不支持的导出格式）、EXPORT_NO_PILLOW（没装 Pillow）。
+EXPORT_UNKNOWN_FORMAT（不支持的导出格式）、EXPORT_NO_OUT_DIR（没给导出目录）、
+EXPORT_BAD_PREFIX（文件名前缀不能用）、EXPORT_NOTHING_SELECTED（前景和
+alpha 都没勾）、EXPORT_NEEDS_BOTH（EXR/ProRes 必须同时有前景和 alpha）、
+EXPORT_NO_PILLOW（没装 Pillow）、BRIDGE_GONE（桥退出了）、
+INTERNAL_ERROR（内部错误，看桥日志）、BAD_JSON（请求不是合法 JSON）。
 
 ## 进程管理
 
@@ -70,7 +84,11 @@ EXPORT_UNKNOWN_FORMAT（不支持的导出格式）、EXPORT_NO_PILLOW（没装 
   页面不自己起桥进程。
 - 退出时先关 stdin，等 2 秒，再 terminate，超时才 kill。
 - 桥意外退出：最多重启一次，再崩就报清楚错，不死循环。
-- 单个请求超时 30 秒：只判这个请求失败，不杀桥。
+- 单个请求默认超时 30 秒：只判这个请求失败，不杀桥。跟踪/抠像的超时是
+  60 分钟，精修/导出是 10 分钟（调用方传 timeoutMs，报错里写的是实际秒数）。
+- 同一时间只发一个需要等结果的请求：第二个会立刻报错“上一个请求还没回”，
+  不静默丢掉。切页会销毁旧页，进行中的请求回包就没人收了（桥继续跑完，
+  但界面收不到结果）：切页前等跑完，取消协议是 Phase 2。
 
 ## 模型检测
 

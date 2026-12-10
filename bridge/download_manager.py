@@ -32,12 +32,13 @@ class DownloadError(Exception):
 class DownloadTask:
     """单个模型的下载任务。"""
 
-    def __init__(self, model, dest_dir, on_progress=None):
+    def __init__(self, model, dest_dir, on_progress=None, on_done=None):
         self.model = model
         self.dest_dir = dest_dir
         self.dest = os.path.join(dest_dir, model["file"])
         self.part = self.dest + ".part"
         self.on_progress = on_progress  # fn(task) 回调
+        self.on_done = on_done  # fn(task) 任务结束（成功/失败/取消）时回调
         self.status = "queued"  # queued/downloading/paused/done/error/cancelled
         self.downloaded = 0
         self.total = model.get("size_mb") * 1024 * 1024 if model.get("size_mb") else 0
@@ -48,19 +49,23 @@ class DownloadTask:
         self._thread = None
 
     def start(self):
+        self._stop.clear()
+        self._pause.clear()
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name="download-" + self.model["id"])
         self._thread.start()
 
     def pause(self):
         self._pause.set()
-        self.status = "paused"
+        if self.status in ("downloading", "queued"):
+            self.status = "paused"
 
     def resume(self):
+        # 注意：暂停时下载线程还在 pause 循环里等着，只清标志位让它自己
+        # 继续就行；绝不能另起一个线程，否则两个线程同时写同一个 .part。
         self._pause.clear()
         if self.status == "paused":
-            self.status = "queued"
-            self.start()
+            self.status = "downloading"
 
     def cancel(self):
         self._stop.set()
@@ -78,7 +83,23 @@ class DownloadTask:
         req = urllib.request.Request(url, headers={"User-Agent": "MatteBox/0.1"})
         if resume_from:
             req.add_header("Range", "bytes=%d-" % resume_from)
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        try:
+            resp = urllib.request.urlopen(req, timeout=60)
+        except urllib.error.HTTPError as e:
+            # 416 = Range 超出范围：.part 很可能已经下完了，交给后面的
+            # 大小校验 + SHA256 去判断，不要直接报错。
+            if e.code == 416:
+                return True
+            raise
+        with resp:
+            # 下到的必须是文件：有的链接其实是仓库主页，下回来是 HTML，
+            # 不检查就会把网页存成权重文件，跑模型时才报看不懂的错。
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "text/html" in ctype:
+                raise DownloadError(
+                    "这个链接下到的是网页，不是模型文件：%s\n"
+                    "目录里的地址可能只是一个仓库主页，请手动去页面里找 "
+                    "具体的 .pth/.safetensors 文件。" % url)
             # 服务器不认 Range 会回 200 并从头开始：这时 .part 要重写。
             if resp.status == 200 and resume_from:
                 resume_from = 0
@@ -123,6 +144,13 @@ class DownloadTask:
         return h.hexdigest().lower() == sha.lower()
 
     def _run(self):
+        try:
+            self._run_inner()
+        finally:
+            if self.on_done:
+                self.on_done(self)
+
+    def _run_inner(self):
         self.status = "downloading"
         urls = [u for u in (self.model.get("url"), self.model.get("mirror_url")) if u]
         if not urls:
@@ -138,6 +166,21 @@ class DownloadTask:
                 return
             try:
                 if self._download_from(url):
+                    # 大小对不上目录里写的：很可能下错了文件（比如 404 页面），
+                    # 别等 SHA256 才发现，先拦下来。
+                    expected = self.model.get("size_mb")
+                    if expected:
+                        got = os.path.getsize(self.part) if os.path.exists(self.part) else 0
+                        want = expected * 1024 * 1024
+                        if abs(got - want) > max(5 * 1024 * 1024, want * 0.10):
+                            last_error = (
+                                "下载的大小和目录里写的不一样：下了 %.1f MB，"
+                                "目录里写的是 %.1f MB，可能下错了文件，"
+                                "已删除，请重试或手动下载。" % (got / 1048576, want / 1048576))
+                            if os.path.exists(self.part):
+                                os.remove(self.part)
+                            self.downloaded = 0
+                            continue
                     if self._verify():
                         os.replace(self.part, self.dest)
                         self.status = "done"
@@ -151,6 +194,11 @@ class DownloadTask:
                     self.status = "cancelled"
                     self._report()
                     return
+            except DownloadError as e:
+                # 下到网页、链接是目录页这种：换镜像也没用，直接报错，
+                # 别拿第二个链接再下一遍网页。
+                last_error = str(e)
+                break
             except (urllib.error.URLError, TimeoutError, OSError) as e:
                 last_error = "下载失败：%s，正在换下一个下载源试。" % e
                 continue
@@ -167,10 +215,13 @@ class DownloadManager:
         self.max_parallel = max(1, min(5, max_parallel))
         self.on_progress = on_progress
         self._tasks = {}
+        self._queue = []  # 排队等空位的任务 id（按点下载的顺序）
         self._lock = threading.Lock()
 
     def start(self, model):
-        """开始（或继续）下载一个模型。返回任务。"""
+        """开始（或继续）下载一个模型。返回任务。
+        并行数到了上限时新任务先排队，等有空位再自动启动，
+        不会一下子起几十个线程抢带宽、抢磁盘。"""
         with self._lock:
             task = self._tasks.get(model["id"])
             if task is not None and task.status in ("downloading", "queued"):
@@ -180,17 +231,42 @@ class DownloadManager:
                 return task
             dest_dir = os.path.join(self.models_dir, model["module"])
             os.makedirs(dest_dir, exist_ok=True)
-            task = DownloadTask(model, dest_dir, on_progress=self.on_progress)
-            self._tasks[model["id"]] = task
-            self._enforce_parallel_limit()
-            task.start()
+            if task is None or task.status in ("done", "error", "cancelled"):
+                task = DownloadTask(model, dest_dir, on_progress=self.on_progress,
+                                    on_done=self._task_finished)
+                self._tasks[model["id"]] = task
+            self._maybe_start(task)
             return task
 
-    def _enforce_parallel_limit(self):
-        # 正在跑的超过上限时，新任务先排队：这里用最简单的做法——
-        # 超限的任务不立即启动，而是等已有任务结束后再由调用方 resume。
-        # Phase 1 的调用量很小（模型管理里手动点），排队逻辑放在 bridge 层。
-        pass
+    def _running_count(self):
+        return sum(1 for t in self._tasks.values()
+                   if t.status == "downloading")
+
+    def _maybe_start(self, task):
+        """有空位就启动，没空位就排队。调用时必须已持有 _lock。
+        注意：启动前先把状态同步改成 downloading 再起线程，否则
+        连续点几个下载时 _running_count 还没看到新线程，会多启动。"""
+        if self._running_count() < self.max_parallel:
+            task.status = "downloading"
+            task.start()
+        elif task.model["id"] not in self._queue:
+            task.status = "queued"
+            self._queue.append(task.model["id"])
+
+    def _task_finished(self, task):
+        """一个任务结束（成功/失败/取消）时腾出空位，启动排队的下一个。"""
+        with self._lock:
+            if task.model["id"] in self._queue:
+                self._queue.remove(task.model["id"])
+            while self._queue and self._running_count() < self.max_parallel:
+                next_id = self._queue.pop(0)
+                nxt = self._tasks.get(next_id)
+                if nxt is not None and nxt.status == "queued":
+                    # 先同步把状态改成 downloading 再起线程，否则连续启动时
+                    # _running_count 还没看到新线程，会多启动（和 _maybe_start
+                    # 同一个道理）。
+                    nxt.status = "downloading"
+                    nxt.start()
 
     def pause(self, model_id):
         task = self._tasks.get(model_id)
@@ -201,6 +277,10 @@ class DownloadManager:
     def cancel(self, model_id):
         task = self._tasks.get(model_id)
         if task:
+            # 还在排队、线程还没起：直接从队列里拿掉，否则空位永远等不到它。
+            with self._lock:
+                if task.status == "queued" and task.model["id"] in self._queue:
+                    self._queue.remove(task.model["id"])
             task.cancel()
         return task
 

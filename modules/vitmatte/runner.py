@@ -33,12 +33,41 @@ def main():
     except ValueError:
         fail("输入不是合法 JSON。")
     model_path = payload.get("model_path", "")
-    if not os.path.isfile(model_path):
+    if not os.path.isfile(model_path) and not os.path.isdir(model_path):
         fail("ViTMatte 权重不存在：%s\n去模型管理里下载对应模型再试。" % model_path)
     image = payload.get("image", "")
     mask = payload.get("mask", "")
     if not os.path.isfile(image) or not os.path.isfile(mask):
         fail("找不到关键帧图片或粗 mask：image=%s mask=%s" % (image, mask))
+    out = payload.get("out", "")
+    if not out:
+        fail("没给输出路径（out）。")
+    # 参数校验和 out 目录检查放推理之前：以前是跑完模型才发现没给 out，
+    # 白白烧一次推理。out 的父目录现在就建好，建不出来（比如磁盘满了、
+    # 路径不对）也在这里就报，不等到最后。
+    try:
+        threshold = float(payload.get("threshold", 0.5))
+        core_erode = int(payload.get("core_erode", 10))
+        outer_dilate = int(payload.get("outer_dilate", 10))
+        despill_strength = int(payload.get("despill_strength", 50))
+        feather = int(payload.get("feather", 0))
+        blur_radius = int(payload.get("blur_radius", 0))
+        shrink_expand = int(payload.get("shrink_expand", 0))
+    except (TypeError, ValueError):
+        fail("threshold / core_erode / outer_dilate / despill_strength / "
+             "feather / blur_radius / shrink_expand 里有不是数字的。")
+    if not 0.0 <= threshold <= 1.0:
+        fail("trimap 阈值只能在 0 到 1 之间，收到的是：%s" % threshold)
+    if core_erode < 0 or outer_dilate < 0 or feather < 0 or blur_radius < 0:
+        fail("core_erode / outer_dilate / feather / blur_radius 不能是负数。")
+    if not 0 <= despill_strength <= 100:
+        fail("去溢色强度只能在 0 到 100 之间，收到的是：%d" % despill_strength)
+    if not -64 <= shrink_expand <= 64:
+        fail("收缩/扩张只能在 -64 到 64 之间，收到的是：%d" % shrink_expand)
+    try:
+        os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+    except OSError as e:
+        fail("建不出输出目录：%s\n%s" % (os.path.dirname(out), e))
     from trimap import make_trimap, trimap_band_width
     try:
         import numpy as np
@@ -50,12 +79,9 @@ def main():
              "再把 ViTMatte 装进 modules/vitmatte/ 的环境里。" % e)
     img = Image.open(image).convert("RGB")
     mask_arr = np.asarray(Image.open(mask).convert("L"))
-    trimap = make_trimap(mask_arr,
-                         threshold=float(payload.get("threshold", 0.5)),
-                         core_erode=int(payload.get("core_erode", 10)),
-                         outer_dilate=int(payload.get("outer_dilate", 10)))
-    processor = VitMatteImageProcessor.from_pretrained(model_path)
-    model = VitMatteForImageMatting.from_pretrained(model_path)
+    trimap = make_trimap(mask_arr, threshold=threshold,
+                         core_erode=core_erode, outer_dilate=outer_dilate)
+    processor, model = _load_model(model_path)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model.to(device)
     inputs = processor(images=img, trimaps=Image.fromarray(trimap),
@@ -64,16 +90,130 @@ def main():
         alpha = model(**inputs).alphas[0, 0].cpu().numpy()
     h, w = img.size[1], img.size[0]
     alpha = alpha[:h, :w]
-    out = payload.get("out", "")
-    if not out:
-        fail("没给输出路径（out）。")
-    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+    # 模型输出的 alpha 理论上在 [0,1]，但浮点误差/异常值可能越界：
+    # 不 clip 直接 *255 转 uint8 会溢出回绕（比如 1.01 变成 2），边缘全错。
+    alpha = np.clip(alpha, 0.0, 1.0)
+    alpha = _post_process(alpha, feather=feather, blur_radius=blur_radius,
+                          shrink_expand=shrink_expand)
     Image.fromarray((alpha * 255).astype(np.uint8)).save(out)
-    print(json.dumps({
+    result = {
         "ok": True, "alpha": out,
-        "trimap_band": trimap_band_width(int(payload.get("core_erode", 10)),
-                                         int(payload.get("outer_dilate", 10)))},
-        ensure_ascii=False))
+        "trimap_band": trimap_band_width(core_erode, outer_dilate)}
+    if payload.get("despill", False):
+        # 去溢色改的是前景 RGB，不是 alpha：单独写一张去溢色后的关键帧，
+        # 和 alpha 放一起，界面可以对照看。只改 RGB 不写文件等于没做。
+        despilled_path = _despill_image(img, alpha, despill_strength, out)
+        result["despilled_image"] = despilled_path
+    print(json.dumps(result, ensure_ascii=False))
+
+
+def _despill_image(img, alpha, strength_percent, alpha_out_path):
+    """半透明区（0 < alpha < 1）压绿边，写到 alpha 旁边，
+    文件名是 <alpha 文件名>_despilled.png。"""
+    import numpy as np
+    from PIL import Image
+    rgb = np.asarray(img).astype(np.float32)
+    strength = strength_percent / 100.0
+    spill = np.maximum(0.0, rgb[:, :, 1] - np.minimum(rgb[:, :, 0], rgb[:, :, 2]))
+    weight = np.clip(strength * alpha * (1.0 - alpha) * 4.0, 0, 1)
+    rgb[:, :, 1] = np.clip(rgb[:, :, 1] - spill * weight, 0, 255)
+    base, _ = os.path.splitext(alpha_out_path)
+    path = base + "_despilled.png"
+    Image.fromarray(rgb.astype(np.uint8)).save(path)
+    return path
+
+
+# 权重文件名 → Hugging Face 上的同款配置 id（只拿结构定义，不下权重）。
+# 目录里下的 .pth 是纯 state dict，transformers 的 from_pretrained
+# 只认目录或仓库 id，拿 .pth 文件路径直接传进去一定会失败——
+# 以前就是这么写的，真实跑起来必炸。现在先按 id 建模型结构，
+# 再把 .pth 的 state dict 装进去。
+_PTH_TO_CONFIG = {
+    "vitmatte_s_dis.pth": "hustvl/vitmatte-small-composition-1k",
+    "vitmatte_b_dis.pth": "hustvl/vitmatte-base-composition-1k",
+}
+
+
+def _load_model(model_path):
+    """返回 (processor, model)。model_path 是目录就直接加载，
+    是 .pth 文件就按上表找配置 id 建结构再装权重。"""
+    import torch
+    from transformers import VitMatteImageProcessor, VitMatteForImageMatting
+    if os.path.isdir(model_path):
+        processor = VitMatteImageProcessor.from_pretrained(model_path)
+        model = VitMatteForImageMatting.from_pretrained(model_path)
+        return processor, model
+    name = os.path.basename(model_path).lower()
+    config_id = _PTH_TO_CONFIG.get(name)
+    if config_id is None:
+        fail("不认识这个 ViTMatte 权重文件：%s\n"
+             "只支持目录里的 ViTMatte_S_DIS.pth / ViTMatte_B_DIS.pth，"
+             "别的权重请按这两个名字放。" % model_path)
+    try:
+        processor = VitMatteImageProcessor.from_pretrained(config_id)
+        model = VitMatteForImageMatting.from_pretrained(config_id)
+    except Exception as e:  # noqa: BLE001 - 要给用户一句能看懂的联网提示
+        fail("下载 ViTMatte 模型结构失败（要联网从 %s 拉配置）：\n%s\n"
+             "没网时请把整个模型目录（含 config.json）放到 models/vitmatte/ 里，"
+             "再用目录方式加载。" % (config_id, e))
+    try:
+        state = torch.load(model_path, map_location="cpu", weights_only=True)
+    except Exception as e:  # noqa: BLE001 - 权重损坏也要说人话
+        fail("读不懂这个权重文件：%s\n%s\n可能下坏了，删掉重下一次。"
+             % (model_path, e))
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    if missing:
+        fail("权重文件和模型结构对不上，缺了这些层：%s\n"
+             "可能下错了版本，删掉重下一次。" % (missing[:5],))
+    return processor, model
+
+
+def _post_process(alpha, feather=0, blur_radius=0, shrink_expand=0):
+    """精修页的后处理，全部真实生效（以前界面传了这些参数，runner 全忽略）：
+    收缩/扩张改 alpha 边界；羽化/模糊柔化边缘。
+    去溢色不在这里：它改的是前景 RGB，单独写文件（见 _despill_image）。"""
+    import numpy as np
+    if shrink_expand != 0:
+        alpha = _morph_alpha(alpha, shrink_expand)
+    radius = max(feather, blur_radius)
+    if radius > 0:
+        alpha = _blur_alpha(alpha, radius)
+    return alpha
+
+
+def _morph_alpha(alpha, amount):
+    """alpha 收缩/扩张：正数扩张前景，负数收缩。优先 cv2，没有用 PIL。"""
+    import numpy as np
+    u8 = (np.clip(alpha, 0, 1) * 255).astype(np.uint8)
+    k = abs(amount) * 2 + 1
+    try:
+        import cv2
+        kernel = np.ones((k, k), np.uint8)
+        out = cv2.dilate(u8, kernel) if amount > 0 else cv2.erode(u8, kernel)
+        return out.astype(np.float32) / 255.0
+    except ImportError:
+        pass
+    from PIL import Image, ImageFilter
+    img = Image.fromarray(u8)
+    filt = ImageFilter.MaxFilter(k) if amount > 0 else ImageFilter.MinFilter(k)
+    return np.asarray(img.filter(filt)).astype(np.float32) / 255.0
+
+
+def _blur_alpha(alpha, radius):
+    """alpha 高斯模糊：羽化和模糊半径取大的那个。优先 cv2，没有用 PIL。"""
+    import numpy as np
+    u8 = (np.clip(alpha, 0, 1) * 255).astype(np.uint8)
+    try:
+        import cv2
+        k = radius * 2 + 1
+        out = cv2.GaussianBlur(u8, (k, k), 0)
+        return out.astype(np.float32) / 255.0
+    except ImportError:
+        pass
+    from PIL import Image, ImageFilter
+    return np.asarray(
+        Image.fromarray(u8).filter(ImageFilter.GaussianBlur(radius))
+    ).astype(np.float32) / 255.0
 
 
 if __name__ == "__main__":

@@ -163,8 +163,10 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_startFrame->setRange(0, 1000000);
     m_startFrame->setToolTip(tr("开始帧：只处理从这帧开始的范围。"));
     m_endFrame = new QSpinBox(this);
-    m_endFrame->setRange(0, 1000000);
-    m_endFrame->setToolTip(tr("结束帧：只处理到这帧为止。超过 10 秒先切段。"));
+    m_endFrame->setRange(-1, 1000000);
+    m_endFrame->setSpecialValueText(tr("到结尾"));
+    m_endFrame->setValue(-1);
+    m_endFrame->setToolTip(tr("结束帧：只处理到这帧为止。-1（到结尾）= 整段都处理。超过 10 秒先切段。"));
     m_statusLabel = new QLabel(tr("就绪"), this);
     layout->addLayout(toolbar);
     layout->addWidget(m_preview, 1);
@@ -186,6 +188,27 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
             &ImportPage::onBridgeRequestFinished);
     auto *shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+O")), this);
     connect(shortcut, &QShortcut::activated, this, &ImportPage::onChooseClicked);
+    // 页面切换会销毁本页：代理和帧范围改了就存，下次打开还是上次的值。
+    loadParams();
+    connect(m_proxyCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &ImportPage::saveParams);
+    connect(m_startFrame, QOverload<int>::of(&QSpinBox::valueChanged),
+            this, &ImportPage::saveParams);
+    connect(m_endFrame, QOverload<int>::of(&QSpinBox::valueChanged),
+            this, &ImportPage::saveParams);
+}
+
+void ImportPage::loadParams() {
+    m_proxyCombo->setCurrentIndex(
+        settingsValue("mattebox/import/proxy", 0).toInt());
+    m_startFrame->setValue(settingsValue("mattebox/import/start_frame", 0).toInt());
+    m_endFrame->setValue(settingsValue("mattebox/import/end_frame", -1).toInt());
+}
+
+void ImportPage::saveParams() {
+    setSettingsValue("mattebox/import/proxy", m_proxyCombo->currentIndex());
+    setSettingsValue("mattebox/import/start_frame", m_startFrame->value());
+    setSettingsValue("mattebox/import/end_frame", m_endFrame->value());
 }
 
 void ImportPage::dragEnterEvent(QDragEnterEvent *event) {
@@ -212,10 +235,18 @@ void ImportPage::onChooseClicked() {
 
 void ImportPage::importVideo(const QString &path) {
     if (m_pendingRequest != -1) {
+        m_statusLabel->setText(tr("上一个导入还没完，等它跑完再点"));
         return;
     }
     QJsonObject params;
     params[QStringLiteral("path")] = path;
+    // 帧范围和代理以前收了但没发给桥，导入完跟踪照样报“没有帧文件夹”；
+    // 现在一起发过去，桥在导入时就把视频解成帧。
+    params[QStringLiteral("start_frame")] = m_startFrame->value();
+    params[QStringLiteral("end_frame")] = m_endFrame->value();
+    static const char *kProxy[] = {"none", "half", "quarter"};
+    params[QStringLiteral("proxy")] =
+        QString::fromLatin1(kProxy[qBound(0, m_proxyCombo->currentIndex(), 2)]);
     m_pendingRequest = m_bridge->sendRequest(QStringLiteral("importVideo"), params);
     if (m_pendingRequest != -1) {
         setBusy(true);
@@ -244,10 +275,15 @@ void ImportPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
     m_project->fps = payload.value(QStringLiteral("fps")).toDouble();
     m_project->frames = payload.value(QStringLiteral("frames")).toInt();
     m_project->firstFramePath = payload.value(QStringLiteral("first_frame")).toString();
+    // 解出的帧文件夹：粗选跟踪要用它。以前导入不回这个字段，
+    // 跟踪页只能拿 mask 目录冒充帧目录，全程是错的。
+    m_project->frameDir = payload.value(QStringLiteral("frame_dir")).toString();
+    if (payload.contains(QStringLiteral("frame_count"))) {
+        m_project->frames = payload.value(QStringLiteral("frame_count")).toInt();
+    }
     m_project->outDir = QDir(QFileInfo(m_project->videoPath).absolutePath())
                             .filePath(QStringLiteral("mattebox_out"));
     m_endFrame->setMaximum(qMax(0, m_project->frames - 1));
-    m_endFrame->setValue(qMax(0, m_project->frames - 1));
     if (!m_project->firstFramePath.isEmpty()) {
         const QPixmap pix(m_project->firstFramePath);
         if (!pix.isNull()) {
@@ -256,14 +292,19 @@ void ImportPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
             m_preview->setImageSize(QSize(m_project->width, m_project->height));
         }
     }
-    QString info = QStringLiteral("已导入：%1\n\n分辨率：%2 x %3\n帧率：%4\n帧数：%5\n时长：%6 秒\n编码：%7")
+    const double duration = payload.value(QStringLiteral("duration")).toDouble();
+    const QString durationText = duration > 0
+        ? QString::number(duration, 'f', 1) + QStringLiteral(" 秒")
+        : QStringLiteral("未知（读不到时长）");
+    QString info = QStringLiteral("已导入：%1\n\n分辨率：%2 x %3\n帧率：%4\n帧数：%5\n时长：%6\n编码：%7\n帧文件夹：%8")
                        .arg(m_project->videoPath)
                        .arg(m_project->width)
                        .arg(m_project->height)
                        .arg(m_project->fps, 0, 'f', 2)
                        .arg(m_project->frames)
-                       .arg(payload.value(QStringLiteral("duration")).toDouble(), 0, 'f', 1)
-                       .arg(payload.value(QStringLiteral("codec")).toString());
+                       .arg(durationText)
+                       .arg(payload.value(QStringLiteral("codec")).toString())
+                       .arg(m_project->frameDir);
     const QString warning = payload.value(QStringLiteral("warning")).toString();
     if (!warning.isEmpty()) {
         info += QStringLiteral("\n\n注意：%1").arg(warning);
@@ -302,10 +343,12 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_fillHole = new QCheckBox(tr("填洞（fill_hole）"), this);
     m_fillHole->setToolTip(tr("填洞：mask 里的小洞自动填上。默认开。"));
     m_nonOverlap = new QCheckBox(tr("多目标不重叠（non_overlap_masks）"), this);
-    m_nonOverlap->setToolTip(tr("多目标不重叠：两个目标的 mask 不互相盖。默认开。"));
+    m_nonOverlap->setToolTip(tr("多目标不重叠：两个目标的 mask 不互相盖。Phase 2 接入，本版先置灰。"));
+    m_nonOverlap->setEnabled(false);
     m_directionCombo = new QComboBox(this);
     m_directionCombo->addItems({tr("双向"), tr("向前"), tr("向后")});
-    m_directionCombo->setToolTip(tr("跟踪方向：默认双向，前后都传。"));
+    m_directionCombo->setToolTip(tr("跟踪方向：默认双向，前后都传。Phase 2 接入，本版只向前跟踪，先置灰。"));
+    m_directionCombo->setEnabled(false);
 
     auto *toolbar = new QHBoxLayout();
     QAction *trackAction = nullptr;
@@ -369,6 +412,20 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     auto *shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+R")), this);
     connect(shortcut, &QShortcut::activated, this, &SelectPage::onTrackClicked);
     loadParams();
+    loadPoints();
+    // 参数和框坐标改了就存：页面切换会销毁本页，不存就丢了。
+    connect(m_threshold, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+            this, &SelectPage::saveParams);
+    connect(m_fillHole, &QCheckBox::toggled, this, &SelectPage::saveParams);
+    connect(m_nonOverlap, &QCheckBox::toggled, this, &SelectPage::saveParams);
+    connect(m_directionCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &SelectPage::saveParams);
+    connect(m_modelCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &SelectPage::saveParams);
+    for (QSpinBox *box : {m_boxX1, m_boxY1, m_boxX2, m_boxY2}) {
+        connect(box, QOverload<int>::of(&QSpinBox::valueChanged),
+                this, &SelectPage::saveParams);
+    }
     refreshModels();
     if (!m_project->firstFramePath.isEmpty()) {
         const QPixmap pix(m_project->firstFramePath);
@@ -386,6 +443,10 @@ void SelectPage::loadParams() {
     m_nonOverlap->setChecked(settingsValue("mattebox/sam/non_overlap", true).toBool());
     m_directionCombo->setCurrentIndex(
         settingsValue("mattebox/sam/direction", 0).toInt());
+    m_boxX1->setValue(settingsValue("mattebox/sam/box_x1", 0).toInt());
+    m_boxY1->setValue(settingsValue("mattebox/sam/box_y1", 0).toInt());
+    m_boxX2->setValue(settingsValue("mattebox/sam/box_x2", 0).toInt());
+    m_boxY2->setValue(settingsValue("mattebox/sam/box_y2", 0).toInt());
 }
 
 void SelectPage::saveParams() {
@@ -393,7 +454,53 @@ void SelectPage::saveParams() {
     setSettingsValue("mattebox/sam/fill_hole", m_fillHole->isChecked());
     setSettingsValue("mattebox/sam/non_overlap", m_nonOverlap->isChecked());
     setSettingsValue("mattebox/sam/direction", m_directionCombo->currentIndex());
-    setSettingsValue("mattebox/sam/model", m_modelCombo->currentData().toString());
+    // 模型下拉是异步从桥里读的：没读回来之前 currentData 是空的，
+    // 别把空字符串存进去盖掉上次选的模型。
+    const QString model = m_modelCombo->currentData().toString();
+    if (!model.isEmpty()) {
+        setSettingsValue("mattebox/sam/model", model);
+    }
+    setSettingsValue("mattebox/sam/box_x1", m_boxX1->value());
+    setSettingsValue("mattebox/sam/box_y1", m_boxY1->value());
+    setSettingsValue("mattebox/sam/box_x2", m_boxX2->value());
+    setSettingsValue("mattebox/sam/box_y2", m_boxY2->value());
+}
+
+// 打点持久化：页面切换会销毁本页，点存在 settings 里，下次打开还原。
+// 格式："x,y;x,y"，前景和背景各存一串。
+void SelectPage::savePoints() {
+    auto encode = [](const QList<QPoint> &pts) {
+        QStringList parts;
+        for (const QPoint &p : pts) {
+            parts.append(QStringLiteral("%1,%2").arg(p.x()).arg(p.y()));
+        }
+        return parts.join(QStringLiteral(";"));
+    };
+    setSettingsValue("mattebox/sam/fg_points", encode(m_fgPoints));
+    setSettingsValue("mattebox/sam/bg_points", encode(m_bgPoints));
+}
+
+void SelectPage::loadPoints() {
+    auto decode = [](const QString &s, QList<QPoint> *out) {
+        if (s.isEmpty()) {
+            return;
+        }
+        for (const QString &part : s.split(QStringLiteral(";"))) {
+            const QStringList xy = part.split(QStringLiteral(","));
+            if (xy.size() == 2) {
+                out->append(QPoint(xy[0].toInt(), xy[1].toInt()));
+            }
+        }
+    };
+    decode(settingsValue("mattebox/sam/fg_points", QString()).toString(), &m_fgPoints);
+    decode(settingsValue("mattebox/sam/bg_points", QString()).toString(), &m_bgPoints);
+    for (const QPoint &p : m_fgPoints) {
+        m_pointsList->addItem(QStringLiteral("前景 (%1, %2)").arg(p.x()).arg(p.y()));
+    }
+    for (const QPoint &p : m_bgPoints) {
+        m_pointsList->addItem(QStringLiteral("背景 (%1, %2)").arg(p.x()).arg(p.y()));
+    }
+    m_preview->setPoints(m_fgPoints, m_bgPoints);
 }
 
 void SelectPage::refreshModels() {
@@ -415,6 +522,7 @@ void SelectPage::onPointClicked(const QPoint &pos, bool foreground) {
                               .arg(foreground ? tr("前景") : tr("背景"))
                               .arg(pos.x())
                               .arg(pos.y()));
+    savePoints();  // 切页会销毁本页，打了点就存
 }
 
 void SelectPage::onAddPointClicked() {
@@ -426,6 +534,7 @@ void SelectPage::onClearPointsClicked() {
     m_bgPoints.clear();
     m_preview->setPoints(m_fgPoints, m_bgPoints);
     m_pointsList->clear();
+    savePoints();
 }
 
 void SelectPage::onTrackClicked() {
@@ -443,6 +552,15 @@ void SelectPage::onTrackClicked() {
     saveParams();
     QJsonObject params;
     params[QStringLiteral("video")] = m_project->videoPath;
+    // 帧文件夹是导入页解出来的：以前没发这个字段，runner 一定报
+    // “没有帧文件夹”，导入→跟踪全程走不通。
+    if (m_project->frameDir.isEmpty()) {
+        m_statusLabel->setText(tr("没有帧文件夹：先去导入页重新导入一次视频（导入时会解帧）"));
+        return;
+    }
+    params[QStringLiteral("frame_dir")] = m_project->frameDir;
+    params[QStringLiteral("frame_idx")] = 0;
+    params[QStringLiteral("obj_id")] = 1;
     params[QStringLiteral("model")] = m_modelCombo->currentData().toString();
     params[QStringLiteral("threshold")] = m_threshold->value();
     params[QStringLiteral("fill_hole")] = m_fillHole->isChecked();
@@ -533,13 +651,14 @@ void SelectPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
         return;
     }
     if (!ok) {
-        m_statusLabel->setText(tr("跟踪失败"));
+        // 以前只写“跟踪失败”，桥给的原因全吞了，用户不知道缺什么。
+        m_statusLabel->setText(tr("跟踪失败：%1").arg(bridgeErrorText(payload)));
         return;
     }
     const QJsonArray masks = payload.value(QStringLiteral("masks")).toArray();
     if (!masks.isEmpty()) {
         m_project->maskPath = masks.first().toString();
-        m_project->frameDir = QFileInfo(masks.first().toString()).absolutePath();
+        // 注意：frameDir 是导入页解出的帧文件夹，不要改成 mask 目录。
     }
     m_statusLabel->setText(tr("跟踪完成：%1 帧，第一帧 mask 已交给抠像页")
                                .arg(payload.value(QStringLiteral("frames")).toInt()));

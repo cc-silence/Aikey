@@ -41,6 +41,17 @@ class TestTrimap(unittest.TestCase):
         t = make_trimap(prob, threshold=0.5, core_erode=0, outer_dilate=0)
         self.assertEqual(int((t == 255).sum()), 16 * 16)
 
+    def test_zero_erode_dilate_means_no_op(self):
+        # 回归测试：core_erode / outer_dilate 为 0 必须表示“不做这一步”，
+        # 以前被 max(1, ...) 强制改成 1，“不腐蚀”根本做不到。
+        # 全白 mask：erode=0 时核心还是全白；dilate=0 时外面还是全黑。
+        m = np.zeros((32, 32), dtype=np.uint8)
+        m[8:24, 8:24] = 255
+        t = make_trimap(m, threshold=0.5, core_erode=0, outer_dilate=0)
+        self.assertEqual(int((t == 255).sum()), 16 * 16)
+        self.assertEqual(int((t == 0).sum()), 32 * 32 - 16 * 16)
+        self.assertEqual(int((t == 128).sum()), 0)
+
     def test_numpy_fallback(self):
         # trimap.py 里 cv2 是在 _morph 里现场 import 的；
         # 把 sys.modules 里的 cv2 换成 None 就能模拟“没装 cv2”。

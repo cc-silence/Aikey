@@ -40,6 +40,21 @@ def _frames(n=3, w=16, h=16):
     return fg, al
 
 
+def _frame_files(fg, al, d):
+    """把数组写成输入 PNG，返回 (fg 文件列表, alpha 文件列表）。
+    流式导出的入口就是文件列表，不再传整段数组（省内存）。"""
+    import PIL.Image
+    fg_files, al_files = [], []
+    for i, (f, a) in enumerate(zip(fg, al)):
+        fp = os.path.join(d, "in_fg_%04d.png" % i)
+        ap = os.path.join(d, "in_alpha_%04d.png" % i)
+        PIL.Image.fromarray(f).save(fp)
+        PIL.Image.fromarray(a).save(ap)
+        fg_files.append(fp)
+        al_files.append(ap)
+    return fg_files, al_files
+
+
 class TestExport(unittest.TestCase):
     def test_exr_compressions_list(self):
         self.assertEqual(
@@ -59,12 +74,25 @@ class TestExport(unittest.TestCase):
     def test_png_sequence(self):
         fg, al = _frames()
         with tempfile.TemporaryDirectory() as d:
-            written = write_png_sequence(fg, al, d, "test")
+            fg_files, al_files = _frame_files(fg, al, d)
+            written = write_png_sequence(fg_files, al_files, d, "test")
             self.assertEqual(len(written), 3)
             for fg_path, al_path in written:
                 for p in (fg_path, al_path):
                     self.assertTrue(os.path.exists(p))
                     self.assertGreater(os.path.getsize(p), 0)
+
+    @unittest.skipUnless(HAS_PILLOW, "没装 Pillow，跳过尺寸校验")
+    def test_png_size_mismatch(self):
+        # 前景和 alpha 尺寸不一样：必须报错，不写半截文件。
+        fg, al = _frames()
+        with tempfile.TemporaryDirectory() as d:
+            fg_files, al_files = _frame_files(fg, al, d)
+            import PIL.Image
+            big = os.path.join(d, "big_alpha.png")
+            PIL.Image.fromarray(np.zeros((32, 32), dtype=np.uint8)).save(big)
+            with self.assertRaises(ValueError):
+                write_png_sequence(fg_files, [big] * 3, d, "test")
 
     @unittest.skipUnless(HAS_OPENEXR, "没装 OpenEXR，跳过 EXR 导出")
     def test_exr_all_compressions(self):
@@ -72,8 +100,9 @@ class TestExport(unittest.TestCase):
         for comp in ("ZIP", "ZIPS", "PIZ", "RLE", "PXR24", "DWAA", "DWAB",
                      "B44", "B44A", "None"):
             with tempfile.TemporaryDirectory() as d:
+                fg_files, al_files = _frame_files(fg, al, d)
                 paths = write_exr_sequence(
-                    fg, al, d, "t", compression=comp, bit_depth="16f",
+                    fg_files, al_files, d, "t", compression=comp, bit_depth="16f",
                     dwa_quality=45)
                 self.assertEqual(len(paths), 3, f"{comp} 写出的帧数不对")
                 for p in paths:
@@ -84,20 +113,37 @@ class TestExport(unittest.TestCase):
     def test_exr_32f(self):
         fg, al = _frames()
         with tempfile.TemporaryDirectory() as d:
-            paths = write_exr_sequence(fg, al, d, "t", bit_depth="32f")
+            fg_files, al_files = _frame_files(fg, al, d)
+            paths = write_exr_sequence(fg_files, al_files, d, "t", bit_depth="32f")
             self.assertEqual(len(paths), 3)
+
+    @unittest.skipUnless(HAS_OPENEXR, "没装 OpenEXR，跳过 EXR 位深校验")
+    def test_exr_bad_bit_depth(self):
+        # 位深写错不能静默当成 32f，必须报错。
+        fg, al = _frames()
+        with tempfile.TemporaryDirectory() as d:
+            fg_files, al_files = _frame_files(fg, al, d)
+            with self.assertRaises(ValueError):
+                write_exr_sequence(fg_files, al_files, d, "t", bit_depth="8f")
 
     def test_exr_bad_compression(self):
         fg, al = _frames()
         with tempfile.TemporaryDirectory() as d:
+            fg_files, al_files = _frame_files(fg, al, d)
             with self.assertRaises(ValueError):
-                write_exr_sequence(fg, al, d, "t", compression="NOT_A_CODEC")
+                write_exr_sequence(fg_files, al_files, d, "t",
+                                   compression="NOT_A_CODEC")
 
     def test_prores_command_shape(self):
         # export_prores4444 真跑 ffmpeg，这里只验证它拼的命令：
         # 用一个不存在的 ffmpeg 骗它报错，看报错里带的命令参数。
         # 更直接的办法：临时把 PATH 里的 ffmpeg 换成假脚本。
+        # 前置检查要求序列文件真实存在，所以先造两个假 PNG。
         with tempfile.TemporaryDirectory() as d:
+            import PIL.Image
+            for name in ("fg_%04d.png", "alpha_%04d.png"):
+                PIL.Image.fromarray(np.zeros((8, 8, 3), dtype=np.uint8)).save(
+                    os.path.join(d, name % 0))
             fake = os.path.join(d, "ffmpeg")
             with open(fake, "w") as f:
                 f.write("#!/bin/sh\necho \"$@\" > %s/args.txt\nexit 0\n" % d)
@@ -114,17 +160,27 @@ class TestExport(unittest.TestCase):
 
             exporters.subprocess.run = fake_run
             try:
-                out = export_prores4444("/tmp/fg_%04d.png", "/tmp/alpha_%04d.png",
-                                        "/tmp/out.mov", fps=25)
+                out = export_prores4444(
+                    os.path.join(d, "fg_%04d.png"),
+                    os.path.join(d, "alpha_%04d.png"),
+                    os.path.join(d, "out.mov"), fps=25)
             finally:
                 exporters.subprocess.run = real_run
-            self.assertEqual(out, "/tmp/out.mov")
+            self.assertEqual(out, os.path.join(d, "out.mov"))
             cmd = calls["cmd"]
             joined = " ".join(cmd)
             self.assertIn("prores_ks", joined)
             self.assertIn("4444", joined)
             self.assertIn("alphamerge", joined)
-            self.assertIn("/tmp/out.mov", joined)
+            self.assertIn("out.mov", joined)
+
+    def test_prores_missing_files(self):
+        # 序列文件不存在：必须在调 ffmpeg 之前就报清楚，不甩 ffmpeg 的错。
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(RuntimeError):
+                export_prores4444(os.path.join(d, "fg_%04d.png"),
+                                  os.path.join(d, "alpha_%04d.png"),
+                                  os.path.join(d, "out.mov"), fps=25)
 
 
 if __name__ == "__main__":

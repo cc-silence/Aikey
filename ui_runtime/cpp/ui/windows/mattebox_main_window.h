@@ -39,7 +39,6 @@ private:
     void showPage(int page);
     void releasePage();
     void openModelManagerWindow();
-    void openSettingsWindow();
 
     MatteboxBridgeClient *m_bridge = nullptr;
     MatteBoxProjectPtr m_project;

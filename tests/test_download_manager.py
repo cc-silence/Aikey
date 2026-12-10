@@ -72,6 +72,9 @@ class TestDownloadManager(unittest.TestCase):
         m["file"] = "test.bin"
         m["url"] = url
         m["mirror_url"] = None
+        # 假模型的大小必须和实际内容一致，否则下载器的“大小对不上目录”
+        # 校验会（正确地）报错。
+        m["size_mb"] = len(PAYLOAD) / 1024 / 1024
         m["sha256"] = hashlib.sha256(PAYLOAD).hexdigest()
         return m
 
@@ -118,6 +121,79 @@ class TestDownloadManager(unittest.TestCase):
             m["mirror_url"] = f"http://127.0.0.1:{self.port}/test.bin"
             task = mgr.start(m)
             self.assertEqual(wait_for(task), "done", f"镜像兜底失败：{task.error}")
+
+    def test_parallel_limit_queues(self):
+        # 回归测试：以前 _enforce_parallel_limit 是空 pass，点 4 个就
+        # 同时跑 4 个。现在 max_parallel=1 时第二个必须排队等空位。
+        # 用慢速服务器让三个任务真实重叠，轮询记录同一时刻 downloading
+        # 的最大个数，必须 ≤1（只看一眼状态抓不住竞态）。
+        class SlowHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                time.sleep(0.6)
+                body = PAYLOAD
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        httpd = socketserver.TCPServer(("127.0.0.1", 0), SlowHandler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                mgr = DownloadManager(d, max_parallel=1)
+                url = f"http://127.0.0.1:{httpd.server_address[1]}/test.bin"
+                tasks = []
+                for i in range(3):
+                    m = self._model(url)
+                    m["id"] = f"test_model_{i}"
+                    m["file"] = f"test{i}.bin"
+                    tasks.append(mgr.start(m))
+                max_running = 0
+                deadline = time.time() + 30
+                while time.time() < deadline:
+                    running = sum(1 for t in tasks if t.status == "downloading")
+                    max_running = max(max_running, running)
+                    if all(t.status in ("done", "error", "cancelled")
+                           for t in tasks):
+                        break
+                    time.sleep(0.05)
+                self.assertLessEqual(max_running, 1,
+                                     f"并行上限没生效，同时在下 {max_running} 个")
+                for t in tasks:
+                    self.assertEqual(t.status, "done", f"任务没跑完：{t.error}")
+        finally:
+            httpd.shutdown()
+
+    def test_html_page_is_rejected(self):
+        # 回归测试：仓库主页当下载地址时，下到的是 HTML 不是权重，
+        # 必须报错，不能把网页存成 .pth。
+        class HtmlHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b"<html><body>repo page</body></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        httpd = socketserver.TCPServer(("127.0.0.1", 0), HtmlHandler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                mgr = DownloadManager(d, max_parallel=1)
+                m = self._model(f"http://127.0.0.1:{httpd.server_address[1]}/x")
+                task = mgr.start(m)
+                self.assertEqual(wait_for(task), "error")
+                self.assertIn("网页", task.error or "")
+        finally:
+            httpd.shutdown()
 
 
 if __name__ == "__main__":

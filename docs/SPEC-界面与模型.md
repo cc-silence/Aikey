@@ -4,6 +4,14 @@
 DaVinci Resolve Magic Mask / 3D Keyer、SAM2 / MatAnyone2 / ViTMatte 官方文档。
 写代码时按这份来，不凭空发明参数。
 
+> Phase 1 实现状态（2026-12-10 第 4-6 轮人工复查后更新）：
+> 这份规格书是设计目标，不是实现清单。下面这些 Phase 1 还没接通，
+> 界面已置灰 + tooltip 写清原因，文档 [USAGE.md](USAGE.md) 里也标了：
+> 粗选的跟踪方向 / 多目标不重叠、抠像的短期记忆帧数 / 长期记忆 /
+> 锚点间隔 / 去闪烁半径 / 预览模式、暂停/取消按钮、下载的暂停/取消按钮、
+> 并行数设置（现在写死 3 个）、下载源手动切换、剩余时间显示。
+> 模型大小以 `bridge/models_catalog.py` 为准（第 4 轮按官方源头逐个核对过）。
+
 ## 0. 总结构（已定）
 
 - C++ 界面 + Python 后台，像 Win_box，QProcess + NDJSON 桥
@@ -23,14 +31,14 @@ DaVinci Resolve Magic Mask / 3D Keyer、SAM2 / MatAnyone2 / ViTMatte 官方文�
 | 模块 | 下拉里的模型 | 备注（写在界面上） |
 |---|---|---|
 | SAM2 粗选 | sam2.1_hiera_tiny | 约 156MB，超轻，速度最快，画质最差，只适合快速试 |
-|  | sam2.1_hiera_small | 约 180MB，轻，速度快，日常够用 |
-|  | sam2.1_hiera_base_plus | 约 320MB，平衡，画质和速度都好，5060 Ti 推荐 |
-|  | sam2.1_hiera_large | 约 850MB，最重，画质最好，慢很多 |
+|  | sam2.1_hiera_small | 约 184MB，轻，速度快，日常够用 |
+|  | sam2.1_hiera_base_plus | 约 324MB，平衡，画质和速度都好，5060 Ti 推荐 |
+|  | sam2.1_hiera_large | 约 898MB，最重，画质最好，慢很多 |
 |  | EfficientTAM_s_512 | 轻量跟踪备选，速度快，边缘差一点 |
 |  | SAM3 / SAM3.1 | 要先在 Hugging Face 申请权限，登录后才能下，画质新 |
 | MatAnyone 抠像 | matanyone | 141MB，老版，速度快一点，复杂背景容易认错 |
 |  | matanyone2 | 约 141MB，新版，头发和复杂背景稳很多，5060 Ti 推荐 |
-|  | VideoMaMa | 扩散模型，更重，显存要 6GB 以上，备选 |
+|  | VideoMaMa | 扩散模型，另需 SVD 基础模型约 20GB，UNet 约 3GB，合计约 23GB，显存要求很高，5060 Ti 未验证，备选 |
 |  | RVM mobilenetv3 | 14MB，超轻，速度最快，画质差一点 |
 |  | RVM resnet50 | 约 100MB，比 mobilenet 画质好，备选 |
 | ViTMatte 精修 | vitmatte-small-composition-1k | 小版，快，修一般边缘够用 |

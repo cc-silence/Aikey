@@ -63,30 +63,56 @@ def list_exr_compressions():
     ]
 
 
-def write_png_sequence(frames, alpha_frames, out_dir, prefix, start=0):
-    """frames：RGB uint8 数组列表；alpha_frames：灰度 uint8 列表。
-    写出 <prefix>_fg_%04d.png 和 <prefix>_alpha_%04d.png。"""
+def _load_pair(fg_path, al_path):
+    """读一对前景/alpha 图。尺寸不一致直接报错，不写半截文件。"""
+    from PIL import Image
+    import numpy as np
+    fg = np.asarray(Image.open(fg_path).convert("RGB"))
+    al = np.asarray(Image.open(al_path).convert("L"))
+    if fg.shape[:2] != al.shape[:2]:
+        raise ValueError("前景和 alpha 尺寸不一致：%s 是 %s，%s 是 %s，"
+                         "先检查抠像输出，别硬转。"
+                         % (fg_path, fg.shape[:2], al_path, al.shape[:2]))
+    return fg, al
+
+
+def write_png_sequence(fg_files, alpha_files, out_dir, prefix, start=0,
+                       which="both"):
+    """fg_files / alpha_files：排好序的 PNG 文件路径列表。
+    一帧一帧读、写、释放，不把整段片子全读进内存
+    （10 秒 1080p 全读进来要 1.4 GB 以上，4K 更会爆内存）。
+    写出 <prefix>_fg_%04d.png 和 <prefix>_alpha_%04d.png。
+    which = both / fg / alpha：只导一边时另一边不写（导出页的勾选）。"""
     try:
         from PIL import Image
     except ImportError as e:
         raise RuntimeError("没装 Pillow，PNG 导出不可用：pip install Pillow") from e
+    if which not in ("both", "fg", "alpha"):
+        raise ValueError("which 只能是 both / fg / alpha，收到的是：%s" % which)
     os.makedirs(out_dir, exist_ok=True)
     written = []
-    import numpy as np
-    for i, (fg, al) in enumerate(zip(frames, alpha_frames)):
+    for i, (fg_path, al_path) in enumerate(zip(fg_files, alpha_files)):
+        fg, al = _load_pair(fg_path, al_path)
         idx = start + i
-        fg_path = os.path.join(out_dir, "%s_fg_%04d.png" % (prefix, idx))
-        al_path = os.path.join(out_dir, "%s_alpha_%04d.png" % (prefix, idx))
-        Image.fromarray(np.asarray(fg)).save(fg_path)
-        Image.fromarray(np.asarray(al)).save(al_path)
-        written.append((fg_path, al_path))
+        fg_out = al_out = None
+        if which in ("both", "fg"):
+            fg_out = os.path.join(out_dir, "%s_fg_%04d.png" % (prefix, idx))
+            Image.fromarray(fg).save(fg_out)
+        if which in ("both", "alpha"):
+            al_out = os.path.join(out_dir, "%s_alpha_%04d.png" % (prefix, idx))
+            Image.fromarray(al).save(al_out)
+        written.append((fg_out, al_out))
     return written
 
 
-def write_exr_sequence(frames, alpha_frames, out_dir, prefix,
+def write_exr_sequence(fg_files, alpha_files, out_dir, prefix,
                        bit_depth="16f", compression="ZIP", dwa_quality=45,
                        start=0):
-    """写 EXR 序列（RGBA 半浮点/全浮点）。需要 OpenEXR，没装就报清楚错。"""
+    """写 EXR 序列（RGBA 半浮点/全浮点）。需要 OpenEXR，没装就报清楚错。
+    一帧一帧读、写、释放，不把整段片子全读进内存。
+    bit_depth 只能是 16f 或 32f，别的直接报错，不静默当成 32f。"""
+    if bit_depth not in ("16f", "32f"):
+        raise ValueError("EXR 位深只能是 16f 或 32f，收到的是：%s" % bit_depth)
     if compression not in EXR_COMPRESSIONS:
         raise ValueError("不支持的 EXR 压缩：%s" % compression)
     try:
@@ -105,7 +131,8 @@ def write_exr_sequence(frames, alpha_frames, out_dir, prefix,
     pixel_type = (Imath.PixelType(Imath.PixelType.HALF) if bit_depth == "16f"
                   else Imath.PixelType(Imath.PixelType.FLOAT))
     written = []
-    for i, (fg, al) in enumerate(zip(frames, alpha_frames)):
+    for i, (fg_path, al_path) in enumerate(zip(fg_files, alpha_files)):
+        fg, al = _load_pair(fg_path, al_path)
         fg = np.asarray(fg, dtype=np.float32) / 255.0
         al = np.asarray(al, dtype=np.float32) / 255.0
         h, w = al.shape[:2]
@@ -135,9 +162,39 @@ def write_exr_sequence(frames, alpha_frames, out_dir, prefix,
     return written
 
 
+def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25):
+    """前景 + alpha 序列 → MP4 合成预览（只看效果，不当正式输出）。
+    黑底上合成，方便一眼看边缘和漏抠；不走 ProRes 那条重编码。"""
+    cmd = [
+        "ffmpeg", "-y",
+        "-framerate", str(fps), "-i", fg_pattern,
+        "-framerate", str(fps), "-i", alpha_pattern,
+        "-filter_complex",
+        "[0:v][1:v]alphamerge[fg];color=black[bg];[bg][fg]overlay=shortest=1[out]",
+        "-map", "[out]",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        out_path,
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(
+            "ffmpeg 导出 MP4 预览失败了，检查一下：1）ffmpeg 装了没 "
+            "2）前景/alpha 路径对不对 3）两路帧数一样吗\n" + result.stderr[-500:]
+        )
+    return out_path
+
+
 def export_prores4444(fg_pattern, alpha_pattern, out_path, fps=25):
     """前景 + alpha 序列 → ProRes 4444 MOV（带 alpha）。
-    命令与 matting-pipeline/scripts/export_prores.py 一致。"""
+    命令与 matting-pipeline/scripts/export_prores.py 一致。
+    先检查两路序列确实存在且帧数一致，ffmpeg 报错才说得清。"""
+    import glob
+    import re
+    for pattern, name in ((fg_pattern, "前景"), (alpha_pattern, "alpha")):
+        files = sorted(glob.glob(re.sub(r"%\d*d", "*", pattern))) if "%" in pattern \
+            else ([pattern] if os.path.isfile(pattern) else [])
+        if not files:
+            raise RuntimeError("ProRes 导出失败：没找到%s序列文件：%s" % (name, pattern))
     cmd = [
         "ffmpeg", "-y",
         "-framerate", str(fps), "-i", fg_pattern,

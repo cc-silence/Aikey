@@ -134,10 +134,13 @@ MODELS = [
         "id": "videomama", "module": "matanyone2",
         "name": "VideoMaMa（SammyLim/VideoMaMa）",
         "file": "videomama_unet", "size_mb": None,
-        "remark": "扩散模型，文件夹下载，另需 SVD 基础模型约2.5GB，显存要求很高，5060 Ti 未验证，备选",
+        "remark": "扩散模型，文件夹下载，另需 SVD 基础模型约 20GB，"
+                  "UNet 约 3GB，合计约 23GB，下载时预留 25GB 磁盘，"
+                  "显存要求很高，5060 Ti 未验证，备选",
         "license": "Stability AI Community License",
-        "url": "https://huggingface.co/SammyLim/VideoMaMa",
-        "mirror_url": "https://hf-mirror.com/SammyLim/VideoMaMa",
+        # 仓库主页不是文件链接：下载器下到的是 HTML，已在下载器里拦了；
+        # 这里直接不给 url，界面显示手动下载，照 mematte_vitb 的做法。
+        "url": None, "mirror_url": None,
         "sha256": None, "gated": False, "recommended": False,
     },
     {
@@ -204,10 +207,12 @@ MODELS = [
         "id": "birefnet", "module": "vitmatte",
         "name": "BiRefNet（图片抠像备选）",
         "file": "BiRefNet-general-epoch_244.pth", "size_mb": None,
-        "remark": "图片抠像备选，2048 高清，MIT 协议，大小以仓库页面为准",
+        "remark": "图片抠像备选，2048 高清，MIT 协议；官方仓库页面不是"
+                  "直接文件链接，需手动进仓库下载 .pth 后放到 models/vitmatte/ 里",
         "license": "MIT",
-        "url": "https://huggingface.co/ZhengPeng7/BiRefNet",
-        "mirror_url": "https://hf-mirror.com/ZhengPeng7/BiRefNet",
+        # 原来的 url 是仓库主页（https://huggingface.co/ZhengPeng7/BiRefNet），
+        # 下到的是 HTML 不是权重：已改成 None，照 mematte_vitb 的做法手动下载。
+        "url": None, "mirror_url": None,
         "sha256": None, "gated": False, "recommended": False,
     },
 ]

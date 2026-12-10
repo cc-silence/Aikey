@@ -104,12 +104,15 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_maxSizeCombo->setToolTip(tr("最大边（max-size）：短边超过就降采样。1080p 默认 1080，4K 代理 1280；显存不够降到 720。"));
     m_memoryFrames = new QSpinBox(this);
     m_memoryFrames->setRange(1, 32);
-    m_memoryFrames->setToolTip(tr("短期记忆帧数（memory frames）：越多时间越稳、显存越大。默认 8。范围 1-32。"));
+    m_memoryFrames->setToolTip(tr("短期记忆帧数（memory frames）：越多时间越稳、显存越大。默认 8。Phase 2 接入，本版先置灰。"));
+    m_memoryFrames->setEnabled(false);
     m_longTerm = new QCheckBox(tr("长期记忆（long-term memory）"), this);
-    m_longTerm->setToolTip(tr("长期记忆：长镜头开，短镜头可关。默认开。"));
+    m_longTerm->setToolTip(tr("长期记忆：长镜头开，短镜头可关。默认开。Phase 2 接入，本版先置灰。"));
+    m_longTerm->setEnabled(false);
     m_anchorEvery = new QSpinBox(this);
     m_anchorEvery->setRange(0, 240);
-    m_anchorEvery->setToolTip(tr("锚点间隔（帧）：长镜头每 N 帧加一个锚点帧，前后双向传。默认 48；0 表示只用第 0 帧。"));
+    m_anchorEvery->setToolTip(tr("锚点间隔（帧）：长镜头每 N 帧加一个锚点帧，前后双向传。默认 48；0 表示只用第 0 帧。Phase 2 接入，本版先置灰。"));
+    m_anchorEvery->setEnabled(false);
     m_temporalSmooth = new QCheckBox(tr("时间平滑（temporal smooth）"), this);
     m_temporalSmooth->setToolTip(tr("时间平滑：平掉逐帧闪烁。默认开。"));
     m_smoothStrength = new QDoubleSpinBox(this);
@@ -118,10 +121,12 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_smoothStrength->setToolTip(tr("平滑强度：0-1，默认 0.55；越大越稳，越大越糊。"));
     m_deflicker = new QSpinBox(this);
     m_deflicker->setRange(0, 2);
-    m_deflicker->setToolTip(tr("去闪烁半径：0 关，1 是 3 帧中值，2 是 5 帧。默认 1。"));
+    m_deflicker->setToolTip(tr("去闪烁半径：0 关，1 是 3 帧中值，2 是 5 帧。默认 1。Phase 2 接入，本版先置灰（时间平滑已接通，见下面）。"));
+    m_deflicker->setEnabled(false);
     m_previewCombo = new QComboBox(this);
     m_previewCombo->addItems({tr("合成"), tr("前景"), tr("alpha（黑白）")});
-    m_previewCombo->setToolTip(tr("预览模式：合成 / 前景 / alpha。检查头发先看 alpha。"));
+    m_previewCombo->setToolTip(tr("预览模式：合成 / 前景 / alpha。检查头发先看 alpha。Phase 2 接入：本版抠像页没有预览图，只有文字结果，先置灰。"));
+    m_previewCombo->setEnabled(false);
     m_progress = new QProgressBar(this);
     m_progress->setRange(0, 100);
     m_progress->setValue(0);
@@ -179,6 +184,21 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     auto *shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+R")), this);
     connect(shortcut, &QShortcut::activated, this, &MattePage::onMatteClicked);
     loadParams();
+    // 参数改了就存：页面切换会销毁本页，以前只在点“开始抠像”时才存，
+    // 改完参数直接切页就全丢了。
+    for (QSpinBox *spin : {m_warmup, m_erode, m_dilate, m_memoryFrames,
+                           m_anchorEvery, m_deflicker}) {
+        connect(spin, QOverload<int>::of(&QSpinBox::valueChanged),
+                this, &MattePage::saveParams);
+    }
+    connect(m_longTerm, &QCheckBox::toggled, this, &MattePage::saveParams);
+    connect(m_temporalSmooth, &QCheckBox::toggled, this, &MattePage::saveParams);
+    connect(m_smoothStrength, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+            this, &MattePage::saveParams);
+    connect(m_maxSizeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &MattePage::saveParams);
+    connect(m_modelCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &MattePage::saveParams);
     refreshModels();
 }
 
@@ -208,7 +228,12 @@ void MattePage::saveParams() {
     setSettingsValue2("mattebox/matte/smooth_strength", m_smoothStrength->value());
     setSettingsValue2("mattebox/matte/deflicker", m_deflicker->value());
     setSettingsValue2("mattebox/matte/max_size", m_maxSizeCombo->currentData().toInt());
-    setSettingsValue2("mattebox/matte/model", m_modelCombo->currentData().toString());
+    // 模型下拉是异步从桥里读的：没读回来之前 currentData 是空的，
+    // 别把空字符串存进去盖掉上次选的模型。
+    const QString model = m_modelCombo->currentData().toString();
+    if (!model.isEmpty()) {
+        setSettingsValue2("mattebox/matte/model", model);
+    }
 }
 
 void MattePage::refreshModels() {
@@ -253,12 +278,11 @@ void MattePage::onMatteClicked() {
     params[QStringLiteral("erode")] = m_erode->value();
     params[QStringLiteral("dilate")] = m_dilate->value();
     params[QStringLiteral("max_size")] = m_maxSizeCombo->currentData().toInt();
-    params[QStringLiteral("memory_frames")] = m_memoryFrames->value();
-    params[QStringLiteral("long_term_memory")] = m_longTerm->isChecked();
-    params[QStringLiteral("anchor_every_n_frames")] = m_anchorEvery->value();
+    // memory_frames / long_term_memory / anchor_every_n_frames /
+    // deflicker_radius 还没接进 runner（Phase 2），以前照发不误，
+    // 界面看着能调、实际全忽略。现在不发了，控件也已置灰。
     params[QStringLiteral("temporal_smooth")] = m_temporalSmooth->isChecked();
     params[QStringLiteral("temporal_smooth_strength")] = m_smoothStrength->value();
-    params[QStringLiteral("deflicker_radius")] = m_deflicker->value();
     params[QStringLiteral("out_dir")] =
         QDir(m_project->outDir).filePath(QStringLiteral("matte"));
     m_pendingAction = QStringLiteral("matte");
@@ -292,12 +316,18 @@ void MattePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &payl
                     module != QStringLiteral("rvm")) {
                     continue;
                 }
-                const QString label = QStringLiteral("%1（%2）%3")
+                // RVM 还是 Phase 2：桥会直接拦下，界面上先标清楚，
+                // 别让用户以为选了就能跑。
+                const QString suffix = m.value(QStringLiteral("installed")).toBool()
+                    ? QString()
+                    : tr("（未下载）");
+                const QString label = QStringLiteral("%1（%2）%3%4")
                                           .arg(m.value(QStringLiteral("name")).toString(),
                                                m.value(QStringLiteral("remark")).toString(),
-                                               m.value(QStringLiteral("installed")).toBool()
-                                                   ? QString()
-                                                   : tr("（未下载）"));
+                                               suffix,
+                                               module == QStringLiteral("rvm")
+                                                   ? tr("（Phase 2 未接通）")
+                                                   : QString());
                 m_modelCombo->addItem(label, m.value(QStringLiteral("id")).toString());
                 if (m.value(QStringLiteral("id")).toString() == saved) {
                     m_modelCombo->setCurrentIndex(m_modelCombo->count() - 1);
@@ -407,10 +437,23 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     connect(m_bridge, &MatteboxBridgeClient::requestFinished, this,
             &RefinePage::onBridgeRequestFinished);
     loadParams();
+    // 参数改了就存：页面切换会销毁本页。
+    connect(m_threshold, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+            this, &RefinePage::saveParams);
+    for (QSpinBox *spin : {m_frameSpin, m_coreErode, m_outerDilate,
+                           m_despillStrength, m_feather, m_blurRadius,
+                           m_shrinkExpand}) {
+        connect(spin, QOverload<int>::of(&QSpinBox::valueChanged),
+                this, &RefinePage::saveParams);
+    }
+    connect(m_despill, &QCheckBox::toggled, this, &RefinePage::saveParams);
+    connect(m_modelCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &RefinePage::saveParams);
     refreshModels();
 }
 
 void RefinePage::loadParams() {
+    m_frameSpin->setValue(settingsValue2("mattebox/refine/frame", 0).toInt());
     m_threshold->setValue(settingsValue2("mattebox/refine/threshold", 0.5).toDouble());
     m_coreErode->setValue(settingsValue2("mattebox/refine/core_erode", 10).toInt());
     m_outerDilate->setValue(settingsValue2("mattebox/refine/outer_dilate", 10).toInt());
@@ -422,6 +465,7 @@ void RefinePage::loadParams() {
 }
 
 void RefinePage::saveParams() {
+    setSettingsValue2("mattebox/refine/frame", m_frameSpin->value());
     setSettingsValue2("mattebox/refine/threshold", m_threshold->value());
     setSettingsValue2("mattebox/refine/core_erode", m_coreErode->value());
     setSettingsValue2("mattebox/refine/outer_dilate", m_outerDilate->value());
@@ -430,7 +474,12 @@ void RefinePage::saveParams() {
     setSettingsValue2("mattebox/refine/feather", m_feather->value());
     setSettingsValue2("mattebox/refine/blur_radius", m_blurRadius->value());
     setSettingsValue2("mattebox/refine/shrink_expand", m_shrinkExpand->value());
-    setSettingsValue2("mattebox/refine/model", m_modelCombo->currentData().toString());
+    // 模型下拉是异步从桥里读的：没读回来之前 currentData 是空的，
+    // 别把空字符串存进去盖掉上次选的模型。
+    const QString model = m_modelCombo->currentData().toString();
+    if (!model.isEmpty()) {
+        setSettingsValue2("mattebox/refine/model", model);
+    }
 }
 
 void RefinePage::refreshModels() {
@@ -445,14 +494,51 @@ void RefinePage::onRefineClicked() {
     if (m_pendingRequest != -1) {
         return;
     }
-    if (m_project->frameDir.isEmpty() || m_project->alphaPattern.isEmpty()) {
-        m_statusLabel->setText(tr("先跑完抠像，再来修有问题的帧"));
+    if (m_project->frameDir.isEmpty() || m_project->maskPath.isEmpty()) {
+        m_statusLabel->setText(tr("先跑完粗选跟踪，再来修有问题的帧"));
+        return;
+    }
+    const int frame = m_frameSpin->value();
+    if (frame < 0 || (m_project->frames > 0 && frame >= m_project->frames)) {
+        m_statusLabel->setText(tr("关键帧号超出范围：这段片子共 %1 帧")
+                                   .arg(m_project->frames));
         return;
     }
     saveParams();
+    // runner 要的是 image（关键帧图）/ mask（这帧的粗 mask）/ out（输出 alpha），
+    // 以前发的是 frame / frame_dir / alpha_pattern，runner 收不到 image
+    // 和 mask，必报“找不到关键帧图片或粗 mask”。
+    const QString image = QDir(m_project->frameDir)
+                              .filePath(QStringLiteral("frame_%04d.png").arg(frame));
+    const QString mask = QDir(QFileInfo(m_project->maskPath).absolutePath())
+                             .filePath(QStringLiteral("mask_%04d.png").arg(frame));
+    if (!QFile::exists(image)) {
+        m_statusLabel->setText(tr("找不到第 %1 帧的图片：%2").arg(frame).arg(image));
+        return;
+    }
+    if (!QFile::exists(mask)) {
+        m_statusLabel->setText(tr("找不到第 %1 帧的粗 mask：%2，先在粗选页跟踪")
+                                   .arg(frame).arg(mask));
+        return;
+    }
+    const QString out = QDir(QDir(m_project->outDir).filePath(QStringLiteral("refined")))
+                            .filePath(QStringLiteral("alpha_%04d.png").arg(frame));
+    // 撤销备份必须在精修之前做：以前是精修完把新 alpha 拷成 .bak，
+    // 撤销等于把新 alpha 拷回新 alpha，根本没撤销。
+    m_lastAlphaPath = out;
+    m_undoAlphaPath.clear();
+    if (QFile::exists(out)) {
+        m_undoAlphaPath = out + QStringLiteral(".bak");
+        QFile::remove(m_undoAlphaPath);  // copy 不覆盖已存在的文件，先删旧备份
+        if (!QFile::copy(out, m_undoAlphaPath)) {
+            m_undoAlphaPath.clear();
+        }
+    }
     QJsonObject params;
     params[QStringLiteral("model")] = m_modelCombo->currentData().toString();
-    params[QStringLiteral("frame")] = m_frameSpin->value();
+    params[QStringLiteral("image")] = image;
+    params[QStringLiteral("mask")] = mask;
+    params[QStringLiteral("out")] = out;
     params[QStringLiteral("threshold")] = m_threshold->value();
     params[QStringLiteral("core_erode")] = m_coreErode->value();
     params[QStringLiteral("outer_dilate")] = m_outerDilate->value();
@@ -461,10 +547,6 @@ void RefinePage::onRefineClicked() {
     params[QStringLiteral("feather")] = m_feather->value();
     params[QStringLiteral("blur_radius")] = m_blurRadius->value();
     params[QStringLiteral("shrink_expand")] = m_shrinkExpand->value();
-    params[QStringLiteral("frame_dir")] = m_project->frameDir;
-    params[QStringLiteral("alpha_pattern")] = m_project->alphaPattern;
-    params[QStringLiteral("out_dir")] =
-        QDir(m_project->outDir).filePath(QStringLiteral("refined"));
     m_pendingAction = QStringLiteral("refine");
     m_pendingRequest = m_bridge->sendRequest(QStringLiteral("vitmatteRefine"), params,
                                              600000);
@@ -474,11 +556,27 @@ void RefinePage::onRefineClicked() {
 }
 
 void RefinePage::onUndoClicked() {
-    if (m_undoAlphaPath.isEmpty() || m_lastAlphaPath.isEmpty()) {
+    if (m_undoAlphaPath.isEmpty() || m_lastAlphaPath.isEmpty() ||
+        !QFile::exists(m_undoAlphaPath)) {
         return;
     }
-    QFile::remove(m_lastAlphaPath);
-    QFile::copy(m_undoAlphaPath, m_lastAlphaPath);
+    // 先拷到临时文件、确认拷好了，再替换原文件：以前是删了原文件再拷，
+    // 拷失败（比如磁盘满了）原文件就没了，找不回来。
+    const QString tmp = m_lastAlphaPath + QStringLiteral(".undo_tmp");
+    QFile::remove(tmp);  // 上次失败可能留了临时文件，copy 不覆盖，先清掉
+    if (!QFile::copy(m_undoAlphaPath, tmp)) {
+        m_statusLabel->setText(tr("撤销失败：备份文件拷不出来，可能是磁盘满了"));
+        return;
+    }
+    if (QFile::exists(m_lastAlphaPath) && !QFile::remove(m_lastAlphaPath)) {
+        QFile::remove(tmp);
+        m_statusLabel->setText(tr("撤销失败：删不掉现在的 alpha 文件"));
+        return;
+    }
+    if (!QFile::rename(tmp, m_lastAlphaPath)) {
+        m_statusLabel->setText(tr("撤销失败：还原文件时出错"));
+        return;
+    }
     m_undoButton->setEnabled(false);
     m_statusLabel->setText(tr("已撤销这帧的精修"));
 }
@@ -536,12 +634,18 @@ void RefinePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
         return;
     }
     m_lastAlphaPath = payload.value(QStringLiteral("alpha")).toString();
-    m_undoAlphaPath = m_lastAlphaPath + QStringLiteral(".bak");
-    QFile::copy(m_lastAlphaPath, m_undoAlphaPath);
-    m_undoButton->setEnabled(true);
-    m_statusLabel->setText(tr("精修完成：%1，未知带宽 %2px")
-                               .arg(m_lastAlphaPath)
-                               .arg(payload.value(QStringLiteral("trimap_band")).toInt()));
+    // 撤销只在精修前备过份时才可用：备份是 onRefineClicked 里拷的旧 alpha，
+    // 这里不要再把新 alpha 拷成 .bak（以前就是这么干的，撤销等于没撤）。
+    m_undoButton->setEnabled(!m_undoAlphaPath.isEmpty() &&
+                             QFile::exists(m_undoAlphaPath));
+    QString done = tr("精修完成：%1，未知带宽 %2px")
+                       .arg(m_lastAlphaPath)
+                       .arg(payload.value(QStringLiteral("trimap_band")).toInt());
+    const QString despilled = payload.value(QStringLiteral("despilled_image")).toString();
+    if (!despilled.isEmpty()) {
+        done += tr("\n去溢色后的关键帧：%1").arg(despilled);
+    }
+    m_statusLabel->setText(done);
 }
 
 // ------------------------------------------------------------------ 导出页
@@ -639,6 +743,20 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     connect(m_bridge, &MatteboxBridgeClient::requestFinished, this,
             &ExportPage::onBridgeRequestFinished);
     loadParams();
+    // 参数改了就存：页面切换会销毁本页。
+    connect(m_formatCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &ExportPage::saveParams);
+    connect(m_bitDepthCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &ExportPage::saveParams);
+    connect(m_compressionCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &ExportPage::saveParams);
+    connect(m_fpsSpin, QOverload<int>::of(&QSpinBox::valueChanged),
+            this, &ExportPage::saveParams);
+    connect(m_prefixEdit, &QLineEdit::textChanged, this, &ExportPage::saveParams);
+    connect(m_outDirEdit, &QLineEdit::textChanged, this, &ExportPage::saveParams);
+    connect(m_fgCheck, &QCheckBox::toggled, this, &ExportPage::saveParams);
+    connect(m_alphaCheck, &QCheckBox::toggled, this, &ExportPage::saveParams);
+    connect(m_previewCheck, &QCheckBox::toggled, this, &ExportPage::saveParams);
     refreshCompressions();
     onFormatChanged(m_formatCombo->currentIndex());
 }
@@ -652,15 +770,28 @@ void ExportPage::loadParams() {
     m_dwaQuality->setValue(settingsValue2("mattebox/export/dwa_quality", 45).toInt());
     m_fpsSpin->setValue(settingsValue2("mattebox/export/fps", 25).toInt());
     m_prefixEdit->setText(settingsValue2("mattebox/export/prefix", "clip").toString());
+    m_outDirEdit->setText(settingsValue2("mattebox/export/out_dir", "").toString());
+    m_fgCheck->setChecked(settingsValue2("mattebox/export/export_fg", true).toBool());
+    m_alphaCheck->setChecked(settingsValue2("mattebox/export/export_alpha", true).toBool());
+    m_previewCheck->setChecked(settingsValue2("mattebox/export/preview_mp4", false).toBool());
 }
 
 void ExportPage::saveParams() {
     setSettingsValue2("mattebox/export/format", m_formatCombo->currentData().toString());
     setSettingsValue2("mattebox/export/exr_bit_depth", m_bitDepthCombo->currentData().toString());
-    setSettingsValue2("mattebox/export/exr_compression", m_compressionCombo->currentData().toString());
+    // 压缩下拉是异步从桥里读的：没读回来之前 currentData 是空的，
+    // 别把空字符串存进去盖掉上次选的 ZIP。
+    const QString compression = m_compressionCombo->currentData().toString();
+    if (!compression.isEmpty()) {
+        setSettingsValue2("mattebox/export/exr_compression", compression);
+    }
     setSettingsValue2("mattebox/export/dwa_quality", m_dwaQuality->value());
     setSettingsValue2("mattebox/export/fps", m_fpsSpin->value());
     setSettingsValue2("mattebox/export/prefix", m_prefixEdit->text());
+    setSettingsValue2("mattebox/export/out_dir", m_outDirEdit->text());
+    setSettingsValue2("mattebox/export/export_fg", m_fgCheck->isChecked());
+    setSettingsValue2("mattebox/export/export_alpha", m_alphaCheck->isChecked());
+    setSettingsValue2("mattebox/export/preview_mp4", m_previewCheck->isChecked());
 }
 
 void ExportPage::refreshCompressions() {
@@ -678,6 +809,16 @@ void ExportPage::onFormatChanged(int index) {
     m_bitDepthCombo->setEnabled(isExr);
     m_compressionCombo->setEnabled(isExr);
     m_dwaQuality->setEnabled(isExr);
+    // EXR 是前景+alpha 合成的一个文件、ProRes 必须两路都有：缺一边写不出来，
+    // 以前勾选框照常能取消，桥却永远两路都导。现在直接锁死两路都勾。
+    const bool needsBoth = format != QStringLiteral("png_sequence");
+    m_fgCheck->setChecked(true);
+    m_alphaCheck->setChecked(true);
+    m_fgCheck->setEnabled(!needsBoth);
+    m_alphaCheck->setEnabled(!needsBoth);
+    const QString bothTip = tr("这个格式必须同时有前景和 alpha 才能导，改不了。只想导一边请换 PNG 序列。");
+    m_fgCheck->setToolTip(needsBoth ? bothTip : tr("导出前景序列。"));
+    m_alphaCheck->setToolTip(needsBoth ? bothTip : tr("导出 alpha 序列。"));
     onCompressionChanged(m_compressionCombo->currentIndex());
 }
 
@@ -724,6 +865,11 @@ void ExportPage::onExportClicked() {
     params[QStringLiteral("exr_bit_depth")] = m_bitDepthCombo->currentData().toString();
     params[QStringLiteral("exr_compression")] = m_compressionCombo->currentData().toString();
     params[QStringLiteral("dwa_quality")] = m_dwaQuality->value();
+    // 前景/alpha 勾选和 MP4 预览以前收了但没发给桥，桥永远两路都导、
+    // 预览永远不出。现在一起发过去。
+    params[QStringLiteral("export_fg")] = m_fgCheck->isChecked();
+    params[QStringLiteral("export_alpha")] = m_alphaCheck->isChecked();
+    params[QStringLiteral("preview_mp4")] = m_previewCheck->isChecked();
     m_pendingAction = QStringLiteral("export");
     m_pendingRequest = m_bridge->sendRequest(QStringLiteral("export"), params, 600000);
     if (m_pendingRequest != -1) {
@@ -734,6 +880,10 @@ void ExportPage::onExportClicked() {
 void ExportPage::onOpenFolderClicked() {
     const QString dir = m_outDirEdit->text().isEmpty() ? m_project->outDir
                                                        : m_outDirEdit->text();
+    if (!QDir(dir).exists()) {
+        m_statusLabel->setText(tr("输出目录还不存在：%1，先导出一次").arg(dir));
+        return;
+    }
     QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
 }
 
@@ -776,10 +926,16 @@ void ExportPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
         return;
     }
     const QJsonArray files = payload.value(QStringLiteral("files")).toArray();
+    const QString outDir = m_outDirEdit->text().isEmpty() ? m_project->outDir
+                                                          : m_outDirEdit->text();
     QString out = tr("导出完成：%1 帧。\n\n").arg(payload.value(QStringLiteral("frames")).toInt());
     if (!files.isEmpty()) {
         out += tr("第一个文件：%1\n").arg(files.first().toString());
-        out += tr("输出目录：%1\n\n").arg(m_outDirEdit->text());
+        out += tr("输出目录：%1\n\n").arg(outDir);
+    }
+    const QString preview = payload.value(QStringLiteral("preview_mp4")).toString();
+    if (!preview.isEmpty()) {
+        out += tr("合成预览视频：%1（只看效果，不当正式输出）\n\n").arg(preview);
     }
     out += tr("Resolve 里：把 MOV/序列放到 V2，背景放 V1。\nNuke 里：Read 前景序列 + Read alpha 序列 → Shuffle → Merge over 背景。");
     m_outputView->setMarkdownText(out);

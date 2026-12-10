@@ -18,11 +18,12 @@ BRIDGE = os.path.join(os.path.dirname(__file__), "..", "bridge", "mattebox_bridg
 class Bridge:
     """最小 NDJSON 客户端：发一行，读一行。"""
 
-    def __init__(self):
+    def __init__(self, env=None):
         self.proc = subprocess.Popen(
             [sys.executable, BRIDGE],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, bufsize=1,
+            env=env,
         )
         self._next = 1
 
@@ -121,15 +122,27 @@ class TestBridge(unittest.TestCase):
     def test_module_missing_is_clear_error(self):
         # 没装 sam2 依赖，sam2Track 必须报 MODULE_NOT_INSTALLED，
         # 中文人话，不假成功
+        with tempfile.TemporaryDirectory() as d:
+            r = self.b.call("sam2Track", {
+                "video": "/tmp/does-not-exist.mp4",
+                "frame_dir": d,
+                "model_id": "sam2.1_hiera_base_plus",
+                "points": [[100, 100]], "labels": [1],
+            })
+            self.assertFalse(r["ok"])
+            self.assertIn(r["error"]["code"],
+                          ("MODULE_NOT_INSTALLED", "MODEL_NOT_INSTALLED"))
+            self.assertTrue(r["error"]["message"])
+
+    def test_sam2_track_no_frame_dir(self):
+        # 没给帧文件夹：先报 NO_FRAME_DIR，别等进了 runner 才炸。
         r = self.b.call("sam2Track", {
             "video": "/tmp/does-not-exist.mp4",
-            "model_id": "sam2.1_hiera_base_plus",
+            "model": "sam2.1_hiera_base_plus",
             "points": [[100, 100]], "labels": [1],
         })
         self.assertFalse(r["ok"])
-        self.assertIn(r["error"]["code"],
-                      ("MODULE_NOT_INSTALLED", "MODEL_NOT_INSTALLED"))
-        self.assertTrue(r["error"]["message"])
+        self.assertEqual(r["error"]["code"], "NO_FRAME_DIR")
 
     def test_matanyone2_missing_is_clear_error(self):
         r = self.b.call("matanyone2Matte", {
@@ -179,6 +192,132 @@ class TestBridge(unittest.TestCase):
         r = self.b.call("export", {"format": "png_sequence"})
         self.assertFalse(r["ok"])
         self.assertEqual(r["error"]["code"], "EXPORT_NO_INPUT")
+
+    def test_export_bad_params(self):
+        # 导出参数校验：以前 fps/dwa 用裸 int()，写错就变成含糊的
+        # INTERNAL_ERROR；前缀带 ..、out_dir 为空会写到奇怪的地方。
+        import PIL.Image
+        import numpy as np
+        with tempfile.TemporaryDirectory() as d:
+            fg = os.path.join(d, "fg_%04d.png")
+            al = os.path.join(d, "alpha_%04d.png")
+            arr = np.zeros((8, 8, 3), dtype=np.uint8)
+            PIL.Image.fromarray(arr).save(os.path.join(d, "fg_0000.png"))
+            PIL.Image.fromarray(arr[:, :, 0]).save(os.path.join(d, "alpha_0000.png"))
+            base = {"fg_pattern": fg, "alpha_pattern": al,
+                    "format": "png_sequence", "out_dir": os.path.join(d, "out")}
+            cases = [
+                ({**base, "fps": 0}, "PARAM_INVALID"),
+                ({**base, "fps": "abc"}, "PARAM_INVALID"),
+                ({**base, "fps": 999}, "PARAM_INVALID"),
+                ({**base, "dwa_quality": 101}, "PARAM_INVALID"),
+                ({**base, "dwa_quality": "x"}, "PARAM_INVALID"),
+                ({**base, "prefix": "../escape"}, "EXPORT_BAD_PREFIX"),
+                ({**base, "prefix": "a/b"}, "EXPORT_BAD_PREFIX"),
+                ({**base, "out_dir": ""}, "EXPORT_NO_OUT_DIR"),
+                ({**base, "format": "mp4_preview"}, "EXPORT_UNKNOWN_FORMAT"),
+                ({**base, "format": "exr_sequence", "exr_bit_depth": "8f"},
+                 "PARAM_INVALID"),
+            ]
+            for params, code in cases:
+                r = self.b.call("export", params)
+                self.assertFalse(r["ok"], f"{params} 应该失败")
+                self.assertEqual(r["error"]["code"], code, f"{params} 错码不对")
+
+    def test_export_png_end_to_end_and_flags(self):
+        # 流式导出端到端：只导 alpha 一边时，前景文件不能出现。
+        import PIL.Image
+        import numpy as np
+        with tempfile.TemporaryDirectory() as d:
+            arr = np.zeros((8, 8, 3), dtype=np.uint8)
+            for i in range(2):
+                PIL.Image.fromarray(arr).save(
+                    os.path.join(d, "fg_%04d.png" % i))
+                PIL.Image.fromarray(arr[:, :, 0]).save(
+                    os.path.join(d, "alpha_%04d.png" % i))
+            r = self.b.call("export", {
+                "fg_pattern": os.path.join(d, "fg_%04d.png"),
+                "alpha_pattern": os.path.join(d, "alpha_%04d.png"),
+                "format": "png_sequence",
+                "out_dir": os.path.join(d, "out"),
+                "export_fg": False, "export_alpha": True,
+            })
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(r["result"]["frames"], 2)
+            names = [os.path.basename(p) for p in r["result"]["files"]]
+            self.assertTrue(all("alpha" in n for n in names), names)
+            self.assertFalse(any("fg_" in n for n in names), names)
+
+    def test_export_prores_returns_files_shape(self):
+        # ProRes 回包必须和序列导出同形（files + frames），
+        # 以前只回 out_path，界面显示“导出完成：0 帧”。
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "ffmpeg")
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\nexit 0\n")
+            os.chmod(fake, 0o755)
+            env = dict(os.environ)
+            env["PATH"] = d + os.pathsep + env.get("PATH", "")
+            b = Bridge(env=env)
+            try:
+                import PIL.Image
+                import numpy as np
+                arr = np.zeros((8, 8, 3), dtype=np.uint8)
+                PIL.Image.fromarray(arr).save(os.path.join(d, "fg_0000.png"))
+                PIL.Image.fromarray(arr[:, :, 0]).save(
+                    os.path.join(d, "alpha_0000.png"))
+                r = b.call("export", {
+                    "fg_pattern": os.path.join(d, "fg_%04d.png"),
+                    "alpha_pattern": os.path.join(d, "alpha_%04d.png"),
+                    "format": "prores4444",
+                    "out_dir": os.path.join(d, "out"),
+                })
+                self.assertTrue(r["ok"], r)
+                self.assertEqual(r["result"]["frames"], 1)
+                self.assertEqual(len(r["result"]["files"]), 1)
+                self.assertTrue(r["result"]["files"][0].endswith(".mov"))
+            finally:
+                b.close()
+
+    def test_rvm_blocked_at_bridge(self):
+        # RVM 还是 Phase 2：桥在这里直接拦，不进 runner、不假装能跑。
+        r = self.b.call("matanyone2Matte", {
+            "video": "/tmp/x.mp4", "mask": "/tmp/m.png",
+            "model": "rvm_mobilenetv3",
+        })
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["error"]["code"], "RVM_NOT_IMPLEMENTED")
+
+    def test_matanyone2_param_validation(self):
+        # warmup 写错：以前是 runner 里 int() 炸成 traceback，
+        # 现在桥先报 PARAM_INVALID。
+        r = self.b.call("matanyone2Matte", {
+            "video": "/tmp/x.mp4", "mask": "/tmp/m.png",
+            "model": "matanyone2", "warmup": "abc",
+        })
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["error"]["code"], "PARAM_INVALID")
+
+    def test_import_video_extracts_frames(self):
+        # 导入必须把视频解成帧：以前这步根本没做，导入完去跟踪必报
+        # “没有帧文件夹”。用 ffmpeg 现场造一段 2 秒测试视频。
+        import shutil
+        if not shutil.which("ffmpeg"):
+            self.skipTest("没装 ffmpeg，跳过解帧测试")
+        with tempfile.TemporaryDirectory() as d:
+            video = os.path.join(d, "clip.mp4")
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                 "-i", "testsrc=duration=2:size=64x64:rate=25",
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", video],
+                check=True, timeout=60)
+            r = self.b.call("importVideo", {"path": video})
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(r["result"]["frame_count"], 50)
+            frame_dir = r["result"]["frame_dir"]
+            self.assertTrue(os.path.isdir(frame_dir))
+            self.assertEqual(len(os.listdir(frame_dir)), 50)
+            self.assertIn("first_frame", r["result"])
 
 
 if __name__ == "__main__":

@@ -88,7 +88,10 @@ int MatteboxBridgeClient::sendRequest(const QString &method,
         return -1;
     }
     if (m_pendingId != -1) {
-        // 同一时间只发一个需要等结果的请求：调用方排队，Phase 1 不另做队列。
+        // 同一时间只发一个需要等结果的请求：以前直接返回 -1，
+        // 调用方基本都不检查，按钮点了没反应、用户不知道为什么。
+        // 现在明确报错，界面会弹提示。
+        emit bridgeError(QStringLiteral("上一个请求还没回，先等它跑完再点。"));
         return -1;
     }
     const int id = m_nextId++;
@@ -99,6 +102,7 @@ int MatteboxBridgeClient::sendRequest(const QString &method,
     const QByteArray line =
         QJsonDocument(request).toJson(QJsonDocument::Compact) + "\n";
     m_pendingId = id;
+    m_pendingTimeoutMs = timeoutMs;
     m_process->write(line);
     m_timeoutTimer.start(timeoutMs);
     return id;
@@ -164,7 +168,10 @@ void MatteboxBridgeClient::failPending(const QString &message) {
 
 void MatteboxBridgeClient::onRequestTimeout() {
     // 超时只算这一次请求失败，不杀桥进程。
-    failPending(QStringLiteral("这次请求 30 秒没回，算失败了（桥还在跑）。"));
+    // 以前报错里写死“30 秒”，但跟踪/抠像的超时是 10 分钟/60 分钟，
+    // 写错秒数会误导用户。按这次实际的 timeoutMs 写。
+    failPending(QStringLiteral("这次请求 %1 秒没回，算失败了（桥还在跑）。")
+                    .arg(m_pendingTimeoutMs / 1000));
 }
 
 void MatteboxBridgeClient::onProcessFinished(int exitCode,
