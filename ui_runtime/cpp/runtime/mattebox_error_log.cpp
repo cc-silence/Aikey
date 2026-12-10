@@ -1,0 +1,145 @@
+// MatteBox：按窗口分的错误日志实现。见 mattebox_error_log.h。
+
+#include "mattebox_error_log.h"
+
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileDialog>
+#include <QMap>
+#include <QWidget>
+
+namespace MatteBoxErrorLog {
+
+namespace {
+
+// 窗口键名 → 中文名。键名同时是日志文件名，改了键名就分不清旧日志了。
+const QMap<QString, QString> &windowNames() {
+    static const QMap<QString, QString> names = {
+        {QStringLiteral("import"), QStringLiteral("导入")},
+        {QStringLiteral("select"), QStringLiteral("粗选")},
+        {QStringLiteral("matte"), QStringLiteral("抠像")},
+        {QStringLiteral("refine"), QStringLiteral("精修")},
+        {QStringLiteral("export"), QStringLiteral("导出")},
+        {QStringLiteral("template"), QStringLiteral("模板演示")},
+        {QStringLiteral("model"), QStringLiteral("模型管理")},
+    };
+    return names;
+}
+
+// 日志目录：和桥写的是同一个（appDir/logs）。桥的 APP_DIR 是
+// bridge 脚本的上两级，也就是 MatteBox 的根目录。
+QString logDir() {
+    return QDir(QCoreApplication::applicationDirPath())
+        .filePath(QStringLiteral("logs"));
+}
+
+QString logFilePath(const QString &windowKey) {
+    // 文件名用中文窗口名（和桥写的文件名一致）：logs/抠像.log。
+    // 中文名里没有 / \ : * ? " < > |，不用再处理。
+    return QDir(logDir()).filePath(windowName(windowKey)
+                                   + QStringLiteral(".log"));
+}
+
+}  // namespace
+
+QString windowName(const QString &key) {
+    return windowNames().value(key, key);
+}
+
+QString keyForName(const QString &name) {
+    return windowNames().key(name, name);
+}
+
+void record(const QString &windowKey, const QString &operation,
+            const QString &code, const QString &message) {
+    const QString name = windowName(windowKey);
+    const QString flat = QString(message).replace('\n', QStringLiteral("；"))
+                             .replace('\r', QString())
+                             .trimmed();
+    const QString line = QStringLiteral("[%1] [%2] [%3] 错码=%4 | 原因=%5\n")
+                             .arg(QDateTime::currentDateTime().toString(
+                                 QStringLiteral("yyyy-MM-dd HH:mm:ss")),
+                                 name, operation, code, flat);
+    QDir().mkpath(logDir());
+    QFile file(logFilePath(windowKey));
+    if (!file.open(QIODevice::Append | QIODevice::Text)) {
+        return;  // 日志写不进去不能把正事也拦下来。
+    }
+    // 直接写 UTF-8 字节：QTextStream::setCodec 在 Qt6 里没了，
+    // 用 toUtf8() 写最稳，Windows 上也不会变成系统编码。
+    file.write(line.toUtf8());
+}
+
+void recordError(const QString &windowKey, const QString &operation,
+                 const QJsonObject &error) {
+    const QString code = error.value(QStringLiteral("code")).toString();
+    QString message = error.value(QStringLiteral("message")).toString();
+    if (message.isEmpty()) {
+        message = QStringLiteral("失败了，看桥日志。");
+    }
+    record(windowKey, operation, code.isEmpty() ? QStringLiteral("UNKNOWN")
+                                                : code,
+           message);
+}
+
+int errorCount(const QString &windowKey) {
+    return errorLines(windowKey).size();
+}
+
+QStringList errorLines(const QString &windowKey) {
+    QStringList lines;
+    QFile file(logFilePath(windowKey));
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return lines;
+    }
+    const QString text = QString::fromUtf8(file.readAll());
+    for (const QString &raw : text.split('\n')) {
+        const QString line = raw.trimmed();
+        if (!line.isEmpty()) {
+            lines.append(line);
+        }
+    }
+    return lines;
+}
+
+QString exportLog(const QString &windowKey, QWidget *parent) {
+    const QStringList lines = errorLines(windowKey);
+    if (lines.isEmpty()) {
+        // CC 的要求：没有出错日志就弹提示，别导出一个空文件。
+        // 但要分清两种情况：文件根本不存在（真没有）vs 文件在但打不开
+        // （被别的程序占住了）——后者说“没有出错日志”是假话，用户会
+        // 以为没出过错。打不开就直说打不开，让他关掉占用的程序再试。
+        if (QFile::exists(logFilePath(windowKey))) {
+            return QStringLiteral("导出失败：%1 的错误日志文件打不开，"
+                                  "可能被别的程序占住了，关掉那个程序再试。")
+                .arg(windowName(windowKey));
+        }
+        return QStringLiteral("这个窗口没有出错日志");
+    }
+    const QString name = windowName(windowKey);
+    const QString suggested =
+        QStringLiteral("%1_错误日志_%2.log")
+            .arg(name, QDateTime::currentDateTime().toString(
+                           QStringLiteral("yyyyMMdd_HHmmss")));
+    const QString path = QFileDialog::getSaveFileName(
+        parent, QStringLiteral("导出%1的错误日志").arg(name),
+        QDir::homePath() + QStringLiteral("/") + suggested,
+        QStringLiteral("日志文件 (*.log);;文本文件 (*.txt)"));
+    if (path.isEmpty()) {
+        return QString();  // 用户点了取消，页面不用改状态。
+    }
+    QFile out(path);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        return QStringLiteral("导出失败：写不进 %1，换个地方再试。").arg(path);
+    }
+    for (const QString &line : lines) {
+        out.write((line + QStringLiteral("\n")).toUtf8());
+    }
+    return QStringLiteral("已导出 %1 条出错日志到 %2")
+        .arg(lines.size())
+        .arg(path);
+}
+
+}  // namespace MatteBoxErrorLog

@@ -3,9 +3,11 @@
 #include "mattebox_pages.h"
 
 #include "../../runtime/mattebox_bridge_client.h"
+#include "../../runtime/mattebox_error_log.h"
 #include "../../runtime/runtime_paths.h"
 #include "../controls/action_button.h"
 #include "../controls/markdown_view.h"
+#include "mattebox_task_bar.h"
 
 #include <QAction>
 #include <QCheckBox>
@@ -177,12 +179,16 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     : QWidget(parent), m_bridge(bridge), m_project(project) {
     setAcceptDrops(true);
     auto *layout = new QVBoxLayout(this);
+    // 状态 label 要先建：任务栏（停止 + 导出日志）要往它上面写字。
+    m_statusLabel = new QLabel(tr("就绪"), this);
     auto *toolbar = new QHBoxLayout();
     m_chooseButton = makeButton(
         nullptr, tr("选择视频（Ctrl+O）"),
         tr("打开文件对话框选 MP4 / MOV / AVI。也可以直接把视频拖进来。"),
         true, this);
     toolbar->addWidget(m_chooseButton);
+    toolbar->addWidget(new MatteTaskBar(m_bridge, QStringLiteral("import"),
+                                        m_statusLabel, this));
     toolbar->addStretch();
     m_preview = new PreviewLabel(this);
     m_preview->setToolTip(tr("第一帧预览。粗选页在这里打点。"));
@@ -199,7 +205,6 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_endFrame->setSpecialValueText(tr("到结尾"));
     m_endFrame->setValue(-1);
     m_endFrame->setToolTip(tr("结束帧：只处理到这帧为止。-1（到结尾）= 整段都处理。超过 10 秒先切段。"));
-    m_statusLabel = new QLabel(tr("就绪"), this);
     layout->addLayout(toolbar);
     layout->addWidget(m_preview, 1);
     layout->addLayout(labeledRow(tr("代理模式"), m_proxyCombo,
@@ -260,6 +265,9 @@ void ImportPage::dropEvent(QDropEvent *event) {
             QStringLiteral("mov"), QStringLiteral("avi"), QStringLiteral("mkv")};
         if (!kVideoSuffixes.contains(suffix)) {
             m_statusLabel->setText(tr("拖进来的不是视频：只支持 MP4 / MOV / AVI / MKV"));
+            MatteBoxErrorLog::record(
+                QStringLiteral("import"), tr("拖入视频"), QStringLiteral("NOT_A_VIDEO"),
+                tr("拖进来的不是视频：只支持 MP4 / MOV / AVI / MKV：%1").arg(path));
             return;
         }
         importVideo(path);
@@ -282,6 +290,9 @@ void ImportPage::importVideo(const QString &path) {
     }
     QJsonObject params;
     params[QStringLiteral("path")] = path;
+    // window：告诉桥这是哪个窗口调的，桥和 runner 的错按它分文件记
+    // （logs/导入.log），导出日志时只导这个窗口的。
+    params[QStringLiteral("window")] = QStringLiteral("导入");
     // 帧范围和代理以前收了但没发给桥，导入完跟踪照样报“没有帧文件夹”；
     // 现在一起发过去，桥在导入时就把视频解成帧。
     params[QStringLiteral("start_frame")] = m_startFrame->value();
@@ -318,6 +329,16 @@ void ImportPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
     m_pendingRequest = -1;
     setBusy(false);
     if (!ok) {
+        if (payload.value(QStringLiteral("code")).toString() ==
+            QStringLiteral("TASK_STOPPED")) {
+            // 用户点的停止：不算失败。状态栏只写一行短的，完整原因
+            // （半成品在哪、不完整）写在上面的信息区里。
+            m_infoView->setMarkdownText(bridgeErrorText(payload));
+            m_statusLabel->setText(tr("已停止：导入没跑完，半成品不完整，见上面"));
+            return;
+        }
+        MatteBoxErrorLog::recordError(QStringLiteral("import"),
+                                      tr("导入视频"), payload);
         m_infoView->setMarkdownText(bridgeErrorText(payload));
         m_statusLabel->setText(tr("导入失败"));
         return;
@@ -433,6 +454,8 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_directionCombo->setToolTip(tr("跟踪方向：默认双向，前后都传。Phase 2 接入，本版只向前跟踪，先置灰。"));
     m_directionCombo->setEnabled(false);
 
+    // 状态 label 要先建：任务栏（停止 + 导出日志）要往它上面写字。
+    m_statusLabel = new QLabel(tr("就绪：先导入视频，再来打点"), this);
     auto *toolbar = new QHBoxLayout();
     QAction *trackAction = nullptr;
     m_trackButton = makeButton(&trackAction, tr("开始跟踪（Ctrl+R）"),
@@ -441,8 +464,9 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                                tr("清空已打的点和框，恢复默认参数。"), true, this);
     toolbar->addWidget(m_trackButton);
     toolbar->addWidget(m_resetButton);
+    toolbar->addWidget(new MatteTaskBar(m_bridge, QStringLiteral("select"),
+                                        m_statusLabel, this));
     toolbar->addStretch();
-    m_statusLabel = new QLabel(tr("就绪：先导入视频，再来打点"), this);
 
     layout->addWidget(m_preview, 1);
     layout->addLayout(labeledRow(tr("模型"), m_modelCombo,
@@ -683,10 +707,16 @@ void SelectPage::onTrackClicked() {
     }
     if (m_project->videoPath.isEmpty()) {
         m_statusLabel->setText(tr("先去导入页导入视频"));
+        MatteBoxErrorLog::record(QStringLiteral("select"), tr("开始跟踪"),
+                                 QStringLiteral("NO_VIDEO"),
+                                 tr("先去导入页导入视频，再来跟踪。"));
         return;
     }
     if (m_fgPoints.isEmpty() && m_boxX2->value() <= m_boxX1->value()) {
         m_statusLabel->setText(tr("先在图上点一下人（左键前景），或填一个框"));
+        MatteBoxErrorLog::record(QStringLiteral("select"), tr("开始跟踪"),
+                                 QStringLiteral("NO_POINTS"),
+                                 tr("先在图上点一下人（左键前景），或填一个框，再点开始跟踪。"));
         return;
     }
     // R13-1：打点帧超出范围在这里拦，别发到桥里让 SAM2 炸英文错——
@@ -696,15 +726,24 @@ void SelectPage::onTrackClicked() {
         m_statusLabel->setText(tr("打点帧号超出范围：这段片子共 %1 帧（0 到 %2）")
                                    .arg(m_project->frames)
                                    .arg(m_project->frames - 1));
+        MatteBoxErrorLog::record(QStringLiteral("select"), tr("开始跟踪"),
+                                 QStringLiteral("FRAME_OUT_OF_RANGE"),
+                                 tr("打点帧号 %1 超出范围：这段片子共 %2 帧（0 到 %3）。")
+                                     .arg(frame).arg(m_project->frames)
+                                     .arg(m_project->frames - 1));
         return;
     }
     saveParams();
     QJsonObject params;
+    params[QStringLiteral("window")] = QStringLiteral("粗选");
     params[QStringLiteral("video")] = m_project->videoPath;
     // 帧文件夹是导入页解出来的：以前没发这个字段，runner 一定报
     // “没有帧文件夹”，导入→跟踪全程走不通。
     if (m_project->frameDir.isEmpty()) {
         m_statusLabel->setText(tr("没有帧文件夹：先去导入页重新导入一次视频（导入时会解帧）"));
+        MatteBoxErrorLog::record(QStringLiteral("select"), tr("开始跟踪"),
+                                 QStringLiteral("NO_FRAME_DIR"),
+                                 tr("没有帧文件夹：先去导入页重新导入一次视频（导入时会解帧）。"));
         return;
     }
     params[QStringLiteral("frame_dir")] = m_project->frameDir;
@@ -789,6 +828,10 @@ void SelectPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
     m_pendingRequest = -1;
     setBusy(false);
     if (m_pendingAction == QStringLiteral("loadModels")) {
+        if (!ok) {
+            MatteBoxErrorLog::recordError(QStringLiteral("select"),
+                                         tr("读模型列表"), payload);
+        }
         if (ok) {
             const QJsonArray models = payload.value(QStringLiteral("models")).toArray();
             const QString saved = settingsValue("mattebox/sam/model",
@@ -821,6 +864,14 @@ void SelectPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
         return;
     }
     if (!ok) {
+        if (payload.value(QStringLiteral("code")).toString() ==
+            QStringLiteral("TASK_STOPPED")) {
+            // 用户点的停止：不算失败，半成品信息在桥回的消息里。
+            m_statusLabel->setText(tr("已停止：跟踪没跑完，半成品不完整"));
+            return;
+        }
+        MatteBoxErrorLog::recordError(QStringLiteral("select"),
+                                      tr("开始跟踪"), payload);
         // 以前只写“跟踪失败”，桥给的原因全吞了，用户不知道缺什么。
         m_statusLabel->setText(tr("跟踪失败：%1").arg(bridgeErrorText(payload)));
         return;

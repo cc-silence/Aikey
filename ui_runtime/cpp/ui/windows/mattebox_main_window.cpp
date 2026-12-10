@@ -10,6 +10,7 @@
 #include "../pages/files_page.h"
 #include "../pages/mattebox_pages.h"
 #include "../runtime/mattebox_bridge_client.h"
+#include "../../runtime/mattebox_error_log.h"
 #include "../theme/icons.h"
 #include "../theme/theme.h"
 #include "../theme/theme_appearance.h"
@@ -74,6 +75,10 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                              QStringLiteral("error")) {
                              status->setText(QStringLiteral("下载失败：%1")
                                                  .arg(data.value(QStringLiteral("error")).toString()));
+                             MatteBoxErrorLog::record(
+                                 QStringLiteral("model"), QStringLiteral("下载模型"),
+                                 QStringLiteral("DOWNLOAD_FAILED"),
+                                 data.value(QStringLiteral("error")).toString());
                          }
                          // B9：下载完成要刷新行状态——以前只推 bar 到 100%，
                          // 状态 label 永远停在“未安装”，用户再点一次就
@@ -118,6 +123,9 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                          if (id == *downloadReqId && !ok) {
                              status->setText(QStringLiteral("下载失败：") +
                                              payload.value(QStringLiteral("message")).toString());
+                             MatteBoxErrorLog::recordError(
+                                 QStringLiteral("model"), QStringLiteral("下载模型"),
+                                 payload);
                              return;
                          }
                          if (id != *reqId) {
@@ -126,6 +134,9 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                          if (!ok) {
                              status->setText(QStringLiteral("读模型列表失败：") +
                                              payload.value(QStringLiteral("message")).toString());
+                             MatteBoxErrorLog::recordError(
+                                 QStringLiteral("model"), QStringLiteral("读模型列表"),
+                                 payload);
                              return;
                          }
                          const QJsonArray models = payload.value(QStringLiteral("models")).toArray();
@@ -201,11 +212,59 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
             return;
         }
         QJsonObject params;
+        params[QStringLiteral("window")] = QStringLiteral("模型管理");
         params[QStringLiteral("model_id")] = current->data(Qt::UserRole).toString();
         *downloadReqId = bridge->sendRequest(QStringLiteral("downloadModel"), params);
     });
     layout->addWidget(downloadButton);
-    *reqId = bridge->sendRequest(QStringLiteral("getModelStatus"), {});
+    // 停止下载 + 导出日志（CC 2026-12-10 决定，每个窗口都要有“导出日志”按钮）。
+    // 下载不锁导航（后台跑），所以停止下载走下载器自己的 cancelDownload，
+    // 不走长任务的 stopTask；下了一半的 .part 文件留着，下次能断点续传。
+    auto *buttonRow = new QHBoxLayout();
+    auto *stopDownloadButton = new ActionButton(
+        new QAction(QStringLiteral("停止下载"), body), QString(), 0, body);
+    stopDownloadButton->setToolTip(
+        QStringLiteral("停掉选中模型的下载：下了一半的 .part 文件留着，下次能断点续传。"));
+    QObject::connect(stopDownloadButton, &ActionButton::clicked, list,
+                     [bridge, list, status] {
+                         QListWidgetItem *current = list->currentItem();
+                         if (!current) {
+                             status->setText(QStringLiteral("先选一行，再点停止下载。"));
+                             return;
+                         }
+                         QJsonObject params;
+                         params[QStringLiteral("window")] = QStringLiteral("模型管理");
+                         params[QStringLiteral("model_id")] =
+                             current->data(Qt::UserRole).toString();
+                         if (bridge->sendRequest(QStringLiteral("cancelDownload"),
+                                                 params) == -1) {
+                             status->setText(QStringLiteral("停不下来：桥正忙，等一下再点。"));
+                         } else {
+                             status->setText(QStringLiteral("正在停下载…"));
+                         }
+                     });
+    buttonRow->addWidget(stopDownloadButton);
+    auto *exportLogButton = new ActionButton(
+        new QAction(QStringLiteral("导出日志"), body), QString(), 0, body);
+    exportLogButton->setToolTip(
+        QStringLiteral("导出模型管理窗口的出错日志（只导错的，成功的日志不导）。\n"
+                       "一条出错日志都没有时，会提示“这个窗口没有出错日志”，不会导出空文件。"));
+    QObject::connect(exportLogButton, &ActionButton::clicked, body,
+                     [body, status] {
+                         const QString message = MatteBoxErrorLog::exportLog(
+                             QStringLiteral("model"), body);
+                         if (!message.isEmpty()) {
+                             status->setText(message);
+                         }
+                     });
+    buttonRow->addWidget(exportLogButton);
+    buttonRow->addStretch();
+    layout->addLayout(buttonRow);
+    {
+        QJsonObject params;
+        params[QStringLiteral("window")] = QStringLiteral("模型管理");
+        *reqId = bridge->sendRequest(QStringLiteral("getModelStatus"), params);
+    }
     return body;
 }
 
@@ -265,9 +324,10 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge, QWidget *pa
             &MatteBoxMainWindow::onBridgeError);
     connect(m_bridge, &MatteboxBridgeClient::bridgeEvent, this,
             &MatteBoxMainWindow::onBridgeEvent);
-    // 任务进行中锁住左导航（CC 2026-12-10 决定：不做取消协议，
-    // 任务跑着不允许切页）。桥的 taskRunningChanged 是唯一的
-    // 锁状态来源：回包/超时/桥退出/stop() 都会解开，不会永久卡死。
+    // 任务进行中锁住左导航（CC 2026-12-10 决定：任务跑着不允许切页）。
+    // 桥的 taskRunningChanged 是唯一的锁状态来源：回包/超时/桥退出/
+    // stop() / 停止超时都会解开，不会永久卡死。停止按钮是用户自己
+    // 解锁的办法（同日 CC 又决定：加真实的“停止”按钮）。
     connect(m_bridge, &MatteboxBridgeClient::taskRunningChanged, this,
             &MatteBoxMainWindow::onTaskRunningChanged);
 
@@ -341,10 +401,9 @@ void MatteBoxMainWindow::onTaskRunningChanged(bool running) {
     // 任务进行中锁住左导航（CC 2026-12-10 决定）：锁住时 6 个页按钮 +
     // 左下角设置按钮全部禁用，tooltip 写“任务进行中，跑完才能切页”。
     // 解开时按缺模块状态恢复（缺模块的页还是置灰的）。
-    // 注意：Phase 1 没有中途停止的按钮（取消协议是 CC 亲口说不做的，
-    // 抠像页“取消”按钮还是置灰的 Phase 2），所以实际使用中锁是靠
-    // 任务跑完/失败/超时自动解开；想中途停只能关窗口（closeEvent 会
-    // 停桥）。这一点写在 docs/ARCHITECTURE.md 里，不假装有个停止按钮。
+    // 解锁的办法：任务跑完 / 失败 / 超时自动解开；用户点各页工具栏的
+    // “停止”按钮主动停（同日 CC 决定加的真实停止按钮）；关窗口也会
+    // 停桥（closeEvent）。见 docs/ARCHITECTURE.md 的停止协议。
     m_navLocked = running;
     if (m_navigation) {
         m_navigation->setNavigationLocked(running);
@@ -424,11 +483,49 @@ void MatteBoxMainWindow::showPage(int page) {
         case SideNavigation::ExportPage:
             content = new ExportPage(m_bridge, m_project, m_viewport);
             break;
-        case SideNavigation::TemplateDemoPage:
+        case SideNavigation::TemplateDemoPage: {
             // 模板原样文件浏览器：不改功能、不改样式，懒加载。
-            content = new FilesPage(m_viewport, nullptr, true,
-                                    FilesPage::Presentation::Browser, nullptr, false);
+            // 只在外面包一层工具栏，放“导出日志”按钮（CC 2026-12-10 决定：
+            // 每个窗口都要有导出日志按钮，位置要明显）。模板演示页没有
+            // AI 任务，所以没有停止按钮；FilesPage 本身一个字都不改。
+            auto *wrapper = new QWidget(m_viewport);
+            auto *wrapLayout = new QVBoxLayout(wrapper);
+            wrapLayout->setContentsMargins(0, 0, 0, 0);
+            auto *barRow = new QHBoxLayout();
+            auto *tip = new QLabel(
+                tr("模板演示页是模板原样的文件浏览器，没有 AI 任务，所以没有停止按钮；只有“导出日志”按钮。"),
+                wrapper);
+            tip->setWordWrap(true);
+            barRow->addWidget(tip, 1);
+            auto *exportButton = new ActionButton(
+                new QAction(tr("导出日志"), wrapper), QString(), 0, wrapper);
+            exportButton->setToolTip(
+                tr("导出模板演示窗口的出错日志（只导错的，成功的日志不导）。\n"
+                   "一条出错日志都没有时，会提示“这个窗口没有出错日志”，不会导出空文件。"));
+            barRow->addWidget(exportButton);
+            wrapLayout->addLayout(barRow);
+            auto *files = new FilesPage(wrapper, nullptr, true,
+                                        FilesPage::Presentation::Browser, nullptr, false);
+            wrapLayout->addWidget(files, 1);
+            connect(exportButton, &ActionButton::clicked, this,
+                    [this, wrapper] {
+                        const QString message = MatteBoxErrorLog::exportLog(
+                            QStringLiteral("template"), wrapper);
+                        if (message.isEmpty()) {
+                            return;  // 用户在保存框里点了取消
+                        }
+                        // “没有出错日志”是提示不是成功，别用绿勾误导人。
+                        const auto level =
+                            message.startsWith(QStringLiteral("导出失败"))
+                                ? AppToast::Level::Error
+                                : message.startsWith(QStringLiteral("这个窗口没有"))
+                                      ? AppToast::Level::Warning
+                                      : AppToast::Level::Success;
+                        AppToast::show(this, message, level);
+                    });
+            content = wrapper;
             break;
+        }
         default:
             break;
     }
@@ -479,6 +576,15 @@ void MatteBoxMainWindow::closeEvent(QCloseEvent *event) {
 }
 
 void MatteBoxMainWindow::onBridgeError(const QString &message) {
+    // 桥级别的错（启动失败、退出、请求被拒）按当前正在看的页记日志：
+    // 页面自己的请求失败已经在各页里记过了，这里只记桥自己报的错，
+    // 不重复。m_page 是 SideNavigation 的页号，pageKey 和日志窗口
+    // 键名是一一对应的（import/select/matte/refine/export/template）。
+    if (m_page >= 0) {
+        MatteBoxErrorLog::record(SideNavigation::pageKey(m_page),
+                                 tr("桥"), QStringLiteral("BRIDGE_ERROR"),
+                                 message);
+    }
     AppToast::show(this, message, AppToast::Level::Error);
 }
 

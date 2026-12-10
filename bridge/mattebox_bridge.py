@@ -23,8 +23,18 @@
   ping / listModules / getModelStatus / getDefaults / getPresets /
   listExrCompressions / importVideo / sam2Track / matanyone2Matte /
   vitmatteRefine / applyRefined / export / downloadModel / getDownloadStatus /
-  pauseDownload / cancelDownload
+  pauseDownload / cancelDownload / stopTask / getErrorLog
   TODO(Phase 2)：批量队列、多目标并行抠像、LTX Alpha-Gen。
+
+停止（CC 2026-12-10 决定，加真实的“停止”按钮）：
+  长任务（importVideo / sam2Track / matanyone2Matte / vitmatteRefine /
+  applyRefined / export）在工作线程里跑，主循环继续读 stdin，
+  所以 stopTask 请求能在任务跑着的时候进来——以前长任务直接在主
+  循环里跑，stop 请求排在 stdin 里要等 60 分钟才轮到，根本停不了。
+  stopTask 会：置停止标志、杀正在跑的 runner/ffmpeg 子进程、等工作
+  线程收尾（最多 10 秒），再回包。被停的任务回 TASK_STOPPED，
+  不算成功；半成品文件留在原地，但回包里写清“不完整，不能当正式
+  结果用”，界面也不会把它当完成来显示。
 """
 from __future__ import annotations
 
@@ -213,6 +223,146 @@ _emit_lock = threading.Lock()
 _current_runner = None  # 正在跑的 runner 子进程（关桥时要一起杀掉，别留孤儿占 GPU）
 _current_runner_lock = threading.Lock()
 
+# ---- 停止任务的状态（stopTask 用）----
+# 长任务在工作线程里跑，_current_task 是当前那一个任务的记录：
+#   id：原请求的 id；method：方法名；thread：工作线程；
+#   stop_event：停止标志（工作线程里的各步轮询它）；
+#   finished：工作线程结束时置位；partial：半成品信息（写了几帧、
+#   在哪个目录），停了之后回给界面，写清“不完整”。
+_task_lock = threading.Lock()
+_current_task = None
+_current_proc = None  # 正在跑的任意长任务子进程（runner / ffmpeg）
+_current_proc_lock = threading.Lock()
+LONG_METHODS = {"importVideo", "sam2Track", "matanyone2Matte",
+                "vitmatteRefine", "applyRefined", "export"}
+
+
+def _stop_requested():
+    with _task_lock:
+        task = _current_task
+        return task is not None and task["stop_event"].is_set()
+
+
+def _set_partial(**kwargs):
+    """工作线程更新半成品信息（写了几帧、在哪），停了之后回给界面。"""
+    with _task_lock:
+        task = _current_task
+        if task is not None:
+            task["partial"].update(kwargs)
+
+
+def _task_partial_snapshot():
+    with _task_lock:
+        task = _current_task
+        return dict(task["partial"]) if task is not None else {}
+
+
+def _check_stop(label="任务"):
+    """各步轮询：用户点了停止就抛 TASK_STOPPED，别继续往下写。"""
+    if _stop_requested():
+        raise BridgeError(
+            "TASK_STOPPED",
+            "已停止：%s被用户停掉了，未完成的部分不算成功。\n"
+            "之前写出的文件还在原地，但不完整，不能当正式结果用；"
+            "想继续就重新点开始跑一遍。" % label)
+
+
+def _register_proc(proc):
+    with _current_proc_lock:
+        global _current_proc
+        _current_proc = proc
+
+
+def _unregister_proc(proc):
+    with _current_proc_lock:
+        global _current_proc
+        if _current_proc is proc:
+            _current_proc = None
+
+
+def _kill_current_proc():
+    """杀正在跑的长任务子进程：先 terminate，等 3 秒，不死再 kill。"""
+    with _current_proc_lock:
+        proc = _current_proc
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+        except Exception:
+            pass
+
+
+def _run_interruptible(cmd, timeout=3600, label="任务"):
+    """跑一个 ffmpeg 之类的长命令，能被停止打断。
+    以前 subprocess.run 一跑就是几十分钟，停按钮按了也没用。
+    返回 CompletedProcess；被停时抛 TASK_STOPPED。"""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    _register_proc(proc)
+    try:
+        import time
+        waited = 0.0
+        while True:
+            try:
+                out, err = proc.communicate(timeout=0.2)
+                return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+            except subprocess.TimeoutExpired:
+                waited += 0.2
+                if _stop_requested():
+                    _kill_current_proc()
+                    raise BridgeError(
+                        "TASK_STOPPED",
+                        "已停止：%s被用户停掉了，未完成的部分不算成功。" % label)
+                if waited >= timeout:
+                    _kill_current_proc()
+                    raise BridgeError(
+                        "RUNNER_FAILED",
+                        "%s跑了 %d 秒还没完，已停掉。" % (label, timeout))
+    finally:
+        _unregister_proc(proc)
+
+
+# ---- 按窗口分的错误日志（CC 2026-12-10 决定）----
+# 每个窗口一个文件：logs/<窗口>.log，只记出错的（error/失败），
+# 成功的 info 不记。桥和 runner 的错按调它的窗口归类：
+# 界面发请求时带 params["window"]（如“抠像”），桥按它分文件。
+# C++ 界面也往同一个文件里记自己那边的本地校验错，格式一样。
+LOG_DIR = os.path.join(APP_DIR, "logs")
+_WINDOW_FILE_SAFE = set('/\\:*?"<>|')
+
+
+def _log_error(window, method, code, message):
+    """记一条出错日志。window 为空时归到“桥”下面。"""
+    name = (window or "桥").strip() or "桥"
+    name = "".join(c if c not in _WINDOW_FILE_SAFE else "_" for c in name)
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        import datetime
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        flat = "；".join(str(message).splitlines()).strip()
+        line = ("[%s] [%s] [%s] 错码=%s | 原因=%s\n"
+                % (ts, name, method, code, flat))
+        with open(os.path.join(LOG_DIR, name + ".log"), "a",
+                  encoding="utf-8") as f:
+            f.write(line)
+    except OSError:
+        pass  # 日志写不进去不能把正事也拦下来
+
+
+def _log_error_lines(window):
+    name = (window or "桥").strip() or "桥"
+    name = "".join(c if c not in _WINDOW_FILE_SAFE else "_" for c in name)
+    path = os.path.join(LOG_DIR, name + ".log")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return [ln.rstrip("\n") for ln in f if ln.strip()]
+    except OSError:
+        return []
+
 
 def _kill_current_runner():
     """桥退出/被杀时，把正在跑的 runner 也杀掉：以前只杀桥进程，
@@ -229,6 +379,7 @@ def _kill_current_runner():
                 proc.wait(timeout=5)
         except Exception:
             pass
+    _kill_current_proc()
 
 
 def _on_signal(signum, frame):  # noqa: ARG001
@@ -288,6 +439,7 @@ def run_runner(module, payload):
         [sys.executable, runner],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True)
+    _register_proc(proc)
     try:
         with open(pid_file, "w") as pf:
             pf.write(str(proc.pid))
@@ -341,15 +493,41 @@ def run_runner(module, payload):
         t_out.start()
         t_err.start()
         try:
-            proc.wait(timeout=3600)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            raise BridgeError("RUNNER_FAILED",
-                              "模块 %s 跑了 1 小时还没完，已停掉。\n"
-                              "换个小一点的 max-size 或切短一点再试。" % module)
+            # 轮询等 runner：一次只等 0.2 秒，中间看停止标志。
+            # 以前 proc.wait(timeout=3600) 一等就是 1 小时，停按钮
+            # 按了也得等它自己跑完，根本停不了。
+            import time
+            waited = 0.0
+            while True:
+                try:
+                    proc.wait(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    waited += 0.2
+                    if _stop_requested():
+                        _kill_current_proc()
+                        _set_partial(runner=module, stopped=True)
+                        raise BridgeError(
+                            "TASK_STOPPED",
+                            "已停止：%s被用户停掉了。\n"
+                            "runner 进程已杀掉，之前写出的文件还在输出目录里，"
+                            "但不完整，不能当正式结果用；想继续就重新点开始。"
+                            % module)
+                    if waited >= 3600:
+                        proc.kill()
+                        raise BridgeError("RUNNER_FAILED",
+                                          "模块 %s 跑了 1 小时还没完，已停掉。\n"
+                                          "换个小一点的 max-size 或切短一点再试。" % module)
+        except BridgeError:
+            # 停止时 drain 线程还在读已死的管道：先等它们收尾，
+            # 再把 TASK_STOPPED 原样抛上去，别被 finally 盖掉。
+            t_out.join(timeout=5)
+            t_err.join(timeout=5)
+            raise
         t_out.join(timeout=5)
         t_err.join(timeout=5)
     finally:
+        _unregister_proc(proc)
         with _current_runner_lock:
             if _current_runner is proc:
                 _current_runner = None
@@ -621,6 +799,7 @@ def _extract_frames(path, info, start_frame=0, end_frame=-1, proxy="none"):
     except OSError:
         pass
     os.close(fd)
+    _set_partial(video=path, frame_dir=frame_dir)
     try:
         return _extract_frames_inner(path, info, frame_dir, start_frame,
                                      end_frame, proxy)
@@ -683,9 +862,16 @@ def _extract_frames_inner(path, info, frame_dir, start_frame=0, end_frame=-1,
             if count:
                 cmd += ["-frames:v", str(count)]
             cmd += [pattern]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
-            if proc.returncode != 0:
-                err = proc.stderr.strip()[-500:]
+            _check_stop("解帧")
+            try:
+                proc = _run_interruptible(cmd, timeout=3600, label="解帧")
+            except BridgeError:
+                raise
+            except FileNotFoundError:
+                use_ffmpeg = False
+                proc = None
+            if proc is not None and proc.returncode != 0:
+                err = (proc.stderr or "").strip()[-500:]
                 hint = ""
                 if len(path) > 200:
                     hint = ("\n路径特别长（%d 个字符）也可能导致这个问题："
@@ -713,6 +899,7 @@ def _extract_frames_inner(path, info, frame_dir, start_frame=0, end_frame=-1,
             cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
         idx = 0
         while count is None or idx < count:
+            _check_stop("解帧")
             ok, frame = cap.read()
             if not ok:
                 break
@@ -761,6 +948,7 @@ def do_sam2_track(params):
             % (frame_idx, len(_frames), len(_frames) - 1))
     require_module("sam2")
     model, path = require_model(model_id)
+    _set_partial(frame_dir=frame_dir, out_dir=params.get("out_dir", ""))
     payload = dict(params)
     payload["model_path"] = path
     payload["config"] = params.get("config", "")
@@ -785,6 +973,7 @@ def do_sam2_track(params):
                 log("mask 是 %s，原片是 %dx%d，放大回原片尺寸"
                     % (first.size, target_w, target_h))
                 for mask_path in result["masks"]:
+                    _check_stop("跟踪")
                     img = Image.open(mask_path)
                     if img.size != (target_w, target_h):
                         img.resize((target_w, target_h),
@@ -834,15 +1023,20 @@ def _synth_matte_input_video(frame_dir, video, fps):
         # R14-3：yuv420p 要求宽高都是偶数，1919x1079 这种奇数边
         # 会直接报错；改 yuv444p（无色度抽样，奇数边也能编，画质
         # 还更好），反正是临时文件，大一点没关系。
-        proc = subprocess.run(
+        _check_stop("拼临时视频")
+        proc = _run_interruptible(
             ["ffmpeg", "-y", "-v", "error", "-framerate", str(fps_f),
              "-i", pattern, "-c:v", "libx264", "-crf", "16",
              "-pix_fmt", "yuv444p", tmp],
-            capture_output=True, text=True, timeout=600)
+            timeout=600, label="拼临时视频")
         if proc.returncode == 0 and os.path.isfile(tmp):
             log("抠像输入是截取段：已用解出的帧拼临时视频 %s" % tmp)
             return tmp
-        ffmpeg_err = proc.stderr.strip()[-500:]
+        ffmpeg_err = (proc.stderr or "").strip()[-500:]
+    except BridgeError:
+        # 停止要原样抛上去，别被下面当成“没 ffmpeg”走 OpenCV 兜底
+        # 继续拼——用户都点了停止了，兜底也是白拼。
+        raise
     except FileNotFoundError:
         ffmpeg_err = "没找到 ffmpeg"
     # 没有 ffmpeg：OpenCV 兜底写一段 mp4v 编码的临时视频。
@@ -859,6 +1053,7 @@ def _synth_matte_input_video(frame_dir, video, fps):
             raise BridgeError("VIDEO_EXTRACT_FAILED",
                               "写不出临时视频：%s" % tmp)
         for i, f in enumerate(frames):
+            _check_stop("拼临时视频")
             img = cv2.imread(f)
             if img is None:
                 # 读不出的帧不能悄悄跳过——少一帧后面全错位一帧，
@@ -924,6 +1119,7 @@ def do_matanyone2_matte(params):
     # sam2Track 里放大回原片尺寸，这里再拦一道，别让错配溜过去。
     # 截取段时用拼出来的临时视频比（它的第 0 帧就是截取段第 0 帧）。
     _check_mask_video_size(video, params.get("mask", ""))
+    _set_partial(video=video, out_dir=params.get("out_dir", ""))
     payload = dict(params)
     payload["video"] = video
     payload["model_path"] = path
@@ -973,6 +1169,7 @@ def do_vitmatte_refine(params):
     _as_int(params, "shrink_expand", 0, -64, 64, "收缩/扩张")
     require_module("vitmatte")
     model, path = require_model(model_id)
+    _set_partial(out_dir=params.get("out_dir", ""))
     payload = dict(params)
     payload["model_path"] = path
     return run_runner("vitmatte", payload)
@@ -1014,6 +1211,9 @@ def do_apply_refined(params):
     refined_by_no = {_frame_no(p): p for p in refined_files}
     merged = []
     for src in matte_files:
+        _check_stop("应用到导出")
+        _set_partial(merged=len(merged), total=len(matte_files),
+                     merged_dir=merged_dir)
         no = _frame_no(src)
         dst = os.path.join(merged_dir, "alpha_%04d.png" % no if no >= 0
                            else os.path.basename(src))
@@ -1108,6 +1308,7 @@ def do_export(params):
                           "导出没有输入：先在抠像页跑出前景 + alpha 序列再导出。")
     fmt, out_dir, prefix, fps, dwa, bit_depth, compression = \
         _validate_export_params(params)
+    _set_partial(out_dir=out_dir, format=fmt, prefix=prefix)
     # 前景/alpha 勾选：只对 PNG 序列有意义（能单导一边）；
     # EXR 是前景+alpha 合成的一个文件、ProRes 必须两路都有，缺一边就报错。
     export_fg = params.get("export_fg", True)
@@ -1127,6 +1328,28 @@ def do_export(params):
             % ("EXR" if fmt == "exr_sequence" else "ProRes 4444",
                "EXR" if fmt == "exr_sequence" else "ProRes 4444"))
     os.makedirs(out_dir, exist_ok=True)
+    # 停止标志：导出在工作线程里跑，stopTask 置位后各写出函数逐帧查它。
+    with _task_lock:
+        _task = _current_task
+        stop_event = _task["stop_event"] if _task is not None else None
+    try:
+        return _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
+                                bit_depth, compression, export_fg,
+                                export_alpha, stop_event)
+    except exporters.ExportStopped as e:
+        # 半截序列留在原地，但回 TASK_STOPPED，别当完成。
+        raise BridgeError(
+            "TASK_STOPPED",
+            "已停止：导出被用户停掉了，已写出 %d 帧（不完整），"
+            "在 %s 里，不能当正式结果用；想继续就重新点导出。"
+            % (e.written, out_dir))
+
+
+def _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
+                     bit_depth, compression, export_fg, export_alpha,
+                     stop_event):
+    fg_pattern = params.get("fg_pattern", "")
+    alpha_pattern = params.get("alpha_pattern", "")
     if fmt == "prores4444":
         out_path = os.path.join(out_dir, prefix + "_prores4444.mov")
         fg_files = _expand_pattern(fg_pattern)
@@ -1134,7 +1357,8 @@ def do_export(params):
         # 以前 ProRes 只查“文件存在”，不查两路帧数一样：帧数不一样时
         # ffmpeg 的 alphamerge 会静默按短的那路截断/错位，出坏片。
         _check_sequences(fg_files, al_files, fg_pattern, alpha_pattern)
-        exporters.export_prores4444(fg_pattern, alpha_pattern, out_path, fps=fps)
+        exporters.export_prores4444(fg_pattern, alpha_pattern, out_path,
+                                    fps=fps, stop_event=stop_event)
         result = {"files": [out_path], "frames": len(fg_files),
                   "out_path": out_path}
     elif fmt == "png_sequence":
@@ -1154,7 +1378,8 @@ def do_export(params):
         which = ("both" if export_fg and export_alpha
                  else "fg" if export_fg else "alpha")
         written = exporters.write_png_sequence(
-            fg_files, al_files, out_dir, prefix, which=which)
+            fg_files, al_files, out_dir, prefix, which=which,
+            stop_event=stop_event)
         files = []
         for pair in written:
             files.extend([p for p in pair if p])
@@ -1165,7 +1390,8 @@ def do_export(params):
         _check_sequences(fg_files, al_files, fg_pattern, alpha_pattern)
         written = exporters.write_exr_sequence(
             fg_files, al_files, out_dir, prefix,
-            bit_depth=bit_depth, compression=compression, dwa_quality=dwa)
+            bit_depth=bit_depth, compression=compression, dwa_quality=dwa,
+            stop_event=stop_event)
         result = {"files": written, "frames": len(written), "out_path": out_dir}
     # MP4 预览（导出页勾选时才出）：黑底合成，只看效果，不当正式输出。
     preview_mp4 = params.get("preview_mp4", False)
@@ -1174,7 +1400,8 @@ def do_export(params):
     if preview_mp4:
         preview_path = os.path.join(out_dir, prefix + "_preview.mp4")
         exporters.export_mp4_preview(
-            fg_pattern, alpha_pattern, preview_path, fps=fps)
+            fg_pattern, alpha_pattern, preview_path, fps=fps,
+            stop_event=stop_event)
         result["preview_mp4"] = preview_path
         result["files"] = result["files"] + [preview_path]
     return result
@@ -1268,6 +1495,100 @@ def do_cancel_download(params):
     return {"model_id": params.get("model_id"), "status": task.status if task else "idle"}
 
 
+def do_stop_task(params):
+    """停掉当前正在跑的长任务（stopTask）。
+    界面上的“停止”按钮调它。流程：置停止标志 → 杀 runner/ffmpeg
+    子进程 → 等工作线程收尾（最多 10 秒）。
+    - 没任务在跑：不算错，回 stopped:false + state:idle，界面直接提示。
+    - 任务已经跑完了：回 state:finished，不用停。
+    - 10 秒还没停下来：回 stopped:false + state:stopping，别假装停了；
+      界面收到这个也要解开导航（见 C++ 侧的 failsafe），任务自己跑完
+      之后回包会被客户端丢掉（m_timedOutId）。
+    下载不在这里停：下载是后台线程，有自己的 cancelDownload。"""
+    with _task_lock:
+        task = _current_task
+    if task is None:
+        return {"stopped": False, "state": "idle", "task": None,
+                "message": "当前没有正在跑的任务，不用停。"}
+    if task["finished"].is_set():
+        return {"stopped": False, "state": "finished",
+                "task": task["method"],
+                "message": "任务已经跑完了，不用停。"}
+    task["stop_event"].set()
+    _kill_current_proc()
+    task["thread"].join(timeout=10)
+    partial = dict(task["partial"])
+    if task["thread"].is_alive():
+        return {"stopped": False, "state": "stopping",
+                "task": task["method"], "partial": partial,
+                "message": "已发停止信号，但任务 10 秒内还没停下来："
+                "runner 可能正在写一个大文件。导航已解开，任务跑完"
+                "之后不用管它；半成品在 %s 里，不完整，别当正式结果用。"
+                % (partial.get("out_dir") or partial.get("frame_dir")
+                   or "输出目录")}
+    out = partial.get("out_dir") or partial.get("frame_dir") or ""
+    msg = "已停止：%s没跑完。" % task["method"]
+    if out:
+        msg += "之前写出的文件还在 %s 里，但不完整，不能当正式结果用；" % out
+    msg += "想继续就重新点开始跑一遍。"
+    return {"stopped": True, "state": "stopped", "task": task["method"],
+            "partial": partial, "message": msg}
+
+
+def do_get_error_log(params):
+    """读某个窗口的出错日志（给界面导出用，也给测试用）。
+    只回这个窗口的、出错的那些行，不回别的窗口、不回 info。
+    文件在但读不出来（被别的程序占住了）时回 unreadable:true，
+    别回 count:0 让人以为没出过错——C++ 侧同理。"""
+    window = params.get("window", "")
+    lines = _log_error_lines(window)
+    name = (window or "桥").strip() or "桥"
+    name = "".join(c if c not in _WINDOW_FILE_SAFE else "_" for c in name)
+    unreadable = (not lines and
+                  os.path.isfile(os.path.join(LOG_DIR, name + ".log")))
+    return {"window": window or "桥", "lines": lines, "count": len(lines),
+            "unreadable": unreadable}
+
+
+def _run_task(req_id, method, fn, params, task):
+    """长任务的工作线程：跑完/失败/被停都回包，然后清掉 _current_task。
+    主循环继续读 stdin，stopTask 才能在任务跑着的时候进来。"""
+    global _current_task
+    try:
+        result = fn(params)
+        _emit({"id": req_id, "ok": True, "result": result})
+    except BridgeError as e:
+        _log_error(params.get("window"), method, e.code, e.message)
+        payload = {"code": e.code, "message": e.message}
+        if e.code == "TASK_STOPPED":
+            payload["partial"] = dict(task["partial"])
+        _emit({"id": req_id, "ok": False, "error": payload})
+    except OSError as e:
+        if e.errno == errno.ENOSPC:
+            _log_error(params.get("window"), method, "DISK_FULL", str(e))
+            _emit({"id": req_id, "ok": False, "error": {
+                "code": "DISK_FULL",
+                "message": "磁盘满了，写不进去了：%s\n"
+                "腾点地方再试（解帧、导出都要几百 MB 到几 GB）。" % e}})
+        else:
+            log("method %s failed: %r" % (method, e))
+            _log_error(params.get("window"), method, "INTERNAL_ERROR", str(e))
+            _emit({"id": req_id, "ok": False, "error": {
+                "code": "INTERNAL_ERROR",
+                "message": "内部错误：%s（看桥日志）" % e}})
+    except Exception as e:  # noqa: BLE001 - 桥不能因为一个请求崩掉
+        log("method %s failed: %r" % (method, e))
+        _log_error(params.get("window"), method, "INTERNAL_ERROR", str(e))
+        _emit({"id": req_id, "ok": False, "error": {
+            "code": "INTERNAL_ERROR",
+            "message": "内部错误：%s（看桥日志）" % e}})
+    finally:
+        task["finished"].set()
+        with _task_lock:
+            if _current_task is task:
+                _current_task = None
+
+
 METHODS = {
     "ping": do_ping,
     "listModules": do_list_modules,
@@ -1284,10 +1605,15 @@ METHODS = {
     "getDownloadStatus": do_get_download_status,
     "pauseDownload": do_pause_download,
     "cancelDownload": do_cancel_download,
+    "stopTask": do_stop_task,
+    "getErrorLog": do_get_error_log,
 }
 
 
 def main():
+    # 给 _current_task 赋值会让它变成 main() 的局部变量（不加 global
+    # 会在读的那一行报 UnboundLocalError，桥一接长任务就崩）。
+    global _current_task
     log("MatteBox bridge %s started, app_dir=%s" % (VERSION, APP_DIR))
     for line in sys.stdin:
         line = line.strip()
@@ -1308,10 +1634,34 @@ def main():
                 "code": "METHOD_UNKNOWN",
                 "message": "桥没有这个方法：%s（Phase 1 未接通）" % method}})
             continue
+        if method in LONG_METHODS:
+            # 长任务放工作线程跑，主循环继续读 stdin，stopTask 才能进来。
+            # 以前长任务直接在主循环里跑，stop 请求排在 stdin 里要等
+            # 任务自己跑完（最长 1 小时）才轮到，停止按钮等于摆设。
+            with _task_lock:
+                cur = _current_task
+                if cur is not None and not cur["finished"].is_set():
+                    _emit({"id": req_id, "ok": False, "error": {
+                        "code": "TASK_ALREADY_RUNNING",
+                        "message": "已经有一个任务在跑（%s），等它跑完"
+                        "或者点“停止”再开始。" % cur["method"]}})
+                    continue
+            task = {"id": req_id, "method": method, "thread": None,
+                    "stop_event": threading.Event(),
+                    "finished": threading.Event(), "partial": {}}
+            thread = threading.Thread(
+                target=_run_task, args=(req_id, method, fn, params, task),
+                daemon=True)
+            task["thread"] = thread
+            with _task_lock:
+                _current_task = task
+            thread.start()
+            continue
         try:
             result = fn(params)
             _emit({"id": req_id, "ok": True, "result": result})
         except BridgeError as e:
+            _log_error(params.get("window"), method, e.code, e.message)
             _emit({"id": req_id, "ok": False,
                    "error": {"code": e.code, "message": e.message}})
         except OSError as e:
@@ -1319,6 +1669,7 @@ def main():
             # INTERNAL_ERROR。导出、解帧、下载校验都可能在这里炸，
             # 一个地方拦，全都讲清楚。
             if e.errno == errno.ENOSPC:
+                _log_error(params.get("window"), method, "DISK_FULL", str(e))
                 _emit({"id": req_id, "ok": False, "error": {
                     "code": "DISK_FULL",
                     "message": "磁盘满了，写不进去了：%s\n"
@@ -1326,11 +1677,14 @@ def main():
                     % e}})
             else:
                 log("method %s failed: %r" % (method, e))
+                _log_error(params.get("window"), method,
+                           "INTERNAL_ERROR", str(e))
                 _emit({"id": req_id, "ok": False, "error": {
                     "code": "INTERNAL_ERROR",
                     "message": "内部错误：%s（看桥日志）" % e}})
         except Exception as e:  # noqa: BLE001 - 桥不能因为一个请求崩掉
             log("method %s failed: %r" % (method, e))
+            _log_error(params.get("window"), method, "INTERNAL_ERROR", str(e))
             _emit({"id": req_id, "ok": False, "error": {
                 "code": "INTERNAL_ERROR",
                 "message": "内部错误：%s（看桥日志）" % e}})

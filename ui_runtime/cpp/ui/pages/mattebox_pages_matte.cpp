@@ -5,9 +5,11 @@
 #include "mattebox_pages.h"
 
 #include "../../runtime/mattebox_bridge_client.h"
+#include "../../runtime/mattebox_error_log.h"
 #include "../../runtime/runtime_paths.h"
 #include "../controls/action_button.h"
 #include "../controls/markdown_view.h"
+#include "mattebox_task_bar.h"
 
 #include <QAction>
 #include <QCheckBox>
@@ -170,11 +172,11 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     auto *toolbar = new QHBoxLayout();
     m_matteButton = makeButton2(nullptr, tr("开始抠像（Ctrl+R）"),
                                 tr("用第一帧 mask 跑 MatAnyone 2，全片出软 alpha。"), true, this);
-    m_cancelButton = makeButton2(nullptr, tr("取消"),
-                                 tr("Phase 2 接通：取消正在跑的抠像。现在还不能取消，跑完再改参数重跑。"),
-                                 false, this);
     toolbar->addWidget(m_matteButton);
-    toolbar->addWidget(m_cancelButton);
+    // 停止 + 导出日志：以前这里是置灰的“取消”按钮（Phase 2 占位），
+    // CC 2026-12-10 决定加真实停止按钮，由 MatteTaskBar 接替。
+    toolbar->addWidget(new MatteTaskBar(m_bridge, QStringLiteral("matte"),
+                                        m_statusLabel, this));
     toolbar->addStretch();
 
     layout->addLayout(labeledRow2(tr("预设"), m_presetCombo,
@@ -394,10 +396,14 @@ void MattePage::onMatteClicked() {
     }
     if (m_project->videoPath.isEmpty() || m_project->maskPath.isEmpty()) {
         m_statusLabel->setText(tr("先在粗选页跟踪出第一帧 mask，再来抠像"));
+        MatteBoxErrorLog::record(QStringLiteral("matte"), tr("开始抠像"),
+                                 QStringLiteral("NO_MASK"),
+                                 tr("先在粗选页跟踪出第一帧 mask，再来抠像。"));
         return;
     }
     saveParams();
     QJsonObject params;
+    params[QStringLiteral("window")] = QStringLiteral("抠像");
     params[QStringLiteral("video")] = m_project->videoPath;
     params[QStringLiteral("mask")] = m_project->maskPath;
     // R13-2：导入截了范围时，桥要用帧文件夹拼一段临时视频喂抠像
@@ -444,11 +450,17 @@ void MattePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &payl
             // 别让界面上还留着上次硬编码套出来的旧值。
             onPresetChanged(m_presetCombo->currentIndex());
         } else {
+            MatteBoxErrorLog::recordError(QStringLiteral("matte"),
+                                         tr("读预设"), payload);
             m_statusLabel->setText(tr("预设没读到：%1").arg(bridgeErrorText2(payload)));
         }
         return;
     }
     if (m_pendingAction == QStringLiteral("loadModels")) {
+        if (!ok) {
+            MatteBoxErrorLog::recordError(QStringLiteral("matte"),
+                                         tr("读模型列表"), payload);
+        }
         if (ok) {
             const QJsonArray models = payload.value(QStringLiteral("models")).toArray();
             const QString saved = settingsValue2("mattebox/matte/model",
@@ -484,6 +496,15 @@ void MattePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &payl
         return;
     }
     if (!ok) {
+        if (payload.value(QStringLiteral("code")).toString() ==
+            QStringLiteral("TASK_STOPPED")) {
+            // 用户点的停止：不算失败，半成品信息在桥回的消息里。
+            m_outputView->setMarkdownText(bridgeErrorText2(payload));
+            m_statusLabel->setText(tr("已停止：抠像没跑完，半成品不完整"));
+            return;
+        }
+        MatteBoxErrorLog::recordError(QStringLiteral("matte"),
+                                      tr("开始抠像"), payload);
         m_outputView->setMarkdownText(bridgeErrorText2(payload));
         m_statusLabel->setText(tr("抠像失败"));
         return;
@@ -540,6 +561,8 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_shrinkExpand->setRange(-5, 5);
     m_shrinkExpand->setToolTip(tr("收缩/扩张：负数往里缩，正数往外扩。默认 0。范围 -5 到 +5。"));
 
+    // 状态 label 要先建：任务栏（停止 + 导出日志）要往它上面写字。
+    m_statusLabel = new QLabel(tr("就绪：只修有问题的关键帧"), this);
     auto *toolbar = new QHBoxLayout();
     m_refineButton = makeButton2(nullptr, tr("对这帧精修"),
                                  tr("用 ViTMatte 精修选中的关键帧。"), true, this);
@@ -556,8 +579,9 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     toolbar->addWidget(m_undoButton);
     toolbar->addWidget(m_resetButton);
     toolbar->addWidget(m_applyButton);
+    toolbar->addWidget(new MatteTaskBar(m_bridge, QStringLiteral("refine"),
+                                        m_statusLabel, this));
     toolbar->addStretch();
-    m_statusLabel = new QLabel(tr("就绪：只修有问题的关键帧"), this);
 
     layout->addLayout(labeledRow2(tr("关键帧"), m_frameSpin,
                                   tr("关键帧：第几帧有问题就修第几帧，不要全片跑。")));
@@ -675,12 +699,19 @@ void RefinePage::onRefineClicked() {
     }
     if (m_project->frameDir.isEmpty() || m_project->maskPath.isEmpty()) {
         m_statusLabel->setText(tr("先跑完粗选跟踪，再来修有问题的帧"));
+        MatteBoxErrorLog::record(QStringLiteral("refine"), tr("对这帧精修"),
+                                 QStringLiteral("NO_MASK"),
+                                 tr("先跑完粗选跟踪，再来修有问题的帧。"));
         return;
     }
     const int frame = m_frameSpin->value();
     if (frame < 0 || (m_project->frames > 0 && frame >= m_project->frames)) {
         m_statusLabel->setText(tr("关键帧号超出范围：这段片子共 %1 帧")
                                    .arg(m_project->frames));
+        MatteBoxErrorLog::record(QStringLiteral("refine"), tr("对这帧精修"),
+                                 QStringLiteral("FRAME_OUT_OF_RANGE"),
+                                 tr("关键帧号 %1 超出范围：这段片子共 %2 帧。")
+                                     .arg(frame).arg(m_project->frames));
         return;
     }
     saveParams();
@@ -693,11 +724,18 @@ void RefinePage::onRefineClicked() {
                              .filePath(QStringLiteral("mask_%04d.png").arg(frame));
     if (!QFile::exists(image)) {
         m_statusLabel->setText(tr("找不到第 %1 帧的图片：%2").arg(frame).arg(image));
+        MatteBoxErrorLog::record(QStringLiteral("refine"), tr("对这帧精修"),
+                                 QStringLiteral("NO_FRAME_IMAGE"),
+                                 tr("找不到第 %1 帧的图片：%2").arg(frame).arg(image));
         return;
     }
     if (!QFile::exists(mask)) {
         m_statusLabel->setText(tr("找不到第 %1 帧的粗 mask：%2，先在粗选页跟踪")
                                    .arg(frame).arg(mask));
+        MatteBoxErrorLog::record(QStringLiteral("refine"), tr("对这帧精修"),
+                                 QStringLiteral("NO_MASK"),
+                                 tr("找不到第 %1 帧的粗 mask：%2，先在粗选页跟踪。")
+                                     .arg(frame).arg(mask));
         return;
     }
     const QString out = QDir(QDir(m_project->outDir).filePath(QStringLiteral("refined")))
@@ -716,6 +754,7 @@ void RefinePage::onRefineClicked() {
         }
     }
     QJsonObject params;
+    params[QStringLiteral("window")] = QStringLiteral("精修");
     params[QStringLiteral("model")] = m_modelCombo->currentData().toString();
     params[QStringLiteral("image")] = image;
     params[QStringLiteral("mask")] = mask;
@@ -799,9 +838,13 @@ void RefinePage::onApplyRefinedClicked() {
     }
     if (m_project->alphaPattern.isEmpty()) {
         m_statusLabel->setText(tr("先跑完抠像，再应用精修结果"));
+        MatteBoxErrorLog::record(QStringLiteral("refine"), tr("应用到导出"),
+                                 QStringLiteral("NO_ALPHA"),
+                                 tr("先跑完抠像，再应用精修结果。"));
         return;
     }
     QJsonObject params;
+    params[QStringLiteral("window")] = QStringLiteral("精修");
     params[QStringLiteral("alpha_pattern")] = m_project->alphaPattern;
     params[QStringLiteral("refined_dir")] =
         QDir(m_project->outDir).filePath(QStringLiteral("refined"));
@@ -826,6 +869,10 @@ void RefinePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
     m_pendingRequest = -1;
     setBusy(false);
     if (m_pendingAction == QStringLiteral("loadModels")) {
+        if (!ok) {
+            MatteBoxErrorLog::recordError(QStringLiteral("refine"),
+                                         tr("读模型列表"), payload);
+        }
         if (ok) {
             const QJsonArray models = payload.value(QStringLiteral("models")).toArray();
             const QString saved = settingsValue2("mattebox/refine/model",
@@ -856,6 +903,13 @@ void RefinePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
     }
     if (m_pendingAction == QStringLiteral("applyRefined")) {
         if (!ok) {
+            if (payload.value(QStringLiteral("code")).toString() ==
+                QStringLiteral("TASK_STOPPED")) {
+                m_statusLabel->setText(tr("已停止：应用精修没跑完"));
+                return;
+            }
+            MatteBoxErrorLog::recordError(QStringLiteral("refine"),
+                                         tr("应用到导出"), payload);
             m_statusLabel->setText(tr("应用精修失败：") + bridgeErrorText2(payload));
             return;
         }
@@ -868,6 +922,13 @@ void RefinePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
         return;
     }
     if (!ok) {
+        if (payload.value(QStringLiteral("code")).toString() ==
+            QStringLiteral("TASK_STOPPED")) {
+            m_statusLabel->setText(tr("已停止：精修没跑完，半成品不完整"));
+            return;
+        }
+        MatteBoxErrorLog::recordError(QStringLiteral("refine"),
+                                      tr("对这帧精修"), payload);
         m_statusLabel->setText(tr("精修失败：") + bridgeErrorText2(payload));
         return;
     }
@@ -933,6 +994,8 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                                      tr("在文件管理器里打开输出目录。"), true, this);
     toolbar->addWidget(m_exportButton);
     toolbar->addWidget(m_openFolderButton);
+    toolbar->addWidget(new MatteTaskBar(m_bridge, QStringLiteral("export"),
+                                        m_statusLabel, this));
     toolbar->addStretch();
 
     layout->addLayout(labeledRow2(tr("导出格式"), m_formatCombo,
@@ -1106,10 +1169,14 @@ void ExportPage::onExportClicked() {
     }
     if (m_project->fgPattern.isEmpty() || m_project->alphaPattern.isEmpty()) {
         m_statusLabel->setText(tr("先跑完抠像，再来导出"));
+        MatteBoxErrorLog::record(QStringLiteral("export"), tr("开始导出"),
+                                 QStringLiteral("NO_INPUT"),
+                                 tr("先跑完抠像，再来导出。"));
         return;
     }
     saveParams();
     QJsonObject params;
+    params[QStringLiteral("window")] = QStringLiteral("导出");
     params[QStringLiteral("format")] = m_formatCombo->currentData().toString();
     params[QStringLiteral("fg_pattern")] = m_project->fgPattern;
     params[QStringLiteral("alpha_pattern")] = m_project->alphaPattern;
@@ -1162,6 +1229,10 @@ void ExportPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
     m_pendingRequest = -1;
     setBusy(false);
     if (m_pendingAction == QStringLiteral("loadCompressions")) {
+        if (!ok) {
+            MatteBoxErrorLog::recordError(QStringLiteral("export"),
+                                         tr("读 EXR 压缩列表"), payload);
+        }
         if (ok) {
             const QJsonArray list = payload.value(QStringLiteral("compressions")).toArray();
             const QString saved = settingsValue2("mattebox/export/exr_compression",
@@ -1184,6 +1255,16 @@ void ExportPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
         return;
     }
     if (!ok) {
+        if (payload.value(QStringLiteral("code")).toString() ==
+            QStringLiteral("TASK_STOPPED")) {
+            // 用户点的停止：不算失败。ProRes/MP4 的半截文件已删，
+            // PNG/EXR 的半截序列留在输出目录，消息里写清了“不完整”。
+            m_outputView->setMarkdownText(bridgeErrorText2(payload));
+            m_statusLabel->setText(tr("已停止：导出没跑完，半成品不完整"));
+            return;
+        }
+        MatteBoxErrorLog::recordError(QStringLiteral("export"),
+                                      tr("开始导出"), payload);
         m_outputView->setMarkdownText(bridgeErrorText2(payload));
         m_statusLabel->setText(tr("导出失败"));
         return;

@@ -494,6 +494,18 @@
       "api": "ImageView",
       "category": 5,
       "use": "new ImageView"
+    },
+    {
+      "header": "mattebox_error_log.h",
+      "api": "MatteBoxErrorLog",
+      "carrier": "MatteboxBridgeClient",
+      "reason": "Per-window error logs (logs/<window>.log, errors only) shared by the 5 MatteBox pages, the model manager and the template demo; the bridge writes the same files. MatteBox-only, not a template control."
+    },
+    {
+      "header": "mattebox_task_bar.h",
+      "api": "MatteTaskBar",
+      "carrier": "MatteBox pages",
+      "reason": "Stop + export-log buttons shared by the 5 MatteBox pages so the stop/export logic is written once instead of copied five times. MatteBox-only, not a template control."
     }
   ]
 }

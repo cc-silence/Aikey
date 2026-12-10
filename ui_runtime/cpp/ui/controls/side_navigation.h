@@ -53,8 +53,8 @@ public:
   // 缺模块时 tooltip 里写的理由，如“粗选还没装：去模型管理下载 SAM2”。
   // 没设过理由时用默认文案。只在 unavailable 时显示。
   void setPageUnavailableTip(int page, const QString &tip);
-  // 任务进行中锁住左导航（CC 2026-12-10 决定：不做取消协议，
-  // 任务跑着不允许切页，等用户停了/任务跑完再解开）。
+  // 任务进行中锁住左导航（CC 2026-12-10 决定），任务跑着不允许切页，
+  // 等用户点了“停止”或任务跑完再解开。
   // 锁住时 6 个页按钮 + 左下角设置按钮全部禁用，tooltip 写
   // “任务进行中，跑完才能切页”；解开后恢复各自的可用状态。
   void setNavigationLocked(bool locked);

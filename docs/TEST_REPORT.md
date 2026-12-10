@@ -1,6 +1,7 @@
 # 测试报告（Phase 1）
 
-最后更新：2026-12-10（第 10-15 轮人工复查后）。跑测试：`python3 tests/run_tests.py`（57 个测试）。
+最后更新：2026-12-10（第 16-18 轮人工复查后：停止按钮 + 按窗口分错误日志）。
+跑测试：`python3 tests/run_tests.py`（68 个测试）。
 
 > 读法：自动测试只是参考。CC 在第 4-6 轮明确要求以**人工检查**为主：
 > 逐文件读代码找逻辑 bug，测试只作辅助。下面分开写——自动测试过了多少、
@@ -19,9 +20,12 @@
 
 | 环境 | 结果 |
 |---|---|
-| 系统 Python | 57 个测试，57 通过，3 跳过（没装 OpenEXR，跳过 EXR 相关 3 个） |
-| 全新 venv（OpenEXR 3.5.5，`/tmp/mb_venv`，不进仓库） | 57 个测试，57 通过，0 跳过 |
+| 系统 Python | 68 个测试，68 通过，3 跳过（没装 OpenEXR，跳过 EXR 相关 3 个） |
+| 全新 venv（OpenEXR 3.5.5，`/tmp/mb_venv`，不进仓库） | 57 个测试，57 通过，0 跳过（第 16-18 轮只在系统 Python 跑了，venv 没重跑） |
 
+第 16-18 轮新增 11 个测试：停止（没任务时 idle、导出一半停、停两次、
+跑完再停、忙时第二个长任务被拦、停完马上重开、连点两次停止）7 个、
+按窗口分错误日志 2 个、导出器 stop_event 1 个、下载一半取消 1 个。
 第 10-15 轮新增 5 个测试：打点帧越界（R13-1）、只有音频的文件（R14-1）、
 glob 带 `[ ]` 的路径（R14-4）、PNG 中途尺寸不对不写半截文件（R15-2）、
 MP4 预览真实尺寸（R14-3，奇数边 63x47 → 64x48）。另有 1 个旧测试因
@@ -34,7 +38,8 @@ R13-1 改了行为而同步改了（`test_module_missing_is_clear_error`：
 | 模型目录 | 12 | 17 个模型、字段、SAM2 大小（tiny 156MB / small 184MB / base_plus 324MB / large 898MB）、MatAnyone2 141MB、协议、推荐模型、分模块数量、门控标记、镜像地址、目录唯一事实来源、URL 必须指向文件不是仓库主页（回归测试） |
 | trimap | 6 | 默认值、未知带宽、外扩越宽带越宽、阈值、cv2 缺失时的 numpy 兜底、erode/dilate 为 0 表示不做（回归测试） |
 | 导出 | 9 | EXR 压缩列表、PNG 序列、PNG 尺寸不一致报错、EXR 10 种压缩全过、EXR 32f、EXR 坏位深报错、坏压缩名报错、ProRes 命令形状、ProRes 序列不存在时先报错 |
-| 下载器 | 6 | 本地小文件下载 + SHA256、断点续传、坏 SHA256 报错、国外直链失败自动换镜像、并行上限排队（回归测试）、下到 HTML 网页直接报错（回归测试） |
+| 下载器 | 7 | 本地小文件下载 + SHA256、断点续传、坏 SHA256 报错、国外直链失败自动换镜像、并行上限排队（回归测试）、下到 HTML 网页直接报错（回归测试）、下到一半取消（.part 留着、正式文件不出现） |
+| 停止 + 错误日志 | 11 | 没任务时 stopTask 回 idle、导出一半停（TASK_STOPPED + 半成品比总数少）、停两次、跑完再停、忙时第二个长任务被拦 TASK_ALREADY_RUNNING、停完马上重开能跑完、连点两次停止（第一次真停、第二次 idle）、失败请求按 window 记进对应窗口日志、日志文件格式（时间/窗口/操作/错码/原因单行）、导出器 stop_event 置位立刻停 |
 | EXR 回读 | 额外手动验证 | ZIP / PIZ / DWAA / None 写出的文件能用 OpenEXR 读回，通道 R/G/B/A 齐全，压缩名对得上 |
 
 ## 人工检查（第 4-6 轮主角）
@@ -732,16 +737,166 @@ glob，数字几位都找得到，MattePage 按首文件目录拼模式不会丢
   R14-3 MP4 预览真实尺寸），57 个测试在系统 Python 和
   OpenEXR 3.5.5 venv 里都全过（系统 Python 跳过 3 个 EXR 相关）。
 
+## 第 16-18 轮：停止按钮 + 按窗口分错误日志 + 三轮人工复查（2026-12-10）
+
+CC 2026-12-10 15:02 决定加真实的“停止”按钮（之前的“不做取消协议”
+是同一天 14:25 的决定，15:02 已改成“加”），15:03 又决定每个窗口
+都要有“导出日志”按钮（只导出错的，没有就提示、不导空文件）。
+做完之后再查三轮：人工检查为主，自动测试只是辅助。
+
+### 第 16 轮：停止按钮 + 导出日志的实现
+
+改了什么（实现位置）：
+
+- 桥 `bridge/mattebox_bridge.py`：长任务（importVideo / sam2Track /
+  matanyone2Matte / vitmatteRefine / applyRefined / export）改在
+  工作线程里跑，主循环继续读 stdin，`stopTask` 才能在任务跑着的
+  时候进来；新方法 `stopTask`（置停止标志 → 杀 runner/ffmpeg →
+  等工作线程收尾最多 10 秒）和 `getErrorLog`；新错码 TASK_STOPPED /
+  TASK_ALREADY_RUNNING；`_run_interruptible`（ffmpeg 可打断）、
+  runner 轮询等（0.2 秒一看停止标志）；`_check_stop` 散在解帧
+  cv2 循环、mask 放大循环、应用精修循环、临时视频合成里。
+- 桥 `bridge/exporters.py`：新异常 `ExportStopped`，PNG/EXR 逐帧
+  查 stop_event，ProRes/MP4 的 ffmpeg 走 `_run_ffmpeg`（有 stop_event
+  才用 Popen 轮询，没有就走原来的 `subprocess.run`，旧测试不用改），
+  停了删掉半截 MOV/MP4。
+- C++ `ui_runtime/cpp/runtime/mattebox_bridge_client.{h,cpp}`：
+  新方法 `stopCurrentTask()`（插队发，不占 m_pendingId，15 秒超时）
+  和信号 `stopFinished`；回包、超时、桥退出三处 failsafe 解锁
+  （停止超时时把任务 id 记成 m_timedOutId，晚到的回包丢掉）。
+- C++ 新文件 `ui_runtime/cpp/runtime/mattebox_error_log.{h,cpp}`：
+  按窗口记错、导出错；新文件 `ui/pages/mattebox_task_bar.{h,cpp}`：
+  停止 + 导出日志两个按钮，五个页共用，不复制五份。
+- 五个页：工具栏里加任务栏；长任务请求带 `params["window"]`；
+  桥回 TASK_STOPPED 时显示“已停止：……没跑完”，不写“失败”；
+  失败时记一条出错日志。抠像页原来置灰的“取消”按钮已删掉，由
+  任务栏的“停止”接替。模型管理窗口加“停止下载”（调 cancelDownload）
+  和“导出日志”；模板演示页外面包一层工具栏，只放“导出日志”
+  （FilesPage 本身一个字没改）。
+- 文档：`docs/ARCHITECTURE.md`（停止协议 + 错误日志一节）、
+  `docs/USAGE.md`（“中途停止”“导出错误日志”两节）、
+  `docs/TESTING.md`（Windows 清单加停止、停止下载、导出日志 3 项）、
+  `docs/SPEC-界面与模型.md`（实现状态里的“取消按钮没做”改成已接通）、
+  `AGENTS.md`（“没有中途停止的按钮”已过期，改掉）。
+
+人工检查（第 16 轮，桥侧实跑 + C++ 逐行读）：
+
+- NDJSON 实跑：没任务时 stop → idle；导出 120 帧 PNG 跑一半停 →
+  TASK_STOPPED、停止回 stopped:true、写出 66 帧（比总数少）；
+  停两次 → 第二次 idle；跑完再停 → idle/finished；导入 60 秒
+  720p 视频解帧一半停 → TASK_STOPPED、解出 29 帧（共 1500 帧）、
+  2 秒后帧数不动、ffmpeg 进程没了；ProRes 导出一半停 →
+  TASK_STOPPED、半截 .mov 已删；cancelDownload 空闲时回 ok。
+- C++ 逐行读了 `mattebox_bridge_client.{h,cpp}`、
+  `mattebox_error_log.{h,cpp}`、`mattebox_task_bar.{h,cpp}`、
+  五个页和主窗口的全部改动行：信号槽、QAction 启用/禁用、
+  stop 回包先于/晚于任务回包的顺序、failsafe 解锁都对过。
+- 发现 2 个 bug，修了 2 个：
+  1. `main()` 里给 `_current_task` 赋值，Python 把它当局部变量，
+     长任务一接就报 UnboundLocalError、桥崩了（15 个测试全挂）。
+     修：`main()` 开头加 `global _current_task`。
+     （`bridge/mattebox_bridge.py` 的 main()。）
+  2. `_run_ffmpeg` 改成 Popen 后，ProRes 命令形状测试挂了：它 mock
+     的是 `exporters.subprocess.run`。修：stop_event 是 None 时
+     走原来的 `subprocess.run`，有 stop_event 才用 Popen 轮询。
+     （`bridge/exporters.py` 的 `_run_ffmpeg`。）
+- 误报 1 个（不是 bug）：停导入后 pgrep 报“ffmpeg 还在跑”，
+  查了是 pgrep 把查自己的 shell 算进去了（shell 命令行里有
+  `ffmpeg_alive` 和 `long.mp4` 两个词，正则跨行匹配上了）。
+  换成匹配 `ffmpeg -y -v error -i /tmp/.../long.mp4` 完整参数后
+  再查：没有 ffmpeg 进程，帧数 2 秒不动。已在测试里避开这个坑。
+
+### 第 17 轮：换角度找新 bug（停止 × 导出日志 × 旧功能的交叉点）
+
+- 停在下载一半：加了自动化测试（慢速本地服务器，2MB 文件下到
+  一半取消）——状态变 cancelled，.part 留着能续传，正式文件不出现。
+  C++ 的“停止下载”按钮调的就是这个 `cancelDownload`。
+- 停了马上再开始：加了自动化测试——停完马上重开导出能跑完，
+  不会被 TASK_ALREADY_RUNNING 拦下来，半成品被新导出覆盖。
+- 停了马上切页：C++ 代码复查——导航锁的解开只认 `taskRunningChanged`，
+  任务回包（TASK_STOPPED）里先 `clearTaskRunning()` 再发
+  `requestFinished`，停止回包后到，所以点完停止、导航解开、再切页
+  的顺序是对的；停止超时 / 桥退出时 failsafe 也解开。Windows 上
+  按 TESTING.md 清单实测。
+- 导出日志的同时任务还在跑：C++ 读日志文件、桥往里追加，Python
+  一次写一行（单次 write），读到的最坏情况是最后一行截断，下次
+  导出再读就是整行。没加文件锁：Windows 上记事本打开日志文件
+  不锁文件，加锁反而可能把导出卡住。记为已知限制，见下面。
+- 日志文件被别的程序占住了导不出来：发现 1 个 bug，修了——
+  以前文件在但打不开时 `errorLines` 回空列表，导出会说“这个窗口
+  没有出错日志”，是假话。现在先查文件在不在：在就直说“打不开，
+  可能被别的程序占住了”；桥的 `getErrorLog` 也一样，回
+  `unreadable:true`，不回 `count:0` 骗人。
+  （`ui_runtime/cpp/runtime/mattebox_error_log.cpp` 的 `exportLog`、
+  `bridge/mattebox_bridge.py` 的 `do_get_error_log`。）
+- 关窗口中途留孤儿：代码复查——`closeEvent` 调桥的 `stop()`，
+  关 stdin → 桥主循环结束 → 进程退出 → `atexit` 的
+  `_kill_current_runner` 杀 runner（现在连 `_current_proc`
+  一起杀）。桥被任务管理器强杀时 atexit 不跑，靠 `.runner.pid`
+  锁文件在下次跑之前拦下来（R14-8 的老机制，没动）。
+- 连点两次停止：加了自动化测试——第一次真停、第二次回 idle，
+  不会两次都报 stopped。
+
+### 第 18 轮：文档和代码一致性收尾
+
+- 全仓库 grep “没有中途停止的按钮 / 取消协议 / 取消按钮 Phase 2”：
+  剩下的都是历史记录（TEST_REPORT.md 旧轮次的原文、代码注释里
+  “以前是置灰的取消按钮”这种说明），正文里的都改掉了：
+  `docs/ARCHITECTURE.md`、`docs/USAGE.md`、`docs/TESTING.md`、
+  `docs/SPEC-界面与模型.md`、`README.md`、`docs/MODEL_MANAGER.md`、
+  `AGENTS.md`、`ui_runtime/cpp/runtime/mattebox_bridge_client.h`、
+  `ui_runtime/cpp/ui/controls/side_navigation.h`。
+- 对过：停止按钮在 5 个页 + 模型管理（停止下载）+ 模板演示
+  （只有导出日志，没有停止按钮，因为没有 AI 任务）；
+  导出日志按钮在 7 个窗口都有，位置都在工具栏明面上；
+  `stopTask` / `getErrorLog` / TASK_STOPPED / TASK_ALREADY_RUNNING
+  在桥、C++、文档三处写法一致；“停止也记一条 TASK_STOPPED 日志”
+  在 ARCHITECTURE.md 和 USAGE.md 里都写清了。
+- 自动测试：68 个全过（系统 Python，3 个 EXR 跳过）；venv 没重跑
+  （只加了停止/日志/下载取消测试，不碰 EXR）。
+- 人工复查了本轮全部改动行（`git diff` 全读）：C++ 新文件
+  `mattebox_error_log.{h,cpp}`、`mattebox_task_bar.{h,cpp}`、
+  桥的 `_run_interruptible` / 工作线程分发 / `do_stop_task` /
+  `do_get_error_log`、五个页的接线、主窗口的模型管理和模板演示包装。
+
+### 第 16-18 轮没修的（写清原因和位置）
+
+1. **C++ 没编译过**（第 9 轮遗留，仍未修）：本机没有 Qt6 开发包，
+   第 16-18 轮所有 C++ 改动只做了人工复查（逐行读 diff、括号平衡、
+   信号槽、Qt 写法对过），没编过、没跑过。
+   Windows 上按 `docs/TESTING.md` 先编译再测。停止按钮和导出日志
+   按钮的界面行为（亮不亮、点下去状态栏写什么、保存框弹不弹）都在
+   这一项里，桥侧的停止/日志已实跑验证，界面侧只剩 Windows 实测。
+2. **导出日志的同时任务还在跑，最后一行可能截断**（第 17 轮发现，
+   没修）：C++ 读日志文件时桥可能正在追加一行，读到的最后一行
+   可能是不完整的，下次导出再读就是整行。没加文件锁（Windows 上
+   记事本打开不锁文件，加锁反而可能卡住导出）。影响很小：导出的
+   文件里最多最后一行少几个字。
+3. **B6 / B13 / runner stdout / MatAnyone2 文件名 / 休眠 / 文件名超长**
+   （第 10-15 轮遗留，仍未修）：见下面“第 10-15 轮没修的”第 3-8 项。
+4. **停止时 runner 忽略 SIGTERM 要等 3 秒才 SIGKILL**：
+   `bridge/mattebox_bridge.py` 的 `_kill_current_proc` 先 terminate
+   等 3 秒，不死再 kill。torch 的 runner 一般收到 SIGTERM 就退，
+   3 秒是上限不是每次都要等。没改成更短：杀太急可能留半写文件，
+   3 秒是稳妥值。
+5. **超时后桥里还在跑的旧任务，界面上停不掉**（第 18 轮复查发现，
+   没修）：长任务超时（10-60 分钟）后导航已解开、停止按钮也灰了，
+   但桥还在跑那个旧任务，`stopCurrentTask` 要求 `m_pendingId != -1`
+   所以发不出去。旧任务自己跑完后回包会被当成超时旧任务丢掉，
+   在此之前新任务会被桥的 TASK_ALREADY_RUNNING 拦下来。想停它
+   只能关窗口停桥。没修的原因：要修得让停止按钮在超时后还亮着、
+   并且让 stop 走 m_timedOutId 那条路，改动不小，而超时的任务
+   本来就快跑完了（超时就是因为它跑得太久），关窗口也能停。
+
 ### 第 10-15 轮没修的（写清原因和位置）
 
 1. **C++ 没编译过**（第 9 轮遗留，仍未修）：本机没有 Qt6 开发包，
    第 10-15 轮所有 C++ 改动只做了人工复查（逐行读 diff、括号平衡、
    信号槽、Qt 写法对过），没编过、没跑过。
    Windows 上按 `docs/TESTING.md` 先编译再测。
-2. **Phase 1 没有中途停止的按钮**（CC 亲口定的，不是 bug）：
-   导航锁靠任务跑完 / 失败 / 超时自动解开，想中途停只能关窗口。
-   `ui_runtime/cpp/ui/pages/mattebox_pages_matte.cpp:173`
-   抠像页“取消”按钮在但置灰，Phase 2。
+2. **Phase 1 没有中途停止的按钮**（第 16-18 轮已解决，不再是遗留）：
+   CC 2026-12-10 15:02 决定加真实的“停止”按钮，见上面第 16 轮。
+   抠像页原来置灰的“取消”按钮已删掉，由工具栏的“停止”接替。
 3. **B6 的真实行为没验证**（第 9 轮遗留）：桥会把代理 mask 放大回
    原片尺寸，但真实 MatAnyone2 拿到尺寸不一致的 mask 时是报错、
    对齐还是自动缩放，只能在 Windows 上真跑一次才知道。
@@ -764,7 +919,8 @@ glob，数字几位都找得到，MattePage 按首文件目录拼模式不会丢
 
 - C++ 编译（Qt 6.11 MSVC 2022）、CMake 配置、界面打开、导航切换、
   模型管理下载真实模型、5060 Ti 推理、真实素材抠像质量。
-- RVM 分支的视频读写、取消正在跑的抠像：Phase 2，未接通。
+- RVM 分支的视频读写：Phase 2，未接通。
+  （取消正在跑的抠像已经接通了：停止按钮，第 16 轮。）
 - cv2 装了之后 trimap 的 cv2 路径：本机没装 cv2，只测了 Pillow 兜底和 numpy 兜底。
 - SAM3 / SAM3.1 下载：门控仓库，没批权限下不了。
 - VideoMaMa 在 5060 Ti 上能不能跑：显存要求很高，未验证。

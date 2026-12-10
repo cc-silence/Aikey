@@ -49,18 +49,34 @@ public:
     // 时为 true。短请求（读模型列表、读预设、读压缩列表）不算长任务，
     // 不锁导航。见 taskRunningChanged。
     bool isTaskRunning() const { return m_taskRunning; }
+    // 停掉当前正在跑的长任务（CC 2026-12-10 决定：加真实的“停止”按钮）。
+    // stopTask 请求不走 sendRequest 的“一次只发一个请求”限制：
+    // 长任务跑着的时候 m_pendingId 已经被它占了，停止必须能插队发出去，
+    // 不然永远停不了。没任务在跑、或已经在停了，返回 false。
+    // 回包（或 15 秒超时）后发 stopFinished。
+    bool stopCurrentTask();
+    bool isStopInProgress() const { return m_stopId != -1; }
+    // 按窗口分的错误日志目录（logs/<窗口>.log，和桥写的是同一个目录，
+    // 见 bridge/mattebox_bridge.py 的 LOG_DIR）。
+    QString errorLogDir() const;
 
 signals:
     void bridgeStarted();
     // 长任务开始/结束时发。主窗口据此锁住/解开左导航：
-    // 任务进行中不允许切页（CC 2026-12-10 决定：不做取消协议，
-    // 左导航锁住，等任务跑完/失败/超时再解开）。
-    // 解锁的兜底：回包、超时、桥退出、stop() 都会清掉任务状态，
-    // 超时定时器一定会到（最长 60 分钟），锁不会永久卡死。
+    // 任务进行中不允许切页（CC 2026-12-10 决定），左导航锁住，
+    // 等任务跑完/失败/超时/用户点“停止”再解开。
+    // 解锁的兜底：回包、超时、桥退出、stop()、停止确认、停止超时
+    // 都会清掉任务状态，超时定时器一定会到（最长 60 分钟），
+    // 锁不会永久卡死。
     void taskRunningChanged(bool running);
     // 桥进程意外退出 / 启动失败 / 协议错误。message 是给用户看的中文。
     void bridgeError(const QString &message);
     void requestFinished(int id, bool ok, const QJsonObject &payload);
+    // stopCurrentTask() 的结果：ok=true 是桥回了 stopTask，
+    // payload 是它的 result（stopped/state/task/partial/message）；
+    // ok=false 是 15 秒没回或桥退了（payload 带 code/message）。
+    // 无论哪种，导航锁都已经解开（见实现里的 failsafe），不会永远锁死。
+    void stopFinished(bool ok, const QJsonObject &payload);
     // 桥主动推的事件（无 id 的行），如 downloadProgress / taskProgress。
     void bridgeEvent(const QString &name, const QJsonObject &data);
 
@@ -70,6 +86,7 @@ private slots:
     void onProcessFinished(int exitCode, QProcess::ExitStatus status);
     void onProcessError(QProcess::ProcessError error);
     void onRequestTimeout();
+    void onStopTimeout();
 
 private:
     QString bridgeScriptPath() const;
@@ -99,6 +116,12 @@ private:
     // 回包/超时/桥退出/stop() 时清掉。短请求不碰它。
     bool m_taskRunning = false;
     QTimer m_timeoutTimer;
+    // 正在等的 stopTask 请求的 id（-1 表示没有）。stop 请求不占
+    // m_pendingId，所以长任务的回包和 stop 的回包各走各的 id。
+    int m_stopId = -1;
+    // 停止的超时：15 秒。桥的 stopTask 最多等工作线程 10 秒收尾，
+    // 15 秒足够；超过就按“停不下来”处理，解开导航，不让界面卡住。
+    QTimer m_stopTimer;
     QByteArray m_stdoutBuffer;
     bool m_stopping = false;
     int m_restarts = 0;

@@ -24,6 +24,13 @@ MatteboxBridgeClient::MatteboxBridgeClient(const QString &appDir,
     m_timeoutTimer.setSingleShot(true);
     connect(&m_timeoutTimer, &QTimer::timeout, this,
             &MatteboxBridgeClient::onRequestTimeout);
+    m_stopTimer.setSingleShot(true);
+    connect(&m_stopTimer, &QTimer::timeout, this,
+            &MatteboxBridgeClient::onStopTimeout);
+}
+
+QString MatteboxBridgeClient::errorLogDir() const {
+    return QDir(m_appDir).filePath(QStringLiteral("logs"));
 }
 
 MatteboxBridgeClient::~MatteboxBridgeClient() { stop(); }
@@ -65,6 +72,8 @@ void MatteboxBridgeClient::stop() {
     }
     m_stopping = true;
     m_timeoutTimer.stop();
+    m_stopTimer.stop();
+    m_stopId = -1;
     failPending(QStringLiteral("正在退出"));
     m_timedOutId = -1;  // 桥都要停了，没有“还在跑的旧任务”了
     // 先关 stdin，让桥自己收尾退出；等 2 秒，超时 terminate，再超时 kill。
@@ -118,6 +127,46 @@ int MatteboxBridgeClient::sendRequest(const QString &method,
     // 只有写出去成功了才算开始；上面任何一步返回 -1 都不会到这里。
     setTaskRunning(isLongTaskMethod(method));
     return id;
+}
+
+bool MatteboxBridgeClient::stopCurrentTask() {
+    // 没任务在跑：页面上的停止按钮应该是禁用的，走到这里就是误触，
+    // 直接返回 false，页面提示“没有正在跑的任务”。
+    if (m_pendingId == -1 || !isRunning()) {
+        return false;
+    }
+    if (m_stopId != -1) {
+        return false;  // 已经在停了，别连点发两遍。
+    }
+    const int id = m_nextId++;
+    QJsonObject request;
+    request[QStringLiteral("id")] = id;
+    request[QStringLiteral("method")] = QStringLiteral("stopTask");
+    request[QStringLiteral("params")] = QJsonObject();
+    const QByteArray line =
+        QJsonDocument(request).toJson(QJsonDocument::Compact) + "\n";
+    m_stopId = id;
+    m_process->write(line);
+    m_stopTimer.start(15000);
+    return true;
+}
+
+void MatteboxBridgeClient::onStopTimeout() {
+    // 停止 15 秒没回：不能让界面一直等着——解开导航锁（failsafe），
+    // 任务的回包晚到了会被当成超时旧任务丢掉（m_timedOutId），
+    // 不会再把页面状态写乱。
+    m_stopId = -1;
+    QJsonObject payload;
+    payload[QStringLiteral("code")] = QStringLiteral("STOP_TIMEOUT");
+    payload[QStringLiteral("message")] =
+        QStringLiteral("停止 15 秒没回：桥可能还在杀 runner。导航已解开，"
+                       "任务如果还在跑，等它自己跑完就行，半成品不完整，"
+                       "别当正式结果用。");
+    if (m_pendingId != -1) {
+        m_timedOutId = m_pendingId;
+        failPending(QStringLiteral("停止 15 秒没回，导航已解开（桥还在跑旧任务）。"));
+    }
+    emit stopFinished(false, payload);
 }
 
 bool MatteboxBridgeClient::isLongTaskMethod(const QString &method) {
@@ -174,6 +223,29 @@ void MatteboxBridgeClient::handleLine(const QByteArray &line) {
         return;
     }
     const int id = obj.value(QStringLiteral("id")).toInt(-1);
+    if (id == m_stopId) {
+        // stopTask 的回包：正常情况长任务的回包（TASK_STOPPED）已经
+        // 先到了，导航锁已经解了，这里只把停止结果发给页面。
+        // 如果桥回的是“10 秒内没停下来”（state=stopping），工作线程
+        // 还在跑：导航必须现在就解开（failsafe），晚到的任务回包按
+        // 超时旧任务丢掉，别再写乱页面状态。
+        m_stopId = -1;
+        m_stopTimer.stop();
+        const bool stopOk = obj.value(QStringLiteral("ok")).toBool(false);
+        const QJsonObject stopPayload =
+            stopOk ? obj.value(QStringLiteral("result")).toObject()
+                   : obj.value(QStringLiteral("error")).toObject();
+        if (!stopOk || stopPayload.value(QStringLiteral("state")).toString()
+                           == QStringLiteral("stopping")) {
+            if (m_pendingId != -1) {
+                m_timedOutId = m_pendingId;
+                failPending(QStringLiteral("停止没能在 10 秒内确认，导航已解开"
+                                            "（桥还在收尾，晚到的结果会丢弃）。"));
+            }
+        }
+        emit stopFinished(stopOk, stopPayload);
+        return;
+    }
     if (id == m_timedOutId) {
         // B15：超时那个旧任务终于跑完了——放行重发，并告诉用户一声，
         // 它跑完的结果已经被丢了（界面当时已经算它失败了），要重跑。
@@ -229,6 +301,16 @@ void MatteboxBridgeClient::onProcessFinished(int exitCode,
     Q_UNUSED(exitCode)
     Q_UNUSED(status)
     failPending(QStringLiteral("Python 桥退出了"));
+    if (m_stopId != -1) {
+        // 桥死了，正在等的停止也没了：页面别一直等“正在停止…”。
+        m_stopId = -1;
+        m_stopTimer.stop();
+        QJsonObject payload;
+        payload[QStringLiteral("code")] = QStringLiteral("BRIDGE_GONE");
+        payload[QStringLiteral("message")] =
+            QStringLiteral("桥退出了，任务已随桥一起停了，导航已解开。");
+        emit stopFinished(false, payload);
+    }
     if (m_stopping) {
         return;
     }

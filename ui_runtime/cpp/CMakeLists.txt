@@ -357,7 +357,9 @@ add_library(frame_ui STATIC
   ui/windows/mattebox_main_window.h ui/windows/mattebox_main_window.cpp
   ui/pages/mattebox_pages.h ui/pages/mattebox_pages.cpp
   ui/pages/mattebox_pages_matte.cpp
+  ui/pages/mattebox_task_bar.h ui/pages/mattebox_task_bar.cpp
   runtime/mattebox_bridge_client.h runtime/mattebox_bridge_client.cpp
+  runtime/mattebox_error_log.h runtime/mattebox_error_log.cpp
   ui/windows/child_window_host.h ui/windows/child_window_host.cpp
   ui/windows/application_window_policy.h ui/windows/application_window_policy.cpp
 )

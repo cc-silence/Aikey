@@ -8,8 +8,11 @@
 // - 默认值按 5060 Ti 推荐值选好，不改也能跑出能用的结果；所有参数都能调，
 //   不藏起来，不只有“一键傻瓜”模式；预设（1080p 快速 / 1080p 画质 / 4K 代理 / 存档）
 //   套完还能再单项改。
-// - 每一步都有预览；跑任务有进度、当前帧、取消按钮；跑完有明确提示；
+// - 每一步都有预览；跑任务有进度、当前帧、停止按钮；跑完有明确提示；
 //   出错写中文，怎么修写清楚；能撤销、能重置、参数改了自动保存，下次打开还是上次的值。
+// - 每个页的工具栏里都有“停止”和“导出日志”两个按钮（见 mattebox_task_bar.h）：
+//   停止是 CC 2026-12-10 决定的真实停止按钮（停了导航解开，能切页）；
+//   导出日志只导这个窗口的出错日志，没有就提示、不导空文件。
 // - 没接通的按钮置灰 + tooltip 写清为什么，不做点了没反应的假按钮。
 // - 模板规矩：页面只是 QWidget 子类，由 MatteBoxMainWindow 按需 new 出来、
 //   切换时销毁；页面不自建窗口壳，不自己起桥进程，业务一律走
@@ -221,7 +224,9 @@ private:
     QSpinBox *m_deflicker = nullptr;
     QComboBox *m_previewCombo = nullptr;
     ActionButton *m_matteButton = nullptr;
-    ActionButton *m_cancelButton = nullptr;  // TODO(Phase 2)：取消正在跑的抠像
+    // 停止 + 导出日志在工具栏的 MatteTaskBar 里（mattebox_task_bar.h），
+    // 不是这里的取消按钮：以前的 m_cancelButton 是置灰的 Phase 2 占位，
+    // CC 2026-12-10 决定加真实停止按钮后由 MatteTaskBar 接替。
     QProgressBar *m_progress = nullptr;
     QLabel *m_statusLabel = nullptr;
     MarkdownView *m_outputView = nullptr;

@@ -28,6 +28,55 @@ from __future__ import annotations
 
 import os
 import subprocess
+import threading
+
+
+class ExportStopped(Exception):
+    """导出被用户点了停止：written 是停下来之前已写出的帧数。
+    桥把它转成 TASK_STOPPED 回包，写清“不完整，不能当正式结果用”；
+    调用方不要把已写出的半截序列当成导出完成。"""
+
+    def __init__(self, written=0):
+        super().__init__("导出已被用户停止，已写出 %d 帧（不完整）" % written)
+        self.written = written
+
+
+def _check_stop_event(stop_event, written=0):
+    if stop_event is not None and stop_event.is_set():
+        raise ExportStopped(written)
+
+
+def _run_ffmpeg(cmd, stop_event=None, label="导出"):
+    """跑 ffmpeg，能被停止打断：轮询等它，停了就杀掉、删掉半截输出。
+    没人能停它时（stop_event 是 None，比如测试）就走原来的
+    subprocess.run，行为和以前一模一样。"""
+    if stop_event is None:
+        return subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    try:
+        import time
+        while True:
+            try:
+                out, err = proc.communicate(timeout=0.2)
+                return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+            except subprocess.TimeoutExpired:
+                if stop_event is not None and stop_event.is_set():
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
+                    raise ExportStopped(0)
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
 # OpenEXR 压缩名 → OpenEXR 库的常量名
 EXR_COMPRESSIONS = {
@@ -92,7 +141,7 @@ def _load_pair(fg_path, al_path):
 
 
 def write_png_sequence(fg_files, alpha_files, out_dir, prefix, start=0,
-                       which="both"):
+                       which="both", stop_event=None):
     """fg_files / alpha_files：排好序的 PNG 文件路径列表。
     一帧一帧读、写、释放，不把整段片子全读进内存
     （10 秒 1080p 全读进来要 1.4 GB 以上，4K 更会爆内存）。
@@ -117,6 +166,7 @@ def write_png_sequence(fg_files, alpha_files, out_dir, prefix, start=0,
              else [(p, None) for p in fg_files] if which == "fg"
              else [(None, p) for p in alpha_files])
     for i, (fg_path, al_path) in enumerate(pairs):
+        _check_stop_event(stop_event, len(written))
         from PIL import Image as _Image
         import numpy as _np
         idx = start + i
@@ -142,7 +192,7 @@ def write_png_sequence(fg_files, alpha_files, out_dir, prefix, start=0,
 
 def write_exr_sequence(fg_files, alpha_files, out_dir, prefix,
                        bit_depth="16f", compression="ZIP", dwa_quality=45,
-                       start=0):
+                       start=0, stop_event=None):
     """写 EXR 序列（RGBA 半浮点/全浮点）。需要 OpenEXR，没装就报清楚错。
     一帧一帧读、写、释放，不把整段片子全读进内存。
     bit_depth 只能是 16f 或 32f，别的直接报错，不静默当成 32f。"""
@@ -169,6 +219,7 @@ def write_exr_sequence(fg_files, alpha_files, out_dir, prefix,
                   else Imath.PixelType(Imath.PixelType.FLOAT))
     written = []
     for i, (fg_path, al_path) in enumerate(zip(fg_files, alpha_files)):
+        _check_stop_event(stop_event, len(written))
         fg, al = _load_pair(fg_path, al_path)
         fg = np.asarray(fg, dtype=np.float32) / 255.0
         al = np.asarray(al, dtype=np.float32) / 255.0
@@ -203,7 +254,8 @@ def write_exr_sequence(fg_files, alpha_files, out_dir, prefix,
     return written
 
 
-def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25):
+def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25,
+                       stop_event=None):
     """前景 + alpha 序列 → MP4 合成预览（只看效果，不当正式输出）。
     黑底上合成，方便一眼看边缘和漏抠；不走 ProRes 那条重编码。
     R14-3：以前黑底是 `color=black` 不写尺寸——ffmpeg 的 color 源
@@ -240,7 +292,15 @@ def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25):
         out_path,
     ]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = _run_ffmpeg(cmd, stop_event=stop_event, label="MP4 预览")
+    except ExportStopped:
+        # 停了：半截 MP4 不能留着当“预览完成”，删掉它。
+        try:
+            if os.path.isfile(out_path):
+                os.remove(out_path)
+        except OSError:
+            pass
+        raise
     except FileNotFoundError as e:
         # ffmpeg 不在 PATH 里：不抓的话桥会报含糊的 INTERNAL_ERROR，
         # 用户看不懂“[Errno 2] No such file or directory: 'ffmpeg'”。
@@ -251,12 +311,13 @@ def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25):
     if result.returncode != 0:
         raise RuntimeError(
             "ffmpeg 导出 MP4 预览失败了，检查一下：1）ffmpeg 装了没 "
-            "2）前景/alpha 路径对不对 3）两路帧数一样吗\n" + result.stderr[-500:]
+            "2）前景/alpha 路径对不对 3）两路帧数一样吗\n" + (result.stderr or "")[-500:]
         )
     return out_path
 
 
-def export_prores4444(fg_pattern, alpha_pattern, out_path, fps=25):
+def export_prores4444(fg_pattern, alpha_pattern, out_path, fps=25,
+                      stop_event=None):
     """前景 + alpha 序列 → ProRes 4444 MOV（带 alpha）。
     命令与 matting-pipeline/scripts/export_prores.py 一致。
     先检查两路序列确实存在且帧数一致，ffmpeg 报错才说得清。"""
@@ -284,7 +345,15 @@ def export_prores4444(fg_pattern, alpha_pattern, out_path, fps=25):
         out_path,
     ]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = _run_ffmpeg(cmd, stop_event=stop_event, label="ProRes 导出")
+    except ExportStopped:
+        # 停了：半截 MOV 不能留着当“导出完成”，删掉它。
+        try:
+            if os.path.isfile(out_path):
+                os.remove(out_path)
+        except OSError:
+            pass
+        raise
     except FileNotFoundError as e:
         # 同 export_mp4_preview：ffmpeg 缺失别报 INTERNAL_ERROR。
         raise RuntimeError(
@@ -294,6 +363,6 @@ def export_prores4444(fg_pattern, alpha_pattern, out_path, fps=25):
     if result.returncode != 0:
         raise RuntimeError(
             "ffmpeg 导出 ProRes 失败了，检查一下：1）ffmpeg 装了没 "
-            "2）前景/alpha 路径对不对 3）两路帧数一样吗\n" + result.stderr[-500:]
+            "2）前景/alpha 路径对不对 3）两路帧数一样吗\n" + (result.stderr or "")[-500:]
         )
     return out_path

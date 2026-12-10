@@ -90,6 +90,9 @@ EXPORT_UNKNOWN_FORMAT（不支持的导出格式）、EXPORT_NO_OUT_DIR（没给
 EXPORT_BAD_PREFIX（文件名前缀不能用）、EXPORT_NOTHING_SELECTED（前景和
 alpha 都没勾）、EXPORT_NEEDS_BOTH（EXR/ProRes 必须同时有前景和 alpha）、
 MASK_VIDEO_SIZE_MISMATCH（代理 mask 尺寸和原片对不上）、
+TASK_STOPPED（任务被用户点了停止，没跑完，不算成功；回包里带 partial，
+写清半成品在哪、为什么不能当正式结果用）、
+TASK_ALREADY_RUNNING（已经有一个长任务在跑，等它跑完或点停止再开始）、
 MODEL_UNSUPPORTED（模型在 Phase 1 跑不了，如 MEMatte / BiRefNet）、
 VIDEO_UNREADABLE（视频读不到信息）、NO_PROBE_TOOL（既没有 ffprobe
 也没有 OpenCV，读不到视频信息）、BRIDGE_GONE（桥退出了，C++ 侧）、
@@ -110,29 +113,66 @@ trimap 的 erode/dilate 0 会报错 PARAM_INVALID，见 bridge 实现）。
 - 单个请求默认超时 30 秒：只判这个请求失败，不杀桥。跟踪/抠像的超时是
   60 分钟，精修/导出是 10 分钟（调用方传 timeoutMs，报错里写的是实际秒数）。
 - 同一时间只发一个需要等结果的请求：第二个会立刻报错“上一个请求还没回”，
-  不静默丢掉。
+  不静默丢掉。唯一的例外是 stopTask：长任务跑着的时候 m_pendingId
+  已经被它占了，停止必须能插队发出去（见下面的停止协议），不然永远停不了。
 - 防两个 MatteBox 抢同一份东西（锁文件里写 PID，进程死了算陈旧锁，
   删掉接着用）：下载同一模型抢 `.part` 用 `<模型>.lock`；导入同一视频
   抢帧文件夹用 `<视频名>_frames/.lock`；runner 在输出目录留 `.runner.pid`，
   桥被任务管理器杀掉后孤儿 runner 还在写文件时，下一次跑会先拦下来
   （RUNNER_STILL_RUNNING），不会两个 runner 交错写同一批文件。
   锁文件跑完就删，不留垃圾。
-- 任务进行中不允许切页（CC 2026-12-10 决定，不做取消协议）：
+- 任务进行中不允许切页（CC 2026-12-10 决定）：
   桥的 `taskRunningChanged` 信号是唯一的锁状态来源——导入解帧 /
   跟踪 / 抠像 / 精修 / 应用到导出 / 导出这 6 种长任务发出请求时
   置 true，左导航 6 个页按钮 + 左下角设置按钮全部禁用，tooltip 写
-  “任务进行中，跑完才能切页”；回包 / 超时 / 桥退出 / stop() 时
-  置 false 解开。主窗口 `navigateToPage` 里还有第二道拦，
-  防着快捷键/程序调用绕开按钮直接切页。
+  “任务进行中，跑完才能切页”；回包 / 超时 / 桥退出 / stop() /
+  停止确认 / 停止超时时置 false 解开。主窗口 `navigateToPage`
+  里还有第二道拦，防着快捷键/程序调用绕开按钮直接切页。
   锁不会永久卡死：超时定时器一定会到（最长 60 分钟），超时、
-  失败、桥退出都会解开。
-  注意（实话）：Phase 1 没有中途停止的按钮——取消协议是 CC 亲口
-  说不做的，抠像页“取消”按钮还是置灰的 Phase 2。所以实际使用中
-  锁是靠任务跑完 / 失败 / 超时自动解开；想中途停只能关窗口
-  （closeEvent 会停桥）。别跟用户说“点停止就能切页”，没有这个按钮。
+  失败、桥退出、停止都会解开。
+- 停止（CC 2026-12-10 15:02 决定：加真实的“停止”按钮；之前的
+  “不做取消协议”是同一天 14:25 的决定，15:02 已改成“加”）：
+  每个长任务页的工具栏里都有“停止”按钮（`ui/pages/mattebox_task_bar.h`
+  的 MatteTaskBar，五个页共用一个，不复制五份），任务跑着才亮。
+  点下去的流程：C++ 发 `stopTask`（插队，不占 m_pendingId，15 秒
+  超时）→ 桥置停止标志、杀 runner/ffmpeg 子进程（先 terminate，
+  3 秒不死再 kill）、等工作线程收尾（最多 10 秒）→ 被停的任务回
+  `TASK_STOPPED`（不算成功，带 partial：半成品在哪、写了几帧），
+  再回 stop 结果（stopped/state/task/partial/message）。
+  长任务在工作线程里跑，主循环继续读 stdin，stop 请求才能在任务
+  跑着的时候进来——以前长任务直接在主循环里跑，stop 请求排在
+  stdin 里要等任务自己跑完（最长 1 小时）才轮到，根本停不了。
+  半成品怎么处理：PNG/EXR 序列留在输出目录，但比总数少，回包写清
+  “不完整，不能当正式结果用”，界面也不会把它当完成来显示；
+  ProRes/MP4 是单个文件，停了就删掉半截文件，不留假的“完成品”；
+  原片和输入文件永远不删。没任务时点停止回 stopped:false +
+  state:idle，不算错；10 秒内没停下来回 state:stopping，也不假装
+  停了。停止超时 / 桥退出时 C++ 侧有 failsafe 解锁：把超时的
+  任务 id 记成 m_timedOutId，晚到的回包按超时旧任务丢掉，导航
+  一定解开。下载不走 stopTask：下载是后台线程，模型管理窗口里
+  有自己的“停止下载”按钮，调 `cancelDownload`，下了一半的
+  `.part` 留着，下次断点续传。
   短请求（读模型列表、读预设、读压缩列表）和 downloadModel
   不锁导航：短请求几秒就回；downloadModel 立刻回“started”，
   下载本身在模型管理窗口里后台跑，切页不销毁那个窗口。
+
+## 按窗口分的错误日志
+
+每个窗口一个文件：`logs/<窗口>.log`（导入 / 粗选 / 抠像 / 精修 /
+导出 / 模板演示 / 模型管理），和桥写的是同一个目录、同一个格式：
+`[2026-12-10 15:00:00] [抠像] [开始抠像] 错码=RUNNER_FAILED | 原因=……`
+只记出错的（error / 失败 / 出错相关的警告），成功的 info 不记，
+文件小，好发给别人看。桥和 runner 的错按调它的窗口归类：界面发
+请求时带 `params["window"]`（如“抠像”），桥按它分文件；界面本地
+的校验错（比如没选视频就点开始）由页面自己记进来。用户点的停止
+也记一条（错码 TASK_STOPPED）：任务没完成，留着以后能查到为什么
+半成品不完整。每个窗口工具栏里的“导出日志”按钮只导这个窗口的
+出错日志：一条都没有就提示“这个窗口没有出错日志”，不导出空文件；
+文件名带窗口名 + 日期时间，如“抠像_错误日志_20261210_150000.log”。
+日志文件被别的程序占住打不开时，导出会直说“打不开”，不假装
+“这个窗口没有出错日志”。实现：桥侧 `bridge/mattebox_bridge.py`
+的 `_log_error` / `getErrorLog`，界面侧
+`ui_runtime/cpp/runtime/mattebox_error_log.{h,cpp}`。
 
 ## 模型检测
 

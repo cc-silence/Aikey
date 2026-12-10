@@ -168,6 +168,62 @@ class TestDownloadManager(unittest.TestCase):
         finally:
             httpd.shutdown()
 
+    def test_cancel_mid_download(self):
+        # 下一半点停止（模型管理窗口的“停止下载”调的就是 cancel）：
+        # 状态变 cancelled，.part 文件留着（能断点续传），
+        # 正式文件不能出现——半截文件不能当成下完了。
+        import socketserver as _ss
+
+        payload = b"x" * (2 * 1024 * 1024)  # 2MB
+
+        class SlowHandler(http.server.BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+
+            def do_GET(self):
+                start = 0
+                range_hdr = self.headers.get("Range")
+                if range_hdr:
+                    start = int(range_hdr.split("=")[1].split("-")[0])
+                body = payload[start:]
+                self.send_response(206 if range_hdr else 200)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+                for i in range(0, len(body), 64 * 1024):
+                    self.wfile.write(body[i:i + 64 * 1024])
+                    time.sleep(0.05)  # 慢速下，取消才来得及在中间进来
+
+            def log_message(self, *args):
+                pass
+
+        httpd = _ss.TCPServer(("127.0.0.1", 0), SlowHandler)
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                mgr = DownloadManager(d)
+                model = self._model(
+                    "http://127.0.0.1:%d/slow.bin" % port)
+                model["file"] = "slow.bin"
+                model["sha256"] = hashlib.sha256(payload).hexdigest()
+                model["size_mb"] = len(payload) / 1024 / 1024
+                task = mgr.start(model)
+                time.sleep(0.5)
+                self.assertEqual(task.status, "downloading")
+                mgr.cancel("test_model")
+                self.assertEqual(wait_for(task, timeout=10), "cancelled")
+                # .part 留着（能续传），正式文件不能有：
+                self.assertTrue(os.path.isfile(task.part))
+                self.assertGreater(os.path.getsize(task.part), 0)
+                self.assertLess(os.path.getsize(task.part), len(payload))
+                self.assertFalse(os.path.isfile(task.dest))
+        finally:
+            httpd.shutdown()
+
     def test_html_page_is_rejected(self):
         # 回归测试：仓库主页当下载地址时，下到的是 HTML 不是权重，
         # 必须报错，不能把网页存成 .pth。
