@@ -22,14 +22,14 @@ DaVinci Resolve Magic Mask / 3D Keyer、SAM2 / MatAnyone2 / ViTMatte 官方文�
 
 | 模块 | 下拉里的模型 | 备注（写在界面上） |
 |---|---|---|
-| SAM2 粗选 | sam2.1_hiera_tiny | 约 40MB，超轻，速度最快，画质最差，只适合快速试 |
+| SAM2 粗选 | sam2.1_hiera_tiny | 约 156MB，超轻，速度最快，画质最差，只适合快速试 |
 |  | sam2.1_hiera_small | 约 180MB，轻，速度快，日常够用 |
 |  | sam2.1_hiera_base_plus | 约 320MB，平衡，画质和速度都好，5060 Ti 推荐 |
 |  | sam2.1_hiera_large | 约 850MB，最重，画质最好，慢很多 |
 |  | EfficientTAM_s_512 | 轻量跟踪备选，速度快，边缘差一点 |
 |  | SAM3 / SAM3.1 | 要先在 Hugging Face 申请权限，登录后才能下，画质新 |
 | MatAnyone 抠像 | matanyone | 141MB，老版，速度快一点，复杂背景容易认错 |
-|  | matanyone2 | 约 400MB，新版，头发和复杂背景稳很多，5060 Ti 推荐 |
+|  | matanyone2 | 约 141MB，新版，头发和复杂背景稳很多，5060 Ti 推荐 |
 |  | VideoMaMa | 扩散模型，更重，显存要 6GB 以上，备选 |
 |  | RVM mobilenetv3 | 14MB，超轻，速度最快，画质差一点 |
 |  | RVM resnet50 | 约 100MB，比 mobilenet 画质好，备选 |

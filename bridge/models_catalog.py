@@ -16,11 +16,13 @@
   recommended True 表示该模块默认推荐的那个
 
 大小核对（2026-12-10 查资料核对过）：
-  SAM2.1 各档按参数量与官方下载页：tiny 38.9M 参数/约 150MB，
-  small 约 180MB，base_plus 约 320MB，large 约 850MB。
+  SAM2.1 各档按 HF 文件页实测（2026-12-10 三轮核对）：tiny 156MB，
+  small 184MB，base_plus 324MB，large 898MB。
   注意：规格书初稿写 tiny“约 40MB”是错的，那是参数量不是文件大小，
   这里已按下载大小更正。
-  MatAnyone2 matanyone2.pth 约 400MB（官方文档），MatAnyone v1 141MB。
+  MatAnyone2 matanyone2.pth 约 141MB（GitHub release v1.0.0，Videomatte-HQ
+  INSTALL 也写 ~135MB；HF 上的 model.safetensors 同样 141MB、35.3M 参数。
+  之前写 400MB 是错的，已更正。MatAnyone v1 matanyone.pth 141MB。
   ViTMatte .pth 按 lcolok/ViTMatte 文件页：S_DIS 103MB，B_DIS 387MB。
   EfficientTAM s_512x512 136.4MB（sha256 已核对，见下）。
   VideoMaMa 还要另下 SVD 基础模型（约 2.5GB，仅 VAE+编码器），
@@ -39,8 +41,8 @@ MODELS = [
     {
         "id": "sam2.1_hiera_tiny", "module": "sam2",
         "name": "sam2.1_hiera_tiny",
-        "file": "sam2.1_hiera_tiny.pt", "size_mb": 150,
-        "remark": "约150MB，超轻，速度最快，画质最差，只适合快速试",
+        "file": "sam2.1_hiera_tiny.pt", "size_mb": 156,
+        "remark": "约156MB，超轻，速度最快，画质最差，只适合快速试",
         "license": "Apache-2.0",
         "url": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt",
         "mirror_url": None, "sha256": None, "gated": False,
@@ -59,8 +61,8 @@ MODELS = [
     {
         "id": "sam2.1_hiera_base_plus", "module": "sam2",
         "name": "sam2.1_hiera_base_plus",
-        "file": "sam2.1_hiera_base_plus.pt", "size_mb": 316,
-        "remark": "约320MB，平衡，画质和速度都好，5060 Ti 推荐",
+        "file": "sam2.1_hiera_base_plus.pt", "size_mb": 324,
+        "remark": "约324MB，平衡，画质和速度都好，5060 Ti 推荐",
         "license": "Apache-2.0",
         "url": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_base_plus.pt",
         "mirror_url": None, "sha256": None, "gated": False,
@@ -69,8 +71,8 @@ MODELS = [
     {
         "id": "sam2.1_hiera_large", "module": "sam2",
         "name": "sam2.1_hiera_large",
-        "file": "sam2.1_hiera_large.pt", "size_mb": 856,
-        "remark": "约850MB，最重，画质最好，慢很多",
+        "file": "sam2.1_hiera_large.pt", "size_mb": 898,
+        "remark": "约898MB，最重，画质最好，慢很多",
         "license": "Apache-2.0",
         "url": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_large.pt",
         "mirror_url": None, "sha256": None, "gated": False,
@@ -114,18 +116,18 @@ MODELS = [
         "file": "matanyone.pth", "size_mb": 141,
         "remark": "141MB，老版，速度快一点，复杂背景容易认错",
         "license": "NTU S-Lab 1.0（非商业）",
-        "url": "https://huggingface.co/PeiqingYang/MatAnyone/resolve/main/matanyone.pth",
-        "mirror_url": "https://hf-mirror.com/PeiqingYang/MatAnyone/resolve/main/matanyone.pth",
+        "url": "https://huggingface.co/not-lain/matanyone-files/resolve/main/matanyone.pth",
+        "mirror_url": "https://hf-mirror.com/not-lain/matanyone-files/resolve/main/matanyone.pth",
         "sha256": None, "gated": False, "recommended": False,
     },
     {
         "id": "matanyone2", "module": "matanyone2",
         "name": "MatAnyone 2",
-        "file": "matanyone2.pth", "size_mb": 400,
-        "remark": "约400MB，新版，头发和复杂背景稳很多，5060 Ti 推荐",
+        "file": "matanyone2.pth", "size_mb": 141,
+        "remark": "约141MB，新版，头发和复杂背景稳很多，5060 Ti 推荐",
         "license": "NTU S-Lab 1.0（非商业）",
-        "url": "https://huggingface.co/PeiqingYang/MatAnyone2/resolve/main/matanyone2.pth",
-        "mirror_url": "https://hf-mirror.com/PeiqingYang/MatAnyone2/resolve/main/matanyone2.pth",
+        "url": "https://github.com/pq-yang/MatAnyone2/releases/download/v1.0.0/matanyone2.pth",
+        "mirror_url": None,  # GitHub release 暂无已知国内镜像；HF 上同权重是 model.safetensors（141MB，格式不同）
         "sha256": None, "gated": False, "recommended": True,
     },
     {

@@ -28,9 +28,10 @@
 - RVM 分支的视频读写尚未接通（Phase 2），跑起来会报清楚，不假装出结果。
 - 取消正在跑的抠像尚未接通（Phase 2），按钮置灰并写清原因。
 - 模型权重不随代码发布，需在模型管理里另行下载。
-- SAM2 tiny 的大小在规格书初稿里写错过（写成约 40MB），已按下载大小更正为约 150MB。
+- SAM2 tiny 的大小在规格书初稿里写错过（写成约 40MB），已按下载大小更正为约 156MB。
 
 ### 更正记录
 
 - 2026-12-10：SAM2 tiny 约 150MB（38.9M 参数），不是约 40MB。
+- 2026-12-10（三轮核对）：SAM2.1 large 856MB→898MB、base_plus 316MB→324MB、tiny 150MB→156MB（HF 文件页实测）；MatAnyone2 400MB→141MB，下载地址改成 GitHub release v1.0.0（HF 官方仓库只有 model.safetensors，格式不同）；MatAnyone v1 下载地址改成 not-lain/matanyone-files 的 matanyone.pth；config/models.json 已从 models_catalog.py 重新生成；测试 36→38 个。
 - 2026-12-10：CC 是手动抠像大师，tooltip 只写参数作用和范围，不科普基础概念。

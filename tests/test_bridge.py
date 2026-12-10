@@ -81,9 +81,9 @@ class TestBridge(unittest.TestCase):
         # 每个模型都有中文备注
         for m in r["result"]["models"]:
             self.assertTrue(m.get("remark"), f"{m['id']} 没有备注")
-        # SAM2 tiny 的大小已更正：约 150MB，不是 40MB
-        self.assertEqual(by_id["sam2.1_hiera_tiny"]["size_mb"], 150)
-        self.assertEqual(by_id["sam2.1_hiera_base_plus"]["size_mb"], 316)
+        # SAM2 tiny 的大小已更正：约 156MB，不是 40MB
+        self.assertEqual(by_id["sam2.1_hiera_tiny"]["size_mb"], 156)
+        self.assertEqual(by_id["sam2.1_hiera_base_plus"]["size_mb"], 324)
         # 没下载权重，状态必须是未安装
         self.assertFalse(by_id["matanyone2"]["installed"])
         self.assertTrue(by_id["sam3"]["gated"])

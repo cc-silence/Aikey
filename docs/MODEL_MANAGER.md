@@ -9,15 +9,15 @@
 
 | 模块 | 模型 | 备注 |
 |---|---|---|
-| 粗选 sam2 | sam2.1_hiera_tiny | 约150MB，超轻，速度最快，画质最差，只适合快速试 |
+| 粗选 sam2 | sam2.1_hiera_tiny | 约156MB，超轻，速度最快，画质最差，只适合快速试 |
 |  | sam2.1_hiera_small | 约180MB，轻，速度快，日常够用 |
-|  | sam2.1_hiera_base_plus | 约320MB，平衡，画质和速度都好，5060 Ti 推荐 |
-|  | sam2.1_hiera_large | 约850MB，最重，画质最好，慢很多 |
+|  | sam2.1_hiera_base_plus | 约324MB，平衡，画质和速度都好，5060 Ti 推荐 |
+|  | sam2.1_hiera_large | 约898MB，最重，画质最好，慢很多 |
 |  | EfficientTAM_s_512 | 约136MB，轻量跟踪备选，速度快，边缘差一点 |
 |  | SAM3 | 约3.45GB，文字/概念提示分割，须先在 HF 申请权限并登录 |
 |  | SAM3.1 | 多目标复用，须先在 HF 申请权限并登录 |
 | 抠像 matanyone2 | MatAnyone 1 | 141MB，老版，速度快一点，复杂背景容易认错 |
-|  | MatAnyone 2 | 约400MB，新版，头发和复杂背景稳很多，5060 Ti 推荐 |
+|  | MatAnyone 2 | 约141MB，新版，头发和复杂背景稳很多，5060 Ti 推荐 |
 |  | VideoMaMa | 扩散模型，另需 SVD 基础模型约2.5GB，显存要求很高，5060 Ti 未验证，备选 |
 | 抠像 rvm | RVM mobilenetv3 | 14MB，超轻，速度最快，画质差一点 |
 |  | RVM resnet50 | 约100MB，比 mobilenet 画质好，备选 |
@@ -55,5 +55,5 @@ SAM3 / SAM3.1 是门控仓库：先在 Hugging Face 申请权限，批了之后
 
 ## 大小更正
 
-SAM2 tiny 约 150MB（38.9M 参数），不是约 40MB。规格书初稿写错过，
+SAM2 tiny 约 156MB（38.9M 参数），不是约 40MB。规格书初稿写错过，
 这里已按下载大小更正。
