@@ -355,8 +355,13 @@ add_library(frame_ui STATIC
   # 的载体，见 Win_box 的做法）。模板演示页 FilesPage 仍在上面链接，
   # 左导航第 6 项直接建它。
   ui/windows/mattebox_main_window.h ui/windows/mattebox_main_window.cpp
-  ui/pages/mattebox_pages.h ui/pages/mattebox_pages.cpp
-  ui/pages/mattebox_pages_matte.cpp
+  ui/pages/mattebox_pages.h
+  ui/pages/mattebox_page_shared.h ui/pages/mattebox_page_shared.cpp
+  ui/pages/mattebox_page_import.h ui/pages/mattebox_page_import.cpp
+  ui/pages/mattebox_page_select.h ui/pages/mattebox_page_select.cpp
+  ui/pages/mattebox_page_matte.h ui/pages/mattebox_page_matte.cpp
+  ui/pages/mattebox_page_refine.h ui/pages/mattebox_page_refine.cpp
+  ui/pages/mattebox_page_export.h ui/pages/mattebox_page_export.cpp
   ui/pages/mattebox_task_bar.h ui/pages/mattebox_task_bar.cpp
   runtime/mattebox_bridge_client.h runtime/mattebox_bridge_client.cpp
   runtime/mattebox_error_log.h runtime/mattebox_error_log.cpp

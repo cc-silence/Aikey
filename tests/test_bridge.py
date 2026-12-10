@@ -468,6 +468,24 @@ class TestBridgeHelpers(unittest.TestCase):
             merged = sorted(os.listdir(os.path.join(out, "refined_merged")))
             self.assertEqual(merged, ["alpha_0000.png", "alpha_0001.png"])
 
+    def test_no_bridge_file_over_1000_lines(self):
+        # CC 2026-12-10 拆分后的回归断言：桥里任何一个文件都不许超过
+        # 1000 行。一个文件只干一件事，行数一超就说明又开始往一个
+        # 文件里堆了——1809 行的 mattebox_bridge.py 就是这么长出来的，
+        # 当时还拿 hash 审计凑数，那是 workaround，不是修法。
+        # 模板上限是 1500 行，这里收紧到 1000 行，超了先拆文件，别等。
+        bridge_dir = os.path.join(os.path.dirname(__file__), "..", "bridge")
+        over = []
+        for name in sorted(os.listdir(bridge_dir)):
+            if not name.endswith(".py"):
+                continue
+            path = os.path.join(bridge_dir, name)
+            with open(path, encoding="utf-8") as f:
+                lines = sum(1 for _ in f)
+            if lines > 1000:
+                over.append("%s: %d 行" % (name, lines))
+        self.assertEqual(over, [], "桥文件超 1000 行，先按职责拆文件：%s" % over)
+
     def test_get_error_log_empty_file_not_unreadable(self):
         # R20：空日志文件不是“打不开”——文件在、能打开、没行 =
         # 这个窗口真没出过错。以前只要文件在就报 unreadable，空日志
@@ -475,9 +493,12 @@ class TestBridgeHelpers(unittest.TestCase):
         sys.path.insert(0, os.path.join(os.path.dirname(__file__),
                                         "..", "bridge"))
         import mattebox_bridge as b
+        import error_log
         with tempfile.TemporaryDirectory() as d:
-            old_log_dir = b.LOG_DIR
-            b.LOG_DIR = d
+            # 拆分后 LOG_DIR 住在 error_log.py 里（mattebox_bridge 只重新导出
+            # 它做兼容），monkey-patch 要打到新家上，打到桥上不生效。
+            old_log_dir = error_log.LOG_DIR
+            error_log.LOG_DIR = d
             try:
                 # 空文件：
                 open(os.path.join(d, "抠像.log"), "w").close()
@@ -497,7 +518,7 @@ class TestBridgeHelpers(unittest.TestCase):
                 self.assertEqual(r3["count"], 0)
                 self.assertFalse(r3["unreadable"])
             finally:
-                b.LOG_DIR = old_log_dir
+                error_log.LOG_DIR = old_log_dir
 
 
 if __name__ == "__main__":

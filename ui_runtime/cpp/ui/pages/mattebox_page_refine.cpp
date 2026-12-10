@@ -1,0 +1,441 @@
+// 精修页实现：ViTMatte 修 alpha。
+
+#include "mattebox_page_refine.h"
+
+#include "../../runtime/mattebox_bridge_client.h"
+#include "../../runtime/mattebox_error_log.h"
+#include "../controls/action_button.h"
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDir>
+#include <QFile>
+#include <QDoubleSpinBox>
+#include <QFileInfo>
+#include <QHBoxLayout>
+#include <QJsonArray>
+#include <QLabel>
+#include <QShowEvent>
+#include <QSpinBox>
+#include <QVBoxLayout>
+
+// ------------------------------------------------------------------ 精修页
+RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
+                       QWidget *parent)
+    : QWidget(parent), m_bridge(bridge), m_project(project) {
+    auto *layout = new QVBoxLayout(this);
+    m_frameSpin = new QSpinBox(this);
+    m_frameSpin->setRange(0, 1000000);
+    m_frameSpin->setToolTip(tr("关键帧：第几帧有问题就修第几帧，不要全片跑。"));
+    m_modelCombo = new QComboBox(this);
+    m_modelCombo->setToolTip(tr("模型：默认 ViTMatte 大版，头发丝更细。"));
+    m_threshold = new QDoubleSpinBox(this);
+    m_threshold->setRange(0.0, 1.0);
+    m_threshold->setSingleStep(0.05);
+    m_threshold->setToolTip(tr("切分阈值（threshold）：粗 mask 在哪切开。默认 0.5；粗 mask 太胖调高。范围 0-1。"));
+    m_coreErode = new QSpinBox(this);
+    m_coreErode->setRange(0, 64);
+    m_coreErode->setToolTip(tr("核心腐蚀（core_erode）：白区往里缩的像素。默认 10；头发在粗 mask 里面就调大。范围 0-64。"));
+    m_outerDilate = new QSpinBox(this);
+    m_outerDilate->setRange(0, 64);
+    m_outerDilate->setToolTip(tr("外扩（outer_dilate）：灰带往外扩的像素。默认 10；头发松调到 32。范围 0-64。"));
+    m_despill = new QCheckBox(tr("去溢色（despill）"), this);
+    m_despill->setToolTip(tr("去溢色：绿边/蓝边明显才开。默认关。"));
+    m_despillStrength = new QSpinBox(this);
+    m_despillStrength->setRange(0, 100);
+    m_despillStrength->setToolTip(tr("去溢色强度：0-100，默认 50。"));
+    m_feather = new QSpinBox(this);
+    m_feather->setRange(0, 5);
+    m_feather->setToolTip(tr("羽化：边缘柔和几个像素。默认 0。范围 0-5。"));
+    m_blurRadius = new QSpinBox(this);
+    m_blurRadius->setRange(0, 5);
+    m_blurRadius->setToolTip(tr("模糊半径：边缘模糊几个像素。默认 0。范围 0-5。"));
+    m_shrinkExpand = new QSpinBox(this);
+    m_shrinkExpand->setRange(-5, 5);
+    m_shrinkExpand->setToolTip(tr("收缩/扩张：负数往里缩，正数往外扩。默认 0。范围 -5 到 +5。"));
+
+    // 状态 label 要先建：任务栏（停止 + 导出日志）要往它上面写字。
+    m_statusLabel = new QLabel(tr("就绪：只修有问题的关键帧"), this);
+    auto *toolbar = new QHBoxLayout();
+    m_refineButton = PageShared::makeButton(nullptr, tr("对这帧精修"),
+                                 tr("用 ViTMatte 精修选中的关键帧。"), true, this);
+    m_undoButton = PageShared::makeButton(nullptr, tr("撤销"),
+                               tr("把这帧的 alpha 还原成精修之前。"), false, this);
+    m_resetButton = PageShared::makeButton(nullptr, tr("重置这帧"),
+                                tr("恢复默认参数，删除这帧的精修结果。"), true, this);
+    // B1：以前没有“应用到导出”——精修出的 alpha 只在 refined/ 里，
+    // 导出页读的是抠像出的 alpha，精修白做还不提示。
+    m_applyButton = PageShared::makeButton(nullptr, tr("应用到导出"),
+                                tr("把已精修的帧合并进导出用的 alpha 序列：精修过的帧用精修版，没修过的仍用原版。"),
+                                true, this);
+    toolbar->addWidget(m_refineButton);
+    toolbar->addWidget(m_undoButton);
+    toolbar->addWidget(m_resetButton);
+    toolbar->addWidget(m_applyButton);
+    toolbar->addWidget(new MatteTaskBar(m_bridge, QStringLiteral("refine"),
+                                        m_statusLabel, this));
+    toolbar->addStretch();
+
+    layout->addLayout(PageShared::labeledRow(tr("关键帧"), m_frameSpin,
+                                  tr("关键帧：第几帧有问题就修第几帧，不要全片跑。")));
+    layout->addLayout(PageShared::labeledRow(tr("模型"), m_modelCombo,
+                                  tr("模型：默认 ViTMatte 大版，头发丝更细。")));
+    layout->addLayout(PageShared::labeledRow(tr("切分阈值（threshold）"), m_threshold,
+                                  tr("切分阈值（threshold）：粗 mask 在哪切开。默认 0.5；粗 mask 太胖调高。范围 0-1。")));
+    layout->addLayout(PageShared::labeledRow(tr("核心腐蚀（core_erode）"), m_coreErode,
+                                  tr("核心腐蚀（core_erode）：白区往里缩的像素。默认 10；头发在粗 mask 里面就调大。范围 0-64。")));
+    layout->addLayout(PageShared::labeledRow(tr("外扩（outer_dilate）"), m_outerDilate,
+                                  tr("外扩（outer_dilate）：灰带往外扩的像素。默认 10；头发松调到 32。范围 0-64。")));
+    auto *despillRow = new QHBoxLayout();
+    despillRow->addWidget(m_despill);
+    despillRow->addWidget(m_despillStrength);
+    despillRow->addStretch();
+    layout->addLayout(despillRow);
+    layout->addLayout(PageShared::labeledRow(tr("羽化（px）"), m_feather,
+                                  tr("羽化：边缘柔和几个像素。默认 0。范围 0-5。")));
+    layout->addLayout(PageShared::labeledRow(tr("模糊半径（px）"), m_blurRadius,
+                                  tr("模糊半径：边缘模糊几个像素。默认 0。范围 0-5。")));
+    layout->addLayout(PageShared::labeledRow(tr("收缩/扩张（px）"), m_shrinkExpand,
+                                  tr("收缩/扩张：负数往里缩，正数往外扩。默认 0。范围 -5 到 +5。")));
+    layout->addLayout(toolbar);
+    layout->addWidget(m_statusLabel);
+    layout->addStretch();
+
+    connect(m_refineButton, &ActionButton::clicked, this, &RefinePage::onRefineClicked);
+    connect(m_undoButton, &ActionButton::clicked, this, &RefinePage::onUndoClicked);
+    connect(m_resetButton, &ActionButton::clicked, this, &RefinePage::onResetClicked);
+    connect(m_applyButton, &ActionButton::clicked, this, &RefinePage::onApplyRefinedClicked);
+    connect(m_bridge, &MatteboxBridgeClient::requestFinished, this,
+            &RefinePage::onBridgeRequestFinished);
+    loadParams();
+    // 参数改了就存：页面切换会销毁本页。
+    connect(m_threshold, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+            this, &RefinePage::saveParams);
+    for (QSpinBox *spin : {m_frameSpin, m_coreErode, m_outerDilate,
+                           m_despillStrength, m_feather, m_blurRadius,
+                           m_shrinkExpand}) {
+        connect(spin, QOverload<int>::of(&QSpinBox::valueChanged),
+                this, &RefinePage::saveParams);
+    }
+    connect(m_despill, &QCheckBox::toggled, this, &RefinePage::saveParams);
+    connect(m_modelCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &RefinePage::saveParams);
+    // 切页回来重建页面时，撤销按钮按共享 project 里的备份恢复：
+    // 备份路径记在 project 里就是为了不断这个。
+    m_undoButton->setEnabled(!m_project->undoAlphaPath.isEmpty() &&
+                             QFile::exists(m_project->undoAlphaPath));
+    refreshModels();
+}
+
+void RefinePage::loadParams() {
+    m_frameSpin->setValue(PageShared::settingsValue("mattebox/refine/frame", 0).toInt());
+    m_threshold->setValue(PageShared::settingsValue("mattebox/refine/threshold", 0.5).toDouble());
+    m_coreErode->setValue(PageShared::settingsValue("mattebox/refine/core_erode", 10).toInt());
+    m_outerDilate->setValue(PageShared::settingsValue("mattebox/refine/outer_dilate", 10).toInt());
+    m_despill->setChecked(PageShared::settingsValue("mattebox/refine/despill", false).toBool());
+    m_despillStrength->setValue(PageShared::settingsValue("mattebox/refine/despill_strength", 50).toInt());
+    m_feather->setValue(PageShared::settingsValue("mattebox/refine/feather", 0).toInt());
+    m_blurRadius->setValue(PageShared::settingsValue("mattebox/refine/blur_radius", 0).toInt());
+    m_shrinkExpand->setValue(PageShared::settingsValue("mattebox/refine/shrink_expand", 0).toInt());
+}
+
+void RefinePage::saveParams() {
+    PageShared::setSettingsValue("mattebox/refine/frame", m_frameSpin->value());
+    PageShared::setSettingsValue("mattebox/refine/threshold", m_threshold->value());
+    PageShared::setSettingsValue("mattebox/refine/core_erode", m_coreErode->value());
+    PageShared::setSettingsValue("mattebox/refine/outer_dilate", m_outerDilate->value());
+    PageShared::setSettingsValue("mattebox/refine/despill", m_despill->isChecked());
+    PageShared::setSettingsValue("mattebox/refine/despill_strength", m_despillStrength->value());
+    PageShared::setSettingsValue("mattebox/refine/feather", m_feather->value());
+    PageShared::setSettingsValue("mattebox/refine/blur_radius", m_blurRadius->value());
+    PageShared::setSettingsValue("mattebox/refine/shrink_expand", m_shrinkExpand->value());
+    // 模型下拉是异步从桥里读的：没读回来之前 currentData 是空的，
+    // 别把空字符串存进去盖掉上次选的模型。
+    const QString model = m_modelCombo->currentData().toString();
+    if (!model.isEmpty()) {
+        PageShared::setSettingsValue("mattebox/refine/model", model);
+    }
+}
+
+void RefinePage::refreshModels() {
+    if (m_pendingRequest != -1) {
+        return;
+    }
+    PageShared::sendWithRetry(this, [this] {
+        if (m_pendingRequest != -1 || !m_bridge->isRunning()) {
+            return 0;  // 有别的请求在跑，或桥没起来：别发也别重试
+        }
+        m_pendingAction = QStringLiteral("loadModels");
+        m_pendingRequest = m_bridge->sendRequest(QStringLiteral("getModelStatus"), {});
+        return m_pendingRequest;
+    });
+}
+
+void RefinePage::showEvent(QShowEvent *event) {
+    QWidget::showEvent(event);
+    // R13-1：同粗选页——关键帧上限按当前工程刷新，截了范围时提示偏移。
+    if (m_project->frames > 0) {
+        m_frameSpin->setMaximum(m_project->frames - 1);
+    }
+    QString tip = tr("关键帧：第几帧有问题就修第几帧，不要全片跑。");
+    if (m_project->startFrame > 0) {
+        tip += tr("注意：这段是从原片第 %1 帧开始截的，帧号从 0 开始数——"
+                  "第 0 帧就是原片第 %1 帧。")
+                   .arg(m_project->startFrame);
+    }
+    m_frameSpin->setToolTip(tip);
+}
+
+void RefinePage::onRefineClicked() {
+    if (m_pendingRequest != -1) {
+        return;
+    }
+    if (m_project->frameDir.isEmpty() || m_project->maskPath.isEmpty()) {
+        m_statusLabel->setText(tr("先跑完粗选跟踪，再来修有问题的帧"));
+        MatteBoxErrorLog::record(QStringLiteral("refine"), tr("对这帧精修"),
+                                 QStringLiteral("NO_MASK"),
+                                 tr("先跑完粗选跟踪，再来修有问题的帧。"));
+        return;
+    }
+    const int frame = m_frameSpin->value();
+    if (frame < 0 || (m_project->frames > 0 && frame >= m_project->frames)) {
+        m_statusLabel->setText(tr("关键帧号超出范围：这段片子共 %1 帧")
+                                   .arg(m_project->frames));
+        MatteBoxErrorLog::record(QStringLiteral("refine"), tr("对这帧精修"),
+                                 QStringLiteral("FRAME_OUT_OF_RANGE"),
+                                 tr("关键帧号 %1 超出范围：这段片子共 %2 帧。")
+                                     .arg(frame).arg(m_project->frames));
+        return;
+    }
+    saveParams();
+    // runner 要的是 image（关键帧图）/ mask（这帧的粗 mask）/ out（输出 alpha），
+    // 以前发的是 frame / frame_dir / alpha_pattern，runner 收不到 image
+    // 和 mask，必报“找不到关键帧图片或粗 mask”。
+    const QString image = QDir(m_project->frameDir)
+                              .filePath(QStringLiteral("frame_%04d.png").arg(frame));
+    const QString mask = QDir(QFileInfo(m_project->maskPath).absolutePath())
+                             .filePath(QStringLiteral("mask_%04d.png").arg(frame));
+    if (!QFile::exists(image)) {
+        m_statusLabel->setText(tr("找不到第 %1 帧的图片：%2").arg(frame).arg(image));
+        MatteBoxErrorLog::record(QStringLiteral("refine"), tr("对这帧精修"),
+                                 QStringLiteral("NO_FRAME_IMAGE"),
+                                 tr("找不到第 %1 帧的图片：%2").arg(frame).arg(image));
+        return;
+    }
+    if (!QFile::exists(mask)) {
+        m_statusLabel->setText(tr("找不到第 %1 帧的粗 mask：%2，先在粗选页跟踪")
+                                   .arg(frame).arg(mask));
+        MatteBoxErrorLog::record(QStringLiteral("refine"), tr("对这帧精修"),
+                                 QStringLiteral("NO_MASK"),
+                                 tr("找不到第 %1 帧的粗 mask：%2，先在粗选页跟踪。")
+                                     .arg(frame).arg(mask));
+        return;
+    }
+    const QString out = QDir(QDir(m_project->outDir).filePath(QStringLiteral("refined")))
+                            .filePath(QStringLiteral("alpha_%04d.png").arg(frame));
+    // 撤销备份必须在精修之前做：以前是精修完把新 alpha 拷成 .bak，
+    // 撤销等于把新 alpha 拷回新 alpha，根本没撤销。
+    // 备份路径记在共享的 project 里（不是页面成员）：切页会销毁页面，
+    // 记成员里的话切页回来撤销按钮就没了，备份文件还在磁盘上。
+    m_project->lastAlphaPath = out;
+    m_project->undoAlphaPath.clear();
+    if (QFile::exists(out)) {
+        m_project->undoAlphaPath = out + QStringLiteral(".bak");
+        QFile::remove(m_project->undoAlphaPath);  // copy 不覆盖已存在的文件，先删旧备份
+        if (!QFile::copy(out, m_project->undoAlphaPath)) {
+            m_project->undoAlphaPath.clear();
+        }
+    }
+    QJsonObject params;
+    params[QStringLiteral("window")] = QStringLiteral("精修");
+    params[QStringLiteral("model")] = m_modelCombo->currentData().toString();
+    params[QStringLiteral("image")] = image;
+    params[QStringLiteral("mask")] = mask;
+    params[QStringLiteral("out")] = out;
+    params[QStringLiteral("threshold")] = m_threshold->value();
+    params[QStringLiteral("core_erode")] = m_coreErode->value();
+    params[QStringLiteral("outer_dilate")] = m_outerDilate->value();
+    params[QStringLiteral("despill")] = m_despill->isChecked();
+    params[QStringLiteral("despill_strength")] = m_despillStrength->value();
+    params[QStringLiteral("feather")] = m_feather->value();
+    params[QStringLiteral("blur_radius")] = m_blurRadius->value();
+    params[QStringLiteral("shrink_expand")] = m_shrinkExpand->value();
+    m_pendingAction = QStringLiteral("refine");
+    m_pendingRequest = m_bridge->sendRequest(QStringLiteral("vitmatteRefine"), params,
+                                             600000);
+    if (m_pendingRequest != -1) {
+        setBusy(true);
+    }
+}
+
+void RefinePage::onUndoClicked() {
+    if (m_project->undoAlphaPath.isEmpty() || m_project->lastAlphaPath.isEmpty() ||
+        !QFile::exists(m_project->undoAlphaPath)) {
+        return;
+    }
+    // 先拷到临时文件、确认拷好了，再替换原文件：以前是删了原文件再拷，
+    // 拷失败（比如磁盘满了）原文件就没了，找不回来。
+    const QString tmp = m_project->lastAlphaPath + QStringLiteral(".undo_tmp");
+    QFile::remove(tmp);  // 上次失败可能留了临时文件，copy 不覆盖，先清掉
+    if (!QFile::copy(m_project->undoAlphaPath, tmp)) {
+        m_statusLabel->setText(tr("撤销失败：备份文件拷不出来，可能是磁盘满了"));
+        return;
+    }
+    if (QFile::exists(m_project->lastAlphaPath) && !QFile::remove(m_project->lastAlphaPath)) {
+        QFile::remove(tmp);
+        m_statusLabel->setText(tr("撤销失败：删不掉现在的 alpha 文件"));
+        return;
+    }
+    if (!QFile::rename(tmp, m_project->lastAlphaPath)) {
+        m_statusLabel->setText(tr("撤销失败：还原文件时出错"));
+        return;
+    }
+    m_undoButton->setEnabled(false);
+    m_statusLabel->setText(tr("已撤销这帧的精修"));
+}
+
+void RefinePage::onResetClicked() {
+    // B18：以前只重置几个 spin 值，不删任何文件，文档却写“清空这帧
+    // 的精修结果”——是假话。现在真删这帧的精修 alpha 和它的备份。
+    const int frame = m_frameSpin->value();
+    const QString out = QDir(QDir(m_project->outDir).filePath(QStringLiteral("refined")))
+                            .filePath(QStringLiteral("alpha_%04d.png").arg(frame));
+    bool deleted = false;
+    if (QFile::exists(out)) {
+        deleted = QFile::remove(out);
+    }
+    if (!m_project->undoAlphaPath.isEmpty() && QFile::exists(m_project->undoAlphaPath)) {
+        QFile::remove(m_project->undoAlphaPath);
+        m_project->undoAlphaPath.clear();
+    }
+    m_undoButton->setEnabled(false);
+    m_threshold->setValue(0.5);
+    m_coreErode->setValue(10);
+    m_outerDilate->setValue(10);
+    m_despill->setChecked(false);
+    m_despillStrength->setValue(50);
+    m_feather->setValue(0);
+    m_blurRadius->setValue(0);
+    m_shrinkExpand->setValue(0);
+    saveParams();
+    m_statusLabel->setText(deleted ? tr("已重置为默认值，并删除了第 %1 帧的精修结果").arg(frame)
+                                   : tr("已重置为默认值（这帧本来就没精修过）"));
+}
+
+void RefinePage::onApplyRefinedClicked() {
+    // B1：把 refined/ 里的精修 alpha 合并进导出序列。桥的 applyRefined
+    // 方法：全拷抠像 alpha 一份，再按帧号用精修版覆盖，返回合并后的
+    // pattern；导出页改用这个 pattern。
+    if (m_pendingRequest != -1) {
+        return;
+    }
+    if (m_project->alphaPattern.isEmpty()) {
+        m_statusLabel->setText(tr("先跑完抠像，再应用精修结果"));
+        MatteBoxErrorLog::record(QStringLiteral("refine"), tr("应用到导出"),
+                                 QStringLiteral("NO_ALPHA"),
+                                 tr("先跑完抠像，再应用精修结果。"));
+        return;
+    }
+    QJsonObject params;
+    params[QStringLiteral("window")] = QStringLiteral("精修");
+    params[QStringLiteral("alpha_pattern")] = m_project->alphaPattern;
+    params[QStringLiteral("refined_dir")] =
+        QDir(m_project->outDir).filePath(QStringLiteral("refined"));
+    params[QStringLiteral("out_dir")] = m_project->outDir;
+    m_pendingAction = QStringLiteral("applyRefined");
+    m_pendingRequest = m_bridge->sendRequest(QStringLiteral("applyRefined"), params,
+                                             600000);
+    if (m_pendingRequest != -1) {
+        setBusy(true);
+    }
+}
+
+void RefinePage::setBusy(bool busy) {
+    m_refineButton->setEnabled(!busy);
+    m_statusLabel->setText(busy ? tr("正在精修这帧…") : tr("就绪"));
+}
+
+void RefinePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &payload) {
+    if (id != m_pendingRequest) {
+        return;
+    }
+    m_pendingRequest = -1;
+    setBusy(false);
+    if (m_pendingAction == QStringLiteral("loadModels")) {
+        if (!ok) {
+            MatteBoxErrorLog::recordError(QStringLiteral("refine"),
+                                         tr("读模型列表"), payload);
+        }
+        if (ok) {
+            const QJsonArray models = payload.value(QStringLiteral("models")).toArray();
+            const QString saved = PageShared::settingsValue("mattebox/refine/model",
+                                                 "vitmatte_base").toString();
+            for (const QJsonValue &v : models) {
+                const QJsonObject m = v.toObject();
+                if (m.value(QStringLiteral("module")).toString() != QStringLiteral("vitmatte")) {
+                    continue;
+                }
+                // B19：MEMatte / BiRefNet 在 Phase 1 的 ViTMatte runner
+                // 里跑不了，别放进下拉让用户下完 111MB 才报错。
+                if (!m.value(QStringLiteral("supported")).toBool(true)) {
+                    continue;
+                }
+                const QString label = QStringLiteral("%1（%2）%3")
+                                          .arg(m.value(QStringLiteral("name")).toString(),
+                                               m.value(QStringLiteral("remark")).toString(),
+                                               m.value(QStringLiteral("installed")).toBool()
+                                                   ? QString()
+                                                   : tr("（未下载）"));
+                m_modelCombo->addItem(label, m.value(QStringLiteral("id")).toString());
+                if (m.value(QStringLiteral("id")).toString() == saved) {
+                    m_modelCombo->setCurrentIndex(m_modelCombo->count() - 1);
+                }
+            }
+        }
+        return;
+    }
+    if (m_pendingAction == QStringLiteral("applyRefined")) {
+        if (!ok) {
+            if (payload.value(QStringLiteral("code")).toString() ==
+                QStringLiteral("TASK_STOPPED")) {
+                m_statusLabel->setText(tr("已停止：应用精修没跑完"));
+                return;
+            }
+            MatteBoxErrorLog::recordError(QStringLiteral("refine"),
+                                         tr("应用到导出"), payload);
+            m_statusLabel->setText(tr("应用精修失败：") + PageShared::bridgeErrorText(payload));
+            return;
+        }
+        // B1：导出页从此用合并后的 alpha 序列（精修过的帧是精修版，
+        // 没修过的仍是抠像原版），不是只改了 refined/ 里那几帧。
+        m_project->alphaPattern = payload.value(QStringLiteral("alpha_pattern")).toString();
+        m_statusLabel->setText(tr("已应用到导出：共 %1 帧，其中精修过 %2 帧，去导出页导出即可。")
+                                   .arg(payload.value(QStringLiteral("frames")).toInt())
+                                   .arg(payload.value(QStringLiteral("refined_frames")).toInt()));
+        return;
+    }
+    if (!ok) {
+        if (payload.value(QStringLiteral("code")).toString() ==
+            QStringLiteral("TASK_STOPPED")) {
+            m_statusLabel->setText(tr("已停止：精修没跑完，半成品不完整"));
+            return;
+        }
+        MatteBoxErrorLog::recordError(QStringLiteral("refine"),
+                                      tr("对这帧精修"), payload);
+        m_statusLabel->setText(tr("精修失败：") + PageShared::bridgeErrorText(payload));
+        return;
+    }
+    m_project->lastAlphaPath = payload.value(QStringLiteral("alpha")).toString();
+    // 撤销只在精修前备过份时才可用：备份是 onRefineClicked 里拷的旧 alpha，
+    // 这里不要再把新 alpha 拷成 .bak（以前就是这么干的，撤销等于没撤）。
+    m_undoButton->setEnabled(!m_project->undoAlphaPath.isEmpty() &&
+                             QFile::exists(m_project->undoAlphaPath));
+    QString done = tr("精修完成：%1，未知带宽 %2px。\n修完点“应用到导出”，导出才会用精修版。")
+                       .arg(m_project->lastAlphaPath)
+                       .arg(payload.value(QStringLiteral("trimap_band")).toInt());
+    const QString despilled = payload.value(QStringLiteral("despilled_image")).toString();
+    if (!despilled.isEmpty()) {
+        done += tr("\n去溢色后的关键帧：%1").arg(despilled);
+    }
+    m_statusLabel->setText(done);
+}
+

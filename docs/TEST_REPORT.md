@@ -1109,6 +1109,9 @@ failsafe 解锁、半成品处理（PNG/EXR 留不完整帧、ProRes/MP4 删半�
    超了 1500 行，已按模板规矩在 `dev/config/source_ownership.json`
    里做 hash 钉住的责任审计（sha256 `6bac9860…cd09`，上限 1850 行，
    再长就先把停止/日志 helper 拆到 `bridge/task_control.py`）。
+   ——这条在第 22-23 轮已作废：CC 2026-12-10 15:45 指出本来就该
+   按职责拆文件，不该往一个文件里堆代码、更不该拿 hash 审计凑数，
+   桥已拆开，审计条目已删，见下面“第 22-23 轮”。
 
 ### 第 19-21 轮没修的（写清原因和位置）
 
@@ -1126,8 +1129,9 @@ failsafe 解锁、半成品处理（PNG/EXR 留不完整帧、ProRes/MP4 删半�
 3. **B6 / B13 / runner stdout / MatAnyone2 文件名 / 休眠 / 文件名超长**
    （第 10-15 轮遗留，仍未修）：见上面“第 10-15 轮没修的”第 3-8 项。
 4. **停止时 runner 忽略 SIGTERM 要等 3 秒才 SIGKILL**（第 16-18 轮遗留，
-   仍未修）：`bridge/mattebox_bridge.py` 的 `_kill_current_proc` 先
-   terminate 等 3 秒，不死再 kill。torch 的 runner 一般收到 SIGTERM
+   仍未修）：`bridge/task_control.py` 的 `_kill_current_proc` 先
+   terminate 等 3 秒，不死再 kill（第 22 轮拆分后搬了家，逻辑没变）。
+   torch 的 runner 一般收到 SIGTERM
    就退，3 秒是上限不是每次都要等。没改成更短：杀太急可能留半写文件，
    3 秒是稳妥值。
 5. **日志截断和 C++ 追加的竞态**（第 20 轮新发现，写清了影响，没修）：
@@ -1135,6 +1139,99 @@ failsafe 解锁、半成品处理（PNG/EXR 留不完整帧、ProRes/MP4 删半�
    在换名那一瞬间追加，会追加到旧文件上丢一行。丢的是日志行，
    不是业务数据，影响很小，没加跨进程文件锁（Windows 上记事本打开
    不锁文件，加锁反而可能卡住导出，和第 2 项同一个原因）。
+
+## 第 22-23 轮：按职责拆分（2026-12-10，CC 要求）
+
+起因：CC 2026-12-10 15:45 指出，`bridge/mattebox_bridge.py` 长到
+1809 行是本来就该按职责拆文件、不该往一个文件里堆代码；
+`dev/config/source_ownership.json` 里 hash 钉住的责任审计
+（sha256 `6bac9860…cd09`，上限 1850 行）是 workaround，不是修法。
+同日 15:46 又追问：除了桥，还有别的分得不对的文件吗？以后怎么维护？
+所以这一轮两件事一起做：拆桥 + 全仓库文件分工审计。
+
+### 拆了什么（接口不变，C++ 不用改）
+
+桥 1809 行 → 10 个文件，最大 567 行（`bridge/` 详见
+`docs/ARCHITECTURE.md`“文件分工表”）：`mattebox_bridge.py` 只剩
+331 行 NDJSON 协议（读请求、分发、回 JSON）；任务控制
+`task_control.py`（423 行）、错误日志 `error_log.py`（88 行）、
+视频进出 `video_io.py`（567 行）、导出校验 `export_validation.py`
+（269 行）、共用基础 `common.py`（261 行）；`models_catalog.py`、
+`download_manager.py`、`trimap.py`、`exporters.py` 本来就是分开的，
+没动。NDJSON 方法名、请求/回包形状、错误码全部没变。
+
+C++ 页面 886 + 1287 行 → 一页两个文件（`.h` + `.cpp`），最大
+499 行：导入 `mattebox_page_import.*`（263 行）、粗选
+`mattebox_page_select.*`（499 行）、抠像 `mattebox_page_matte.*`
+（441 行）、精修 `mattebox_page_refine.*`（441 行）、导出
+`mattebox_page_export.*`（363 行），共用件
+`mattebox_page_shared.*`（157 行）；旧 `mattebox_pages.h` 改成
+只 include 五个页头的薄 umbrella，旧代码的 include 不用改；
+`CMakeLists.txt` 已更新成 6 个新文件。`mattebox_main_window.cpp`
+597 行只管主窗口壳，一件事，没拆。
+
+### 人工检查（本轮主角，测试只做参考）
+
+拆的时候逐段搬、逐段对：每个搬走的函数都读了一遍，查 import、
+查循环引用、查漏搬/重搬、查切分边界串位。C++ 侧没编过（本机无 Qt6，
+见“没测过的”），所以多做了三道机械检查：新旧文件方法清单 79 个
+一个不少、一个不多；13 个新文件括号全部平衡；每个页头用到的成员
+类型、每个 cpp 用到的 Qt 类逐个对 include。
+
+### 拆分过程发现并修掉的问题（7 个）
+
+1. **拆分脚本切分边界串位**（3 处）：`task_control.py` 里多了一段
+   错误日志的常量（`_run_interruptible` 切片越界）；`common.py`
+   末尾多了 `_PREFIX_BAD`（`_as_float` 切片越界，本该只在
+   `export_validation.py` 里）；`export_validation.py` 末尾多了
+   下载管理器的单例（`_expand_pattern` 切片越界）。都删掉了。
+2. **下载单例的两行赋值漏搬**：`_download_manager = None` /
+   `_download_lock = threading.Lock()` 因为行号偏移没搬过来，
+   `downloadModel` 一调就 `NameError`。补回去了。
+3. **漏了 3 个 import**：`BridgeError`、`model_path`（common）、
+   `list_exr_compressions`（exporters）。冒烟测试抓到的，补上了。
+4. **两个测试直接调搬走的名字**：`b._synth_matte_input_video`、
+   `b.LOG_DIR` 在 `mattebox_bridge.py` 里没了。桥里重新导出
+   这两个名字做兼容；`LOG_DIR` 的 monkey-patch 改打到新家
+   `error_log.LOG_DIR` 上（打到桥上不生效，因为字符串是不可变对象，
+   桥里改绑定影响不到 `error_log` 模块）。
+5. **`bridgeErrorText` 两份实现行为一样、写法不一样**：A 版先取
+   `code` 存变量，B 版直接 `.arg(...)` 里取；都是“有 message 用
+   message，没有用 code”。统一留 A 版，行为没变。
+6. **头文件缺前置声明**（旧代码就缺，C++ 从没编过，拆的时候顺手补）：
+   `mattebox_page_import.h` 缺 `QDragEnterEvent` / `QDropEvent`，
+   `mattebox_page_refine.h` / `mattebox_page_select.h` 缺
+   `QShowEvent`。都是 override 声明里的指针参数，缺了编不过。
+7. **include 剪裁漏了 `QMimeData`**：`importVideo` 里
+   `event->mimeData()->urls()` 要 `QMimeData` 的完整定义，但类型名
+   没出现在正文里，按 token 剪裁时漏掉了。补回去了；其余按 token
+   剪裁漏的（`QKeySequence` / `QList` / `QPoint` / `QSize` /
+   `QPen` / `QPaintEvent` / `QColor`）也一并补了。
+
+### 审计结论（全仓库，见 ARCHITECTURE.md 文件分工表）
+
+- MatteBox 自己的文件现在最大 597 行（主窗口），全部在 800 行以内，
+  一个文件一件事，不用再拆。
+- 模板原样的文件不动：`dev/tests/` 13 个 1500–1718 行的测试文件、
+  `window_folder_tabs.cpp`（1539 行）、`file_browser.cpp`（1522 行）、
+  `windowing/imported/external_shadow_controller.cpp`（1647 行），
+  加 `dev/third_party/` 12 个厂商文件（最大 7094 行）。拆了会跟
+  上游模板对不上；`source_ownership.json` 里剩下的 15 条审计全是
+  模板的，MatteBox 自己的桥那条已删掉。
+- 防复发：`tests/test_bridge.py` 新增
+  `test_no_bridge_file_over_1000_lines`，桥里任何文件超 1000 行
+  测试就失败；以后加功能先拆文件，别等行数报警。
+
+### 自动测试结果（参考）
+
+- 系统 Python：75 个测试，12.8 秒，OK（3 个 EXR 测试跳过，本机
+  没装 OpenEXR，和以前一样）。
+- venv（含 OpenEXR 3.5.5）：75 个测试，12.4 秒，OK，0 跳过。
+- 冒烟：6 个 NDJSON 方法（ping / listExrCompressions / stopTask /
+  getErrorLog / getModelStatus / 未知方法）逐个调过，回包形状和
+  拆分前一致，`METHOD_UNKNOWN` 也正常。
+- C++ 拆分没编过（本机无 Qt6）：只做了上面的人工 + 机械检查，
+  Windows 上按 `docs/TESTING.md` 先编译再测。
 
 ## 没测过的（只能在 Windows 上测）
 

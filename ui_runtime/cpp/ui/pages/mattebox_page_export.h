@@ -1,0 +1,50 @@
+#pragma once
+
+// 导出页：PNG/EXR 序列、ProRes、MP4 预览。实现见 mattebox_page_export.cpp。
+
+#include "mattebox_page_shared.h"
+
+// 导出页：PNG / EXR / ProRes 4444 / MP4 预览。
+// EXR 压缩 10 种全有，默认 ZIP；DWAA/DWAB 才显示质量滑杆。
+
+class MatteboxBridgeClient;
+
+class ExportPage final : public QWidget {
+    Q_OBJECT
+public:
+    explicit ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
+                        QWidget *parent = nullptr);
+
+private slots:
+    void onFormatChanged(int index);
+    void onCompressionChanged(int index);
+    void onChooseDirClicked();
+    void onExportClicked();
+    void onOpenFolderClicked();
+    void onBridgeRequestFinished(int id, bool ok, const QJsonObject &payload);
+
+private:
+    void setBusy(bool busy);
+    void loadParams();
+    void saveParams();
+    void refreshCompressions();
+    MatteboxBridgeClient *m_bridge = nullptr;
+    MatteBoxProjectPtr m_project;
+    QComboBox *m_formatCombo = nullptr;
+    QComboBox *m_bitDepthCombo = nullptr;
+    QComboBox *m_compressionCombo = nullptr;
+    QSlider *m_dwaQuality = nullptr;
+    QLabel *m_dwaLabel = nullptr;
+    QLineEdit *m_outDirEdit = nullptr;
+    QLineEdit *m_prefixEdit = nullptr;
+    QSpinBox *m_fpsSpin = nullptr;
+    QCheckBox *m_fgCheck = nullptr;
+    QCheckBox *m_alphaCheck = nullptr;
+    QCheckBox *m_previewCheck = nullptr;
+    ActionButton *m_exportButton = nullptr;
+    ActionButton *m_openFolderButton = nullptr;
+    QLabel *m_statusLabel = nullptr;
+    MarkdownView *m_outputView = nullptr;
+    int m_pendingRequest = -1;
+    QString m_pendingAction;
+};

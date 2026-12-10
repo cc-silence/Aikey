@@ -73,6 +73,10 @@ QProcess + NDJSON 桥接。业务不改 C++，界面不绕开桥直接碰业务�
 ## Python 业务（bridge/、modules/）
 
 - 桥（`bridge/mattebox_bridge.py`）只做“收请求 → 调业务 → 回 JSON”，
+  是薄入口，不堆业务逻辑；业务按职责分在 `bridge/` 其他文件里
+  （任务控制 `task_control.py`、错误日志 `error_log.py`、视频进出
+  `video_io.py`、导出校验 `export_validation.py`，分工见
+  `docs/ARCHITECTURE.md` 文件分工表）。
   协议：NDJSON，每行一个 JSON，日志走 stderr。
   回包要么 `{"ok": true, "result": ...}`，要么
   `{"ok": false, "error": {"code": ..., "message": ...}}`；
@@ -88,6 +92,10 @@ QProcess + NDJSON 桥接。业务不改 C++，界面不绕开桥直接碰业务�
 - 不写“先这样，以后再说”的临时代码；不复制粘贴；不写死数字、死路径；
   不留死代码；不假装成功。
 - 分文件：一个文件只干一件事，一个页面一个文件，一个模型一个 runner。
+  行数超了先拆文件，别等（CC 2026-12-10 定：1809 行的桥就是这么堆
+  出来的，hash 审计不是修法）；桥有 1000 行回归测试钉着
+  （`tests/test_bridge.py` 的 `test_no_bridge_file_over_1000_lines`），
+  超了测试就失败。
 - 分文件夹：按模块/分层分，不堆在一起。
 
 ## Phase 1 已知的未验证项（不要谎称已验证）

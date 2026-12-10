@@ -1,0 +1,423 @@
+# -*- coding: utf-8 -*-
+"""任务控制：长任务的状态、停止、子进程生死、runner 调用。
+
+只管“任务在跑还是停了、子进程杀不杀得掉”。
+不管视频怎么解帧（video_io.py）、不管导出参数（export_validation.py）、
+不管日志写哪（error_log.py）。
+停止协议（CC 2026-12-10：加真实的停止按钮）：
+  长任务在工作线程跑，主循环继续读 stdin，stopTask 才能插队进来；
+  置停止标志 → 杀 runner/ffmpeg 子进程 → 等工作线程收尾（最多 10 秒）。"""
+from __future__ import annotations
+
+import atexit
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+
+from common import (
+    BRIDGE_DIR, MODULES_DIR, BridgeError, _emit, _pid_alive, log, module_dir,
+)
+
+
+# ---- 停止任务的状态（stopTask 用）----
+# 长任务在工作线程里跑，_current_task 是当前那一个任务的记录：
+#   id：原请求的 id；method：方法名；thread：工作线程；
+#   stop_event：停止标志（工作线程里的各步轮询它）；
+#   finished：工作线程结束时置位；partial：半成品信息（写了几帧、
+#   在哪个目录），停了之后回给界面，写清“不完整”。
+_task_lock = threading.Lock()
+_current_task = None
+_current_proc = None  # 正在跑的任意长任务子进程（runner / ffmpeg）
+_current_proc_lock = threading.Lock()
+LONG_METHODS = {"importVideo", "sam2Track", "matanyone2Matte",
+                "vitmatteRefine", "applyRefined", "export"}
+
+
+_current_runner = None  # 正在跑的 runner 子进程（关桥时要一起杀掉，别留孤儿占 GPU）
+_current_runner_lock = threading.Lock()
+
+
+def _stop_requested():
+    with _task_lock:
+        task = _current_task
+        return task is not None and task["stop_event"].is_set()
+
+
+def _set_partial(**kwargs):
+    """工作线程更新半成品信息（写了几帧、在哪），停了之后回给界面。"""
+    with _task_lock:
+        task = _current_task
+        if task is not None:
+            task["partial"].update(kwargs)
+
+
+def _task_partial_snapshot():
+    with _task_lock:
+        task = _current_task
+        return dict(task["partial"]) if task is not None else {}
+
+
+def _check_stop(label="任务"):
+    """各步轮询：用户点了停止就抛 TASK_STOPPED，别继续往下写。"""
+    if _stop_requested():
+        raise BridgeError(
+            "TASK_STOPPED",
+            "已停止：%s被用户停掉了，未完成的部分不算成功。\n"
+            "之前写出的文件还在原地，但不完整，不能当正式结果用；"
+            "想继续就重新点开始跑一遍。" % label)
+
+
+def _register_proc(proc):
+    with _current_proc_lock:
+        global _current_proc
+        _current_proc = proc
+
+
+def _unregister_proc(proc):
+    with _current_proc_lock:
+        global _current_proc
+        if _current_proc is proc:
+            _current_proc = None
+
+
+def _kill_current_proc():
+    """杀正在跑的长任务子进程：先 terminate，等 3 秒，不死再 kill。"""
+    with _current_proc_lock:
+        proc = _current_proc
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+        except Exception:
+            pass
+
+
+def _run_interruptible(cmd, timeout=3600, label="任务"):
+    """跑一个 ffmpeg 之类的长命令，能被停止打断。
+    以前 subprocess.run 一跑就是几十分钟，停按钮按了也没用。
+    返回 CompletedProcess；被停时抛 TASK_STOPPED。"""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    _register_proc(proc)
+    try:
+        import time
+        waited = 0.0
+        while True:
+            try:
+                out, err = proc.communicate(timeout=0.2)
+                return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+            except subprocess.TimeoutExpired:
+                waited += 0.2
+                if _stop_requested():
+                    _kill_current_proc()
+                    raise BridgeError(
+                        "TASK_STOPPED",
+                        "已停止：%s被用户停掉了，未完成的部分不算成功。" % label)
+                if waited >= timeout:
+                    _kill_current_proc()
+                    raise BridgeError(
+                        "RUNNER_FAILED",
+                        "%s跑了 %d 秒还没完，已停掉。" % (label, timeout))
+    finally:
+        _unregister_proc(proc)
+
+
+
+def current_stop_event():
+    """当前长任务的停止标志（导出逐帧查它）；没任务在跑回 None。"""
+    with _task_lock:
+        task = _current_task
+        return task["stop_event"] if task is not None else None
+
+
+def current_task():
+    """当前长任务记录（没跑回 None）。只读，不改状态。"""
+    with _task_lock:
+        return _current_task
+
+
+def try_start_task(req_id, method):
+    """占一个长任务位：没任务在跑就建一条记录并返回；已有任务在跑回 None。
+    mattebox_bridge.py 的 main() 用它，免得直接改 _current_task 全局。"""
+    global _current_task
+    with _task_lock:
+        if _current_task is not None and not _current_task["finished"].is_set():
+            return None
+        task = {"id": req_id, "method": method, "thread": None,
+                "stop_event": threading.Event(),
+                "finished": threading.Event(), "partial": {}}
+        _current_task = task
+        return task
+
+
+def finish_task(task):
+    """工作线程收尾：置 finished，清掉 _current_task（只清自己的那条）。"""
+    global _current_task
+    task["finished"].set()
+    with _task_lock:
+        if _current_task is task:
+            _current_task = None
+
+
+def _kill_current_runner():
+    """桥退出/被杀时，把正在跑的 runner 也杀掉：以前只杀桥进程，
+    runner（torch/ffmpeg，最长 1 小时）会留下来继续占显存、继续写文件。"""
+    with _current_runner_lock:
+        proc = _current_runner
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        except Exception:
+            pass
+    _kill_current_proc()
+
+
+def _on_signal(signum, frame):  # noqa: ARG001
+    _kill_current_runner()
+    sys.exit(0)
+
+
+try:
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+except (ValueError, OSError, AttributeError):
+    pass
+atexit.register(_kill_current_runner)
+
+
+def run_runner(module, payload):
+    """调 modules/<module>/runner.py 子进程，传 JSON，收 JSON。
+    runner 说 ok:true 也要验：fg/alpha/mask 列表是空的就等于没跑成，
+    不能当成功回给界面。
+    用 Popen 流式读输出：runner 在 stderr 打的 "PROGRESS <已跑> <总数> <任务>"
+    会实时转成 taskProgress 事件发给界面（进度条不再全程 0% 跑完跳 100%）；
+    stdout 里非 JSON 的行（库打的进度条之类）直接忽略，只取最后一行 JSON
+    当结果——以前 subprocess.run + splitlines()[-1] 遇到库往 stdout 打
+    进度条时，最后一行可能不是 JSON，会误报 RUNNER_BAD_OUTPUT。"""
+    runner = os.path.join(module_dir(module), "runner.py")
+    # R14-8：桥被任务管理器杀掉时，正在跑的 runner 成了孤儿，还在
+    # 往同一个输出目录写文件；用户重开软件再跑，两个 runner 交错
+    # 写同一批 mask/fg/alpha，拼出来是坏片。每个 runner 在输出目录
+    # 留 .runner.pid：上一个还活着就拦下来讲清楚，死了的算陈旧锁，
+    # 直接覆盖接着跑。
+    pid_dir = payload.get("out_dir") or os.path.dirname(
+        payload.get("out", "")) or "."
+    pid_file = os.path.join(pid_dir, ".runner.pid")
+    try:
+        os.makedirs(pid_dir, exist_ok=True)
+        if os.path.isfile(pid_file):
+            pid = 0
+            try:
+                with open(pid_file, "r") as pf:
+                    pid = int(pf.read().strip() or 0)
+            except (OSError, ValueError):
+                pid = 0
+            if not _pid_alive(pid):
+                pid = 0  # 进程没了，陈旧锁，覆盖它接着跑
+            if pid:
+                raise BridgeError(
+                    "RUNNER_STILL_RUNNING",
+                    "上一次的 %s 还在跑（进程 %d），先等它跑完，或者去"
+                    "任务管理器里结束那个 python 进程；如果它其实已经"
+                    "没了，删掉 %s 再试。" % (module, pid, pid_file))
+    except BridgeError:
+        raise
+    except OSError:
+        pass  # 锁文件写不进去不拦任务，runner 自己还会再报错
+    global _current_runner
+    proc = subprocess.Popen(
+        [sys.executable, runner],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True)
+    _register_proc(proc)
+    try:
+        with open(pid_file, "w") as pf:
+            pf.write(str(proc.pid))
+    except OSError:
+        pass
+    with _current_runner_lock:
+        _current_runner = proc
+    stdout_lines = []
+    stderr_tail = []
+
+    def _drain(stream, is_stderr):
+        for line in stream:
+            if is_stderr:
+                stderr_tail.append(line)
+                if len(stderr_tail) > 200:
+                    del stderr_tail[:-200]
+                # runner 进度：stderr 打 "PROGRESS 12 240 sam2" 这种行，
+                # 桥实时转成事件；库自己的日志行不转发，别刷爆界面。
+                if line.startswith("PROGRESS "):
+                    parts = line.split()
+                    try:
+                        done = int(parts[1])
+                        total = int(parts[2])
+                        task = parts[3] if len(parts) > 3 else module
+                        _emit({"event": "taskProgress", "data": {
+                            "task": task, "frame": done, "total": total,
+                            "percent": round(done / total * 100, 1) if total else 0,
+                        }})
+                    except (ValueError, IndexError):
+                        pass
+            else:
+                stdout_lines.append(line)
+                # R11-4：stderr 只留最后 200 行，stdout 却全留着——
+                # 库往 stdout 打几个小时日志会把内存吃光。
+                # 结果 JSON 是 runner 最后打的那行，只留最后 500 行
+                # 完全够找它（倒序找第一个能解析的 JSON 行）。
+                if len(stdout_lines) > 500:
+                    del stdout_lines[:-500]
+
+    try:
+        try:
+            proc.stdin.write(json.dumps(payload))
+            proc.stdin.close()
+        except BrokenPipeError:
+            # R11-5：runner 启动就炸了（比如没装 torch，import 就报错），
+            # stdin 已经断了——别在这里报含糊的 Broken pipe，
+            # 让下面按 returncode 走，把 runner 的 stderr 原样报给用户。
+            pass
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, False), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, True), daemon=True)
+        t_out.start()
+        t_err.start()
+        try:
+            # 轮询等 runner：一次只等 0.2 秒，中间看停止标志。
+            # 以前 proc.wait(timeout=3600) 一等就是 1 小时，停按钮
+            # 按了也得等它自己跑完，根本停不了。
+            import time
+            waited = 0.0
+            while True:
+                try:
+                    proc.wait(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    waited += 0.2
+                    if _stop_requested():
+                        _kill_current_proc()
+                        _set_partial(runner=module, stopped=True)
+                        raise BridgeError(
+                            "TASK_STOPPED",
+                            "已停止：%s被用户停掉了。\n"
+                            "runner 进程已杀掉，之前写出的文件还在输出目录里，"
+                            "但不完整，不能当正式结果用；想继续就重新点开始。"
+                            % module)
+                    if waited >= 3600:
+                        proc.kill()
+                        raise BridgeError("RUNNER_FAILED",
+                                          "模块 %s 跑了 1 小时还没完，已停掉。\n"
+                                          "换个小一点的 max-size 或切短一点再试。" % module)
+        except BridgeError:
+            # 停止时 drain 线程还在读已死的管道：先等它们收尾，
+            # 再把 TASK_STOPPED 原样抛上去，别被 finally 盖掉。
+            t_out.join(timeout=5)
+            t_err.join(timeout=5)
+            raise
+        t_out.join(timeout=5)
+        t_err.join(timeout=5)
+    finally:
+        _unregister_proc(proc)
+        with _current_runner_lock:
+            if _current_runner is proc:
+                _current_runner = None
+        # R14-8：runner 跑完（成功/失败/超时都算）就把 pid 锁清掉，
+        # 不然下次跑会被自己的旧锁拦住。
+        try:
+            if os.path.isfile(pid_file):
+                with open(pid_file, "r") as pf:
+                    if int(pf.read().strip() or 0) == proc.pid:
+                        os.remove(pid_file)
+        except (OSError, ValueError):
+            pass
+    if proc.returncode != 0:
+        err = "".join(stderr_tail).strip()[-800:] or "".join(stdout_lines).strip()[-800:]
+        raise BridgeError("RUNNER_FAILED",
+                          "模块 %s 跑失败了：\n%s" % (module, err or "没有报错信息"))
+    result = None
+    for line in reversed(stdout_lines):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            result = json.loads(line)
+            break
+        except ValueError:
+            continue  # 不是 JSON 的行（库打的日志）直接跳过，别误报
+    if not isinstance(result, dict):
+        raise BridgeError("RUNNER_BAD_OUTPUT",
+                          "模块 %s 的输出不是合法 JSON，请看日志。" % module)
+    if result.get("ok") is False:
+        # runner 明确说失败了（即使退出码是 0）：别包一层 ok:true 回给界面，
+        # 否则界面会当成功处理，后面全是错的。
+        raise BridgeError(
+            "RUNNER_FAILED",
+            "模块 %s 报错了：\n%s" % (module, result.get("error") or result))
+    if result.get("ok") is True:
+        empty = False
+        if module == "sam2":
+            empty = not result.get("masks")
+        elif module in ("matanyone2", "rvm"):
+            empty = not result.get("fg") or not result.get("alpha")
+        elif module == "vitmatte":
+            empty = not result.get("alpha")
+        if empty:
+            raise BridgeError(
+                "RUNNER_EMPTY_RESULT",
+                "模块 %s 说跑完了，但没产出任何文件（输出列表是空的），"
+                "这不算成功。请检查输入路径和模型，再看桥日志。" % module)
+    return result
+
+
+
+
+def do_stop_task(params):
+    """停掉当前正在跑的长任务（stopTask）。
+    界面上的“停止”按钮调它。流程：置停止标志 → 杀 runner/ffmpeg
+    子进程 → 等工作线程收尾（最多 10 秒）。
+    - 没任务在跑：不算错，回 stopped:false + state:idle，界面直接提示。
+    - 任务已经跑完了：回 state:finished，不用停。
+    - 10 秒还没停下来：回 stopped:false + state:stopping，别假装停了；
+      界面收到这个也要解开导航（见 C++ 侧的 failsafe），任务自己跑完
+      之后回包会被客户端丢掉（m_timedOutId）。
+    下载不在这里停：下载是后台线程，有自己的 cancelDownload。"""
+    with _task_lock:
+        task = _current_task
+    if task is None:
+        return {"stopped": False, "state": "idle", "task": None,
+                "message": "当前没有正在跑的任务，不用停。"}
+    if task["finished"].is_set():
+        return {"stopped": False, "state": "finished",
+                "task": task["method"],
+                "message": "任务已经跑完了，不用停。"}
+    task["stop_event"].set()
+    _kill_current_proc()
+    task["thread"].join(timeout=10)
+    partial = dict(task["partial"])
+    if task["thread"].is_alive():
+        return {"stopped": False, "state": "stopping",
+                "task": task["method"], "partial": partial,
+                "message": "已发停止信号，但任务 10 秒内还没停下来："
+                "runner 可能正在写一个大文件。导航已解开，任务跑完"
+                "之后不用管它；半成品在 %s 里，不完整，别当正式结果用。"
+                % (partial.get("out_dir") or partial.get("frame_dir")
+                   or "输出目录")}
+    out = partial.get("out_dir") or partial.get("frame_dir") or ""
+    msg = "已停止：%s没跑完。" % task["method"]
+    if out:
+        msg += "之前写出的文件还在 %s 里，但不完整，不能当正式结果用；" % out
+    msg += "想继续就重新点开始跑一遍。"
+    return {"stopped": True, "state": "stopped", "task": task["method"],
+            "partial": partial, "message": msg}

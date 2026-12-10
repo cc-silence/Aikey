@@ -1,0 +1,261 @@
+# -*- coding: utf-8 -*-
+"""桥的公共底座：路径、错误、参数校验、NDJSON 发送、模型/模块查找、帧号展开。
+
+只放被多个模块共用的、无业务状态的小东西。
+不放任务状态（那是 task_control.py）、不放日志（error_log.py）、
+不放任何一个方法的业务逻辑。
+CC 2026-12-10：一个文件只干一件事，1809 行堆一个文件是错的，
+拆了之后任何一个桥文件都不许再超过 1000 行（测试里有回归断言）。"""
+from __future__ import annotations
+
+import glob
+import json
+import os
+import re
+import sys
+import threading
+
+BRIDGE_DIR = os.path.dirname(os.path.abspath(__file__))
+APP_DIR = os.path.dirname(BRIDGE_DIR)
+MODELS_DIR = os.path.join(APP_DIR, "models")
+MODULES_DIR = os.path.join(APP_DIR, "modules")
+
+sys.path.insert(0, BRIDGE_DIR)
+
+from models_catalog import MODELS, by_id, by_module, recommended_id  # noqa: E402
+
+VERSION = "0.1.0"
+
+
+def log(*args):
+    print("[bridge]", *args, file=sys.stderr, flush=True)
+
+
+class BridgeError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+DEFAULTS = {
+    "sam": {
+        "model": "sam2.1_hiera_base_plus", "threshold": 0.0,
+        "fill_hole": True, "non_overlap_masks": True,
+        "track_direction": "both",
+    },
+    "matanyone2": {
+        "model": "matanyone2", "warmup": 10, "erode": 10, "dilate": 10,
+        "max_size": 1080, "memory_frames": 8, "long_term_memory": True,
+        "anchor_every_n_frames": 48, "temporal_smooth": True,
+        "temporal_smooth_strength": 0.55, "deflicker_radius": 1,
+    },
+    "vitmatte": {
+        "model": "vitmatte_base", "threshold": 0.5,
+        "core_erode": 10, "outer_dilate": 10,
+        "despill": False, "despill_strength": 50,
+        "feather": 0, "blur_radius": 0, "shrink_expand": 0,
+    },
+    "export": {
+        "format": "png_sequence", "exr_bit_depth": "16f",
+        "exr_compression": "ZIP", "dwa_quality": 45, "fps": 25,
+    },
+}
+
+# 预设：专业用户一键套参数，套完所有参数还能再单项改，不藏起来。
+PRESETS = [
+    {"id": "1080p_fast", "name": "1080p 快速",
+     "remark": "先看效果：max-size 720，warmup 5",
+     "params": {"matanyone2": {"max_size": 720, "warmup": 5},
+                "export": {"format": "png_sequence"}}},
+    {"id": "1080p_quality", "name": "1080p 画质",
+     "remark": "默认推荐：max-size 1080，warmup 10，时间平滑 0.55",
+     "params": {"matanyone2": {"max_size": 1080, "warmup": 10},
+                "export": {"format": "png_sequence"}}},
+    {"id": "4k_proxy", "name": "4K 代理",
+     "remark": "4K 先降到 1280 出 alpha 再套回原片，显存稳",
+     "params": {"matanyone2": {"max_size": 1280, "warmup": 10},
+                "export": {"format": "exr_sequence", "exr_compression": "ZIP"}}},
+    {"id": "archive", "name": "存档",
+     "remark": "EXR 16f + PIZ（有颗粒）或 ZIP，长期存档用",
+     "params": {"export": {"format": "exr_sequence", "exr_bit_depth": "16f",
+                           "exr_compression": "PIZ"}}},
+]
+
+
+def module_dir(module):
+    return os.path.join(MODULES_DIR, module)
+
+
+def module_installed(module):
+    """模块装没装：modules/<module>/runner.py 在不在。"""
+    return os.path.isfile(os.path.join(module_dir(module), "runner.py"))
+
+
+def model_path(model):
+    return os.path.join(MODELS_DIR, model["module"], model["file"])
+
+
+def require_module(module):
+    if not module_installed(module):
+        raise BridgeError(
+            "MODULE_NOT_INSTALLED",
+            "模块 %s 没装：modules/%s/ 文件夹里没有 runner.py。\n"
+            "去模型管理里看缺什么，或从安装包里把 modules/%s/ 拷回来。" % (module, module, module))
+
+
+def require_model(model_id):
+    model = by_id(model_id)
+    if model is None:
+        raise BridgeError("MODEL_UNKNOWN", "不认识这个模型：%s" % model_id)
+    if not model_supported(model):
+        # B19：MEMatte / BiRefNet / EfficientTAM / SAM3 这些在 Phase 1
+        # 的 runner 里跑不了——别等进了 runner 才报“不认识这个权重文件”，
+        # 在这里就讲清楚，界面下拉里也不列它们。
+        raise BridgeError(
+            "MODEL_UNSUPPORTED",
+            "模型 %s 在 Phase 1 里还跑不了：%s\n"
+            "请换同模块里推荐的模型（下拉里只列能跑的）。"
+            % (model["name"], model["remark"]))
+    path = model_path(model)
+    if not os.path.isfile(path):
+        raise BridgeError(
+            "MODEL_NOT_INSTALLED",
+            "模型 %s 没下载：models/%s/%s 不存在。\n"
+            "打开模型管理，下载 %s（%s）再试；也可以只拷这个文件过来。" % (
+                model["name"], model["module"], model["file"],
+                model["name"], model["remark"]))
+    # R14-6：文件在不等于文件对——手动拷错了（下了个 404 网页、
+    # 下到一半的空文件），以前要等进了 runner 加载权重才炸，
+    # 报的是 torch 的英文错。先闻一下文件头：权重是 ZIP（PK 开头）
+    # 或 pickle（\x80 开头）或 safetensors（数字长度 + JSON），
+    # 网页一定是 < 开头，空文件什么都没有。
+    try:
+        with open(path, "rb") as f:
+            head = f.read(64)
+    except OSError:
+        head = None
+    if head is not None:
+        if len(head) == 0:
+            raise BridgeError(
+                "MODEL_CORRUPT",
+                "模型文件是空的：%s\n删掉它，在模型管理里重新下载。" % path)
+        stripped = head.lstrip()
+        if stripped[:1] == b"<" or b"<html" in head.lower() \
+                or b"<!doctype" in head.lower():
+            raise BridgeError(
+                "MODEL_CORRUPT",
+                "模型文件 %s 看起来是个网页，不是权重（可能是下载时"
+                "链接错了，下回来个 404 页面）。\n删掉它，在模型管理"
+                "里重新下载；手动拷的话，去核对一下文件头是不是 PK "
+                "或 \x80 开头。" % path)
+    return model, path
+
+
+def _as_int(params, key, default, minimum, maximum, label):
+    """取整型参数：不是数字、超出范围都报清楚错，不让它在后面炸成
+    INTERNAL_ERROR 或静默变成别的值。"""
+    raw = params.get(key, default)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise BridgeError("PARAM_INVALID",
+                          "参数 %s 不是数字：%r，请改成 %d 到 %d 之间的整数。"
+                          % (label, raw, minimum, maximum))
+    if value < minimum or value > maximum:
+        raise BridgeError("PARAM_INVALID",
+                          "参数 %s 超出范围：%d，只能在 %d 到 %d 之间。"
+                          % (label, value, minimum, maximum))
+    return value
+
+
+def _as_float(params, key, default, minimum, maximum, label):
+    raw = params.get(key, default)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise BridgeError("PARAM_INVALID",
+                          "参数 %s 不是数字：%r。" % (label, raw))
+    if value < minimum or value > maximum:
+        raise BridgeError("PARAM_INVALID",
+                          "参数 %s 超出范围：%s，只能在 %s 到 %s 之间。"
+                          % (label, value, minimum, maximum))
+    return value
+
+
+
+_emit_lock = threading.Lock()
+
+
+def _emit(obj):
+    # 多线程都会调（下载回调 + runner 进度转发）：加锁，别让两行 JSON
+    # 交错写坏一行，界面解析不到就丢事件。
+    with _emit_lock:
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+
+def _pid_alive(pid):
+    """pid 对应的进程还活着吗（锁文件/ pid 文件里读出来的）？"""
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _remove_quiet(path):
+    """删一个文件，删不掉就算了（别让清理失败盖掉真正的错）。"""
+    try:
+        if path and os.path.isfile(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+_RUNNABLE_FILES = {
+    "vitmatte": {"vitmatte_s_dis.pth", "vitmatte_b_dis.pth"},
+}
+
+
+def model_supported(model):
+    """这个模型在 Phase 1 里能不能跑（不只是能不能下）。"""
+    if model["module"] == "vitmatte":
+        return model["file"].lower() in _RUNNABLE_FILES["vitmatte"]
+    if model["module"] == "sam2":
+        return "efficienttam" not in model["id"] and "sam3" not in model["id"]
+    if model["module"] == "rvm":
+        return False
+    if model["id"] == "videomama":
+        return False
+    return True
+
+
+def _expand_pattern(pattern):
+    """把 fg_%04d.png 这种通配符展开成排好序的文件列表。
+    只认纯数字帧号的文件：R20——帧文件夹里混进一个
+    frame_0005_backup.png，`frame_*.png` 也会把它匹配进来，
+    多算一帧，导出报帧数对不上。%04d 还原成“纯数字”的正则再过一遍，
+    位数不限（MatAnyone2 输出也可能是 5 位数）。"""
+    import glob
+    import re
+    if "%" in pattern:
+        # R14-4：目录部分先 escape——视频名里有 [ ] * ? 时，
+        # glob 会把它们当通配符，文件明明在却一个都找不回来。
+        # 只 escape 目录，文件名里的 %04d 还是要换成 *。
+        d, f = os.path.split(pattern)
+        glob_pattern = os.path.join(
+            glob.escape(d), re.sub(r"%\d*d", "*", f))
+        files = sorted(glob.glob(glob_pattern))
+        # 注意：re.sub 的替换串里 \d 会报 bad escape，必须用函数替换，
+        # 返回值才按原样用。
+        name_re = re.compile(
+            "^" + re.sub(r"%\d*d", lambda m: r"\d+", re.escape(f)) + "$")
+        files = [p for p in files
+                 if name_re.match(os.path.basename(p))]
+    else:
+        files = [pattern] if os.path.isfile(pattern) else []
+    return files
+
