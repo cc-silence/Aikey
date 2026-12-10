@@ -108,13 +108,19 @@ QString exportLog(const QString &windowKey, QWidget *parent) {
     const QStringList lines = errorLines(windowKey);
     if (lines.isEmpty()) {
         // CC 的要求：没有出错日志就弹提示，别导出一个空文件。
-        // 但要分清两种情况：文件根本不存在（真没有）vs 文件在但打不开
-        // （被别的程序占住了）——后者说“没有出错日志”是假话，用户会
-        // 以为没出过错。打不开就直说打不开，让他关掉占用的程序再试。
+        // 但要分清三种情况：文件根本不存在（真没有）vs 文件在但打不开
+        // （被别的程序占住了）vs 文件在、能打开、就是空的（也没出过错）。
+        // 以前只要文件在就说“打不开”，空文件也会误报——空日志是
+        // “没有出错日志”，不是“打不开”。打不开就直说打不开，
+        // 让他关掉占用的程序再试。
         if (QFile::exists(logFilePath(windowKey))) {
-            return QStringLiteral("导出失败：%1 的错误日志文件打不开，"
-                                  "可能被别的程序占住了，关掉那个程序再试。")
-                .arg(windowName(windowKey));
+            QFile probe(logFilePath(windowKey));
+            if (!probe.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                return QStringLiteral("导出失败：%1 的错误日志文件打不开，"
+                                      "可能被别的程序占住了，关掉那个程序再试。")
+                    .arg(windowName(windowKey));
+            }
+            // 能打开但没行 = 空文件 = 真没出过错。
         }
         return QStringLiteral("这个窗口没有出错日志");
     }
@@ -134,8 +140,25 @@ QString exportLog(const QString &windowKey, QWidget *parent) {
     if (!out.open(QIODevice::WriteOnly | QIODevice::Text)) {
         return QStringLiteral("导出失败：写不进 %1，换个地方再试。").arg(path);
     }
+    // R19：以前写失败不检查——磁盘满了写到一半断了，还会回
+    // “已导出 N 条”，用户拿着半截文件以为全导出来了。
+    // 每行都查返回值，写完再 flush + 查 error()，失败就直说。
     for (const QString &line : lines) {
-        out.write((line + QStringLiteral("\n")).toUtf8());
+        if (out.write((line + QStringLiteral("\n")).toUtf8()) < 0) {
+            out.close();
+            return QStringLiteral("导出失败：写到 %1 时出错了（磁盘可能满了），"
+                                  "文件不完整，腾点地方再试。").arg(path);
+        }
+    }
+    if (!out.flush() || out.error() != QFile::NoError) {
+        out.close();
+        return QStringLiteral("导出失败：写到 %1 时出错了（磁盘可能满了），"
+                              "文件不完整，腾点地方再试。").arg(path);
+    }
+    out.close();
+    if (out.error() != QFile::NoError) {
+        return QStringLiteral("导出失败：写到 %1 时出错了（磁盘可能满了），"
+                              "文件不完整，腾点地方再试。").arg(path);
     }
     return QStringLiteral("已导出 %1 条出错日志到 %2")
         .arg(lines.size())

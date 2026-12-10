@@ -120,6 +120,14 @@
       "regression_evidence": "popup_lifetime_contract and title_menu_contract on Windows and input-isolated Linux, including trailingMenuCommandsRetireWithTheirRow, menuPressDragReleaseInvokesTheFinalCommand, delayed row-open admission and existing embedded QWidgetAction and reorder cases; current source acceptance pending.",
       "source_sha256": "6d1b4ece8ce5e1865a561cd57276d86498ffab50af48e9d0f56221a95570fb60",
       "max_lines": 1513
+    },
+    "bridge/mattebox_bridge.py": {
+      "owner": "MatteBox bridge NDJSON request dispatch and long-task lifecycle",
+      "responsibility": "Owns the NDJSON protocol (request dispatch, worker-thread long tasks, stopTask, per-window error logs, export validation, trimmed-segment temp video synthesis, refined-alpha merge) and delegates model work to modules/<model>/runner.py. No C++ page may bypass it for business state.",
+      "split_plan": "If it grows past 1850 lines, move a complete responsibility behind its existing owner: first the stop/log helpers into bridge/task_control.py, then export validation into bridge/export_params.py. Do not split by moving arbitrary functions to dodge the line rule.",
+      "regression_evidence": "tests/test_bridge.py (26 tests), tests/test_stop.py (10 tests), tests/test_export.py (11 tests), tests/test_trimap.py (6 tests), tests/test_download_manager.py (9 tests) — 74 tests total, 74 passing, 3 skipped (no OpenEXR on system Python) as of rounds 19-21. Rounds 19-21 regression tests: partial temp-video rejection, stale refined-merge cleanup, empty error log not unreadable, cancel-then-immediately-redownload, old download thread finishing must not kick the new queued task, stray files not counted as frames.",
+      "source_sha256": "6bac98607ebe721b7c6a4b08b281da4e2bb8559cb5f58ec717bf514b69accd09",
+      "max_lines": 1850
     }
   },
   "imported": {

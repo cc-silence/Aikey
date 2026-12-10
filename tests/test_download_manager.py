@@ -224,6 +224,78 @@ class TestDownloadManager(unittest.TestCase):
         finally:
             httpd.shutdown()
 
+    def test_cancel_then_restart_same_model(self):
+        # R20：取消一个下载、立刻点同一个模型重下——旧线程还没退出，
+        # 锁还在自己进程手里。以前直接报“另一个 MatteBox 正在下”，
+        # 把自己当成别人；现在等旧线程收尾放锁后正常下完。
+        import socketserver as _ss
+
+        payload = b"y" * (2 * 1024 * 1024)  # 2MB
+
+        class SlowHandler(http.server.BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+
+            def do_GET(self):
+                start = 0
+                range_hdr = self.headers.get("Range")
+                if range_hdr:
+                    start = int(range_hdr.split("=")[1].split("-")[0])
+                body = payload[start:]
+                self.send_response(206 if range_hdr else 200)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+                for i in range(0, len(body), 64 * 1024):
+                    self.wfile.write(body[i:i + 64 * 1024])
+                    time.sleep(0.02)
+
+            def log_message(self, *args):
+                pass
+
+        httpd = _ss.TCPServer(("127.0.0.1", 0), SlowHandler)
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                mgr = DownloadManager(d)
+                model = self._model("http://127.0.0.1:%d/slow.bin" % port)
+                model["file"] = "slow.bin"
+                model["sha256"] = hashlib.sha256(payload).hexdigest()
+                model["size_mb"] = len(payload) / 1024 / 1024
+                task1 = mgr.start(model)
+                time.sleep(0.4)
+                mgr.cancel("test_model")
+                self.assertEqual(wait_for(task1, timeout=10), "cancelled")
+                task2 = mgr.start(model)  # 立刻重下，不能报错
+                self.assertEqual(wait_for(task2, timeout=30), "done")
+                self.assertTrue(os.path.isfile(task2.dest))
+                self.assertEqual(os.path.getsize(task2.dest), len(payload))
+        finally:
+            httpd.shutdown()
+
+    def test_old_thread_finish_does_not_kick_new_task(self):
+        # R20：取消后立刻重下，新任务排了队，旧线程收尾时不能按 id
+        # 把新任务踢出队列——以前新任务永远卡在 queued，界面看着
+        # 在排队其实永远轮不到它。
+        from download_manager import DownloadTask
+        with tempfile.TemporaryDirectory() as d:
+            mgr = DownloadManager(d, max_parallel=1)
+            m = self._model("http://127.0.0.1:1/x")
+            old = DownloadTask(m, d, on_done=mgr._task_finished)
+            new = DownloadTask(m, d, on_done=mgr._task_finished)
+            mgr._tasks["test_model"] = new
+            mgr._queue = ["test_model"]
+            new.status = "queued"
+            mgr._task_finished(old)  # 旧线程收尾
+            # 新任务应该被启动（状态变成 downloading），而不是被踢出队列：
+            self.assertEqual(new.status, "downloading")
+            self.assertNotIn("test_model", mgr._queue)
+            wait_for(new, timeout=10)
+
     def test_html_page_is_rejected(self):
         # 回归测试：仓库主页当下载地址时，下到的是 HTML 不是权重，
         # 必须报错，不能把网页存成 .pth。

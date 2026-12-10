@@ -152,8 +152,9 @@ Resolve 里：MOV/序列放 V2，背景放 V1。Nuke 里：Read 前景 + Read al
 
 - 通过（Linux 本机）：Python 语法、NDJSON 桥往返、模块/模型缺失时桥报
   MODULE_NOT_INSTALLED / MODEL_NOT_INSTALLED、下载器（小文件）、
-  trimap、PNG/EXR 导出、导入解帧。C++ 页面置灰（缺模块藏起对应页）是
-  Windows 上才跑得到的逻辑，本机没编过 C++，待 Windows 实测。
+  trimap、PNG/EXR 导出、导入解帧。C++ 页面置灰（缺模块的页置灰、
+  不是藏起来）是 Windows 上才跑得到的逻辑，本机没编过 C++，
+  待 Windows 实测。
 - 待 Windows 实测：C++ 编译、Qt 6.11 MSVC 构建、界面、5060 Ti 推理、真实素材质量。
 - 测试报告：`docs/TEST_REPORT.md`（每次跑完测试更新）。
 

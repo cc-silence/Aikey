@@ -399,8 +399,10 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge, QWidget *pa
 
 void MatteBoxMainWindow::onTaskRunningChanged(bool running) {
     // 任务进行中锁住左导航（CC 2026-12-10 决定）：锁住时 6 个页按钮 +
-    // 左下角设置按钮全部禁用，tooltip 写“任务进行中，跑完才能切页”。
-    // 解开时按缺模块状态恢复（缺模块的页还是置灰的）。
+    // 左下角设置按钮全部禁用，tooltip 写“任务进行中，点“停止”停掉它
+    // 再切页，或等它跑完”。解开时按缺模块状态恢复（缺模块的页还是置灰的）。
+    // R19：以前提示只写“等它跑完”，没提停止按钮——用户不知道有
+    // 停止按钮能主动解开，会干等最长 60 分钟。
     // 解锁的办法：任务跑完 / 失败 / 超时自动解开；用户点各页工具栏的
     // “停止”按钮主动停（同日 CC 决定加的真实停止按钮）；关窗口也会
     // 停桥（closeEvent）。见 docs/ARCHITECTURE.md 的停止协议。
@@ -417,7 +419,7 @@ void MatteBoxMainWindow::navigateToPage(int page) {
     // 锁住时不允许切页：导航按钮本身已禁用，这里是第二道拦，
     // 防着快捷键/程序调用绕开按钮直接调进来。
     if (m_navLocked && page != m_page) {
-        AppToast::show(this, tr("任务进行中，先等它跑完才能切页。"),
+        AppToast::show(this, tr("任务进行中：点“停止”停掉它再切页，或等它跑完。"),
                        AppToast::Level::Warning);
         return;
     }
@@ -437,7 +439,7 @@ void MatteBoxMainWindow::showPage(int page) {
     // 万一以后有别的调用方直接调 showPage，锁也不能被绕开。
     // 同一页重进不算切页（page == m_page 时下面直接 return）。
     if (m_navLocked && page != m_page) {
-        AppToast::show(this, tr("任务进行中，先等它跑完才能切页。"),
+        AppToast::show(this, tr("任务进行中：点“停止”停掉它再切页，或等它跑完。"),
                        AppToast::Level::Warning);
         return;
     }

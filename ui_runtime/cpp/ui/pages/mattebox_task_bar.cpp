@@ -57,8 +57,18 @@ void MatteTaskBar::onTaskRunningChanged(bool running) {
 }
 
 void MatteTaskBar::onStopClicked() {
+    if (m_bridge->isStopInProgress()) {
+        // R20：停止按钮连点——第 2 下开始已经在停了，以前显示
+        // “没有正在跑的任务，不用停。”，是错的：任务还在停，
+        // 只是还没停下来。讲清楚，别让用户以为任务没了、停止没点上。
+        // （平时点过一次按钮就禁用了，这里是防键盘/重复事件钻进来。）
+        if (m_statusLabel) {
+            m_statusLabel->setText(tr("正在停止，请稍等…"));
+        }
+        return;
+    }
     if (!m_bridge->stopCurrentTask()) {
-        // 没任务在跑，或已经在停了：按钮平时是禁用的，走到这里是误触。
+        // 没任务在跑：按钮平时是禁用的，走到这里是误触。
         if (m_statusLabel) {
             m_statusLabel->setText(tr("没有正在跑的任务，不用停。"));
         }

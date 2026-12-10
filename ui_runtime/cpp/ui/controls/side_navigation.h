@@ -56,7 +56,7 @@ public:
   // 任务进行中锁住左导航（CC 2026-12-10 决定），任务跑着不允许切页，
   // 等用户点了“停止”或任务跑完再解开。
   // 锁住时 6 个页按钮 + 左下角设置按钮全部禁用，tooltip 写
-  // “任务进行中，跑完才能切页”；解开后恢复各自的可用状态。
+  // “任务进行中，点“停止”停掉它再切页，或等它跑完。”；解开后恢复各自的可用状态。
   void setNavigationLocked(bool locked);
   bool navigationLocked() const { return m_navigationLocked; }
 public slots:

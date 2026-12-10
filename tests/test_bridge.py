@@ -373,6 +373,132 @@ class TestBridgeHelpers(unittest.TestCase):
                 b._expand_pattern(os.path.join(sub, "frame_%04d.png")),
                 [p])
 
+    def test_expand_pattern_ignores_stray_files(self):
+        # R20：帧文件夹里混进 frame_0005_backup.png，裸 glob 会把它
+        # 数成一帧，导出报帧数对不上。只认纯数字帧号的文件。
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__),
+                                        "..", "bridge"))
+        import mattebox_bridge as b
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("frame_0000.png", "frame_0001.png",
+                         "frame_0005_backup.png", "note.txt"):
+                open(os.path.join(d, name), "wb").write(b"fake")
+            self.assertEqual(
+                b._expand_pattern(os.path.join(d, "frame_%04d.png")),
+                [os.path.join(d, "frame_0000.png"),
+                 os.path.join(d, "frame_0001.png")])
+            for name in ("alpha_0000.png", "alpha_0001_x.png"):
+                open(os.path.join(d, name), "wb").write(b"fake")
+            self.assertEqual(
+                b._expand_pattern(os.path.join(d, "alpha_%04d.png")),
+                [os.path.join(d, "alpha_0000.png")])
+
+    def test_synth_matte_input_rejects_partial_tmp(self):
+        # R20：上次拼临时视频拼到一半被停掉，留下的半截文件 mtime
+        # 比帧还新，以前直接复用它，抠出来是坏片还不报错。
+        # 现在用 ffprobe 数帧数校验，对不上就重拼。
+        import shutil
+        if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+            self.skipTest("没有 ffmpeg/ffprobe")
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__),
+                                        "..", "bridge"))
+        import mattebox_bridge as b
+        with tempfile.TemporaryDirectory() as d:
+            frames_dir = os.path.join(d, "frames")
+            os.makedirs(frames_dir)
+            for i in range(5):
+                subprocess.run(
+                    ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                     "-i", "color=c=red:s=64x48:d=0.1", "-frames:v", "1",
+                     os.path.join(frames_dir, "frame_%04d.png" % i)],
+                    check=True)
+            # 临时视频在帧文件夹的父目录，名字是 <视频名>_matte_input.mp4：
+            tmp = os.path.join(d, "clip_matte_input.mp4")
+            with open(tmp, "wb") as f:
+                f.write(b"garbage-partial-video")
+            os.utime(tmp, None)  # mtime 比帧新，旧逻辑会直接复用
+            got = b._synth_matte_input_video(
+                frames_dir, os.path.join(d, "clip.mp4"), 25)
+            self.assertEqual(got, tmp)
+            proc = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=nb_frames", "-of", "csv=p=0", tmp],
+                capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(int(proc.stdout.strip()), 5)
+
+    def test_apply_refined_clears_stale_merged(self):
+        # R20：换个更短的片子再点“应用到导出”，上次合并的多余帧
+        # 还留在 refined_merged/ 里，导出会把它们也算进去，帧数对不上。
+        try:
+            import PIL.Image
+            import numpy as np
+        except ImportError:
+            self.skipTest("没有 PIL/numpy")
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__),
+                                        "..", "bridge"))
+        import mattebox_bridge as b
+        with tempfile.TemporaryDirectory() as d:
+            matte = os.path.join(d, "matte")
+            refined = os.path.join(d, "refined")
+            out = os.path.join(d, "out")
+            os.makedirs(matte)
+            os.makedirs(refined)
+            for i in range(3):
+                PIL.Image.fromarray(
+                    np.full((4, 4), 100, np.uint8)).save(
+                        os.path.join(matte, "alpha_%04d.png" % i))
+            PIL.Image.fromarray(np.full((4, 4), 200, np.uint8)).save(
+                os.path.join(refined, "alpha_0001.png"))
+            r = b.do_apply_refined({
+                "alpha_pattern": os.path.join(matte, "alpha_%04d.png"),
+                "refined_dir": refined, "out_dir": out})
+            self.assertEqual(r["frames"], 3)
+            # 换成只有 2 帧的片子（同名输出目录复用）再合并：
+            for f in os.listdir(matte):
+                os.remove(os.path.join(matte, f))
+            for i in range(2):
+                PIL.Image.fromarray(
+                    np.full((4, 4), 100, np.uint8)).save(
+                        os.path.join(matte, "alpha_%04d.png" % i))
+            r2 = b.do_apply_refined({
+                "alpha_pattern": os.path.join(matte, "alpha_%04d.png"),
+                "refined_dir": refined, "out_dir": out})
+            self.assertEqual(r2["frames"], 2)
+            merged = sorted(os.listdir(os.path.join(out, "refined_merged")))
+            self.assertEqual(merged, ["alpha_0000.png", "alpha_0001.png"])
+
+    def test_get_error_log_empty_file_not_unreadable(self):
+        # R20：空日志文件不是“打不开”——文件在、能打开、没行 =
+        # 这个窗口真没出过错。以前只要文件在就报 unreadable，空日志
+        # 导出会说“打不开”，是错的。
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__),
+                                        "..", "bridge"))
+        import mattebox_bridge as b
+        with tempfile.TemporaryDirectory() as d:
+            old_log_dir = b.LOG_DIR
+            b.LOG_DIR = d
+            try:
+                # 空文件：
+                open(os.path.join(d, "抠像.log"), "w").close()
+                r = b.do_get_error_log({"window": "抠像"})
+                self.assertEqual(r["count"], 0)
+                self.assertFalse(r["unreadable"])
+                # 有一行错的：
+                with open(os.path.join(d, "抠像.log"), "w",
+                          encoding="utf-8") as f:
+                    f.write("[2026-12-10 10:00:00] [抠像] [export] "
+                            "错码=DISK_FULL | 原因=磁盘满了\n")
+                r2 = b.do_get_error_log({"window": "抠像"})
+                self.assertEqual(r2["count"], 1)
+                self.assertFalse(r2["unreadable"])
+                # 没文件：count 0，也不算打不开：
+                r3 = b.do_get_error_log({"window": "导出"})
+                self.assertEqual(r3["count"], 0)
+                self.assertFalse(r3["unreadable"])
+            finally:
+                b.LOG_DIR = old_log_dir
+
 
 if __name__ == "__main__":
     unittest.main()

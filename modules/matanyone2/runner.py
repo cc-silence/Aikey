@@ -86,9 +86,17 @@ def main():
         max_size=max_size,
     )
     import glob
+    import re
     # R14-4：out_dir 里可能有视频名带的 [ ] * ?，先 escape 目录部分。
-    fg = sorted(glob.glob(os.path.join(glob.escape(out_dir), "**", "fg_*.png"), recursive=True))
-    alpha = sorted(glob.glob(os.path.join(glob.escape(out_dir), "**", "alpha_*.png"), recursive=True))
+    # R20：只认纯数字帧号——输出目录里混进 fg_0001_backup.png 这种
+    # 也会被 fg_*.png 匹配到，多算一帧，前景/alpha 帧数就对不上。
+    _num = re.compile(r"^(fg|alpha)_\d+\.png$")
+    fg = sorted(p for p in glob.glob(
+        os.path.join(glob.escape(out_dir), "**", "fg_*.png"),
+        recursive=True) if _num.match(os.path.basename(p)))
+    alpha = sorted(p for p in glob.glob(
+        os.path.join(glob.escape(out_dir), "**", "alpha_*.png"),
+        recursive=True) if _num.match(os.path.basename(p)))
     if not fg or not alpha:
         fail("MatAnyone2 跑完了，但没产出前景/alpha 图片（输出目录 %s 里没找到 "
              "fg_*.png / alpha_*.png），这不算成功，请看日志。" % out_dir)

@@ -332,23 +332,39 @@ def _run_interruptible(cmd, timeout=3600, label="任务"):
 # 界面发请求时带 params["window"]（如“抠像”），桥按它分文件。
 # C++ 界面也往同一个文件里记自己那边的本地校验错，格式一样。
 LOG_DIR = os.path.join(APP_DIR, "logs")
+LOG_MAX_BYTES = 1024 * 1024  # 单个窗口的日志超过 1MB 就截到最后 1000 行
+LOG_MAX_LINES = 1000
+_log_lock = threading.Lock()
 _WINDOW_FILE_SAFE = set('/\\:*?"<>|')
 
 
 def _log_error(window, method, code, message):
-    """记一条出错日志。window 为空时归到“桥”下面。"""
+    """记一条出错日志。window 为空时归到“桥”下面。
+    文件超过 1MB 时截到最后 1000 行，免得跑得久的任务把日志目录
+    撑满（R20：日志目录满了）。截断是写临时文件再换名，换名是原子的；
+    但 C++ 界面也往同一个文件里追加，换名那一瞬间它可能追加到旧文件
+    上丢一行——丢的是日志行，不是业务数据，可以接受。"""
     name = (window or "桥").strip() or "桥"
     name = "".join(c if c not in _WINDOW_FILE_SAFE else "_" for c in name)
+    path = os.path.join(LOG_DIR, name + ".log")
     try:
-        os.makedirs(LOG_DIR, exist_ok=True)
-        import datetime
-        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        flat = "；".join(str(message).splitlines()).strip()
-        line = ("[%s] [%s] [%s] 错码=%s | 原因=%s\n"
-                % (ts, name, method, code, flat))
-        with open(os.path.join(LOG_DIR, name + ".log"), "a",
-                  encoding="utf-8") as f:
-            f.write(line)
+        with _log_lock:
+            os.makedirs(LOG_DIR, exist_ok=True)
+            import datetime
+            ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            flat = "；".join(str(message).splitlines()).strip()
+            line = ("[%s] [%s] [%s] 错码=%s | 原因=%s\n"
+                    % (ts, name, method, code, flat))
+            if (os.path.isfile(path)
+                    and os.path.getsize(path) > LOG_MAX_BYTES):
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    kept = f.readlines()[-LOG_MAX_LINES:]
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.writelines(kept)
+                os.replace(tmp, path)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(line)
     except OSError:
         pass  # 日志写不进去不能把正事也拦下来
 
@@ -815,9 +831,10 @@ def _extract_frames_inner(path, info, frame_dir, start_frame=0, end_frame=-1,
     # 重复导入会复用同一个帧文件夹：先清掉上次的 frame_*.png，
     # 否则这次范围更短（比如只取前 10 帧）时，旧的多余帧还留在里面，
     # 帧数数出来是错的，SAM2 还会去跟踪那些根本不存在的旧帧。
-    # 只删 frame_*.png，不动文件夹里别的东西。
+    # 只删纯数字帧号的文件（走 _expand_pattern）：用户放进去的
+    # frame_0005_backup.png 这种不是解出来的帧，别替他删掉。
     import glob
-    for old in glob.glob(os.path.join(glob.escape(frame_dir), "frame_*.png")):
+    for old in _expand_pattern(os.path.join(frame_dir, "frame_%04d.png")):
         try:
             os.remove(old)
         except OSError:
@@ -985,18 +1002,49 @@ def do_sam2_track(params):
     return result
 
 
+def _remove_quiet(path):
+    """删一个文件，删不掉就算了（别让清理失败盖掉真正的错）。"""
+    try:
+        if path and os.path.isfile(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def _matte_input_valid(tmp, expected_frames):
+    """临时视频能不能用：ffprobe 数出来的帧数必须和帧文件夹里一样。
+    只比 mtime 不够——上次拼到一半被停掉/被杀掉会留半截文件，
+    mtime 比帧还新，以前会直接复用它，抠出来是坏片还不报错。
+    读不出帧数就当不能用，重拼一段（慢几秒，好过出坏片）。"""
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=nb_frames", "-of", "csv=p=0", tmp],
+            capture_output=True, text=True, timeout=30)
+        if proc.returncode != 0:
+            return False
+        return int(proc.stdout.strip()) == expected_frames
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
 def _synth_matte_input_video(frame_dir, video, fps):
     """导入截了范围时（R13-2），抠像不能直接喂原片视频：MatAnyone2
     要的是视频 + 视频第一帧的 mask，而 mask 是截取段第一帧的——
     直接喂原片，mask 对的是原片第 N 帧，抠出来全程错位还不报错。
     这里用解出来的帧拼一段临时视频（CRF 16，接近无损）喂给抠像，
-    帧号和 mask 就对上了。帧没变过就不重拼（按最新帧的 mtime 判断）。
+    帧号和 mask 就对上了。帧没变过就不重拼（按最新帧的 mtime 判断，
+    再加 ffprobe 帧数校验——半截文件 mtime 也比帧新，不能只信 mtime）。
+    拼失败/被停掉时把半截临时视频删掉，别留给下次复用。
     """
     import glob
     stem = os.path.splitext(os.path.basename(video or "clip"))[0]
     tmp = os.path.join(os.path.dirname(frame_dir) or ".",
                        stem + "_matte_input.mp4")
-    frames = sorted(glob.glob(os.path.join(glob.escape(frame_dir), "frame_*.png")))
+    # R20：别用裸 glob 读 frame_*.png——混进 frame_0005_backup.png
+    # 也会被数成一帧，ffprobe 校验的帧数就对不上，每次都重拼。
+    # 走 _expand_pattern，只认纯数字帧号。
+    frames = _expand_pattern(os.path.join(frame_dir, "frame_%04d.png"))
     if not frames:
         raise BridgeError(
             "NO_FRAME_DIR",
@@ -1015,8 +1063,10 @@ def _synth_matte_input_video(frame_dir, video, fps):
         # 一半新一半旧的帧。
         newest = 0
     if os.path.isfile(tmp) and os.path.getmtime(tmp) >= newest:
-        log("抠像输入是截取段：复用临时视频 %s" % tmp)
-        return tmp
+        if _matte_input_valid(tmp, len(frames)):
+            log("抠像输入是截取段：复用临时视频 %s" % tmp)
+            return tmp
+        log("抠像输入是截取段：旧临时视频帧数对不上，重拼一段 %s" % tmp)
     pattern = os.path.join(frame_dir, "frame_%04d.png")
     ffmpeg_err = ""
     try:
@@ -1036,10 +1086,13 @@ def _synth_matte_input_video(frame_dir, video, fps):
     except BridgeError:
         # 停止要原样抛上去，别被下面当成“没 ffmpeg”走 OpenCV 兜底
         # 继续拼——用户都点了停止了，兜底也是白拼。
+        # 半截临时视频要删掉：不删的话它 mtime 比帧新，下次会被复用。
+        _remove_quiet(tmp)
         raise
     except FileNotFoundError:
         ffmpeg_err = "没找到 ffmpeg"
     # 没有 ffmpeg：OpenCV 兜底写一段 mp4v 编码的临时视频。
+    # 兜底里任何一步失败，半截临时视频也要删掉，原因同上。
     try:
         import cv2
         first = cv2.imread(frames[0])
@@ -1067,7 +1120,12 @@ def _synth_matte_input_video(frame_dir, video, fps):
         vw.release()
         log("抠像输入是截取段：ffmpeg 不在，用 OpenCV 拼了临时视频 %s" % tmp)
         return tmp
+    except BridgeError:
+        # 兜底里读帧失败/被停掉：半截临时视频删掉，别留给下次复用。
+        _remove_quiet(tmp)
+        raise
     except ImportError:
+        _remove_quiet(tmp)
         raise BridgeError(
             "NO_EXTRACT_TOOL",
             "导入截了范围，抠像要先拼一段临时视频，但没有 ffmpeg 也没有 "
@@ -1196,7 +1254,9 @@ def do_apply_refined(params):
     if not matte_files:
         raise BridgeError("EXPORT_NO_FRAMES",
                           "没找到抠像出的 alpha 序列：%s" % alpha_pattern)
-    refined_files = sorted(glob.glob(os.path.join(glob.escape(refined_dir), "alpha_*.png")))
+    # R20：别用裸 glob 读 alpha_*.png——混进 alpha_0001_backup.png
+    # 也会被当成一帧精修结果。走 _expand_pattern，只认纯数字帧号。
+    refined_files = _expand_pattern(os.path.join(refined_dir, "alpha_%04d.png"))
     if not refined_files:
         raise BridgeError("PARAM_INVALID",
                           "精修目录里一帧精修结果都没有：%s\n"
@@ -1208,6 +1268,14 @@ def do_apply_refined(params):
 
     merged_dir = os.path.join(out_dir, "refined_merged")
     os.makedirs(merged_dir, exist_ok=True)
+    # 上次合并的旧帧要先清掉：换个更短的片子再点“应用到导出”，
+    # 旧的多余帧还留在目录里，导出按 pattern 展开时会把它们也算进去，
+    # 帧数就对不上了。只清纯数字帧号的 alpha 文件，别的东西不动。
+    for _old in _expand_pattern(os.path.join(merged_dir, "alpha_%04d.png")):
+        try:
+            os.remove(_old)
+        except OSError:
+            pass
     refined_by_no = {_frame_no(p): p for p in refined_files}
     merged = []
     for src in matte_files:
@@ -1229,7 +1297,11 @@ def do_apply_refined(params):
 
 
 def _expand_pattern(pattern):
-    """把 fg_%04d.png 这种通配符展开成排好序的文件列表。"""
+    """把 fg_%04d.png 这种通配符展开成排好序的文件列表。
+    只认纯数字帧号的文件：R20——帧文件夹里混进一个
+    frame_0005_backup.png，`frame_*.png` 也会把它匹配进来，
+    多算一帧，导出报帧数对不上。%04d 还原成“纯数字”的正则再过一遍，
+    位数不限（MatAnyone2 输出也可能是 5 位数）。"""
     import glob
     import re
     if "%" in pattern:
@@ -1240,6 +1312,12 @@ def _expand_pattern(pattern):
         glob_pattern = os.path.join(
             glob.escape(d), re.sub(r"%\d*d", "*", f))
         files = sorted(glob.glob(glob_pattern))
+        # 注意：re.sub 的替换串里 \d 会报 bad escape，必须用函数替换，
+        # 返回值才按原样用。
+        name_re = re.compile(
+            "^" + re.sub(r"%\d*d", lambda m: r"\d+", re.escape(f)) + "$")
+        files = [p for p in files
+                 if name_re.match(os.path.basename(p))]
     else:
         files = [pattern] if os.path.isfile(pattern) else []
     return files
@@ -1258,6 +1336,12 @@ def _validate_export_params(params):
     if not out_dir:
         raise BridgeError("EXPORT_NO_OUT_DIR",
                           "没给导出目录：先在导出页选一个输出文件夹。")
+    if os.path.isfile(out_dir):
+        # R20：导出目录填成了一个已有的文件（比如误选了视频文件），
+        # 以前要等写文件时才炸成含糊的错，现在直接讲清楚。
+        raise BridgeError("EXPORT_NO_OUT_DIR",
+                          "导出目录不是文件夹，是一个文件：%s\n"
+                          "重新选一个文件夹当输出目录。" % out_dir)
     prefix = params.get("prefix", "clip")
     if (not prefix or prefix in (".", "..") or ".." in prefix.split(os.sep)
             or any(c in _PREFIX_BAD for c in prefix)):
@@ -1544,8 +1628,20 @@ def do_get_error_log(params):
     lines = _log_error_lines(window)
     name = (window or "桥").strip() or "桥"
     name = "".join(c if c not in _WINDOW_FILE_SAFE else "_" for c in name)
-    unreadable = (not lines and
-                  os.path.isfile(os.path.join(LOG_DIR, name + ".log")))
+    path = os.path.join(LOG_DIR, name + ".log")
+    # 空文件不是“打不开”：文件在、能打开、没行 = 这个窗口真没出过错。
+    # 以前只要文件在就报 unreadable，空日志导出会说“打不开”，是错的。
+    # 只有打开真的失败（权限、被占住）才报 unreadable；文件正好在
+    # 两次检查之间被删掉不算打不开（FileNotFoundError 单独排除）。
+    unreadable = False
+    if not lines and os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                f.read(1)
+        except FileNotFoundError:
+            unreadable = False
+        except OSError:
+            unreadable = True
     return {"window": window or "桥", "lines": lines, "count": len(lines),
             "unreadable": unreadable}
 
@@ -1570,6 +1666,15 @@ def _run_task(req_id, method, fn, params, task):
                 "code": "DISK_FULL",
                 "message": "磁盘满了，写不进去了：%s\n"
                 "腾点地方再试（解帧、导出都要几百 MB 到几 GB）。" % e}})
+        elif e.errno == errno.EACCES:
+            # R20：输出目录只读/没写入权限，以前报含糊的 INTERNAL_ERROR。
+            _log_error(params.get("window"), method, "NO_WRITE_PERMISSION",
+                       str(e))
+            _emit({"id": req_id, "ok": False, "error": {
+                "code": "NO_WRITE_PERMISSION",
+                "message": "没有写入权限，写不进去：%s\n"
+                "换个能写的地方（比如换个输出目录），或者右键文件夹看"
+                "一下是不是只读/被别的程序占住了。" % e}})
         else:
             log("method %s failed: %r" % (method, e))
             _log_error(params.get("window"), method, "INTERNAL_ERROR", str(e))
@@ -1675,6 +1780,15 @@ def main():
                     "message": "磁盘满了，写不进去了：%s\n"
                     "腾点地方再试（解帧、导出都要几百 MB 到几 GB）。"
                     % e}})
+            elif e.errno == errno.EACCES:
+                # R20：没写入权限，和上面长任务里的处理一样，别报 INTERNAL_ERROR。
+                _log_error(params.get("window"), method,
+                           "NO_WRITE_PERMISSION", str(e))
+                _emit({"id": req_id, "ok": False, "error": {
+                    "code": "NO_WRITE_PERMISSION",
+                    "message": "没有写入权限，写不进去：%s\n"
+                    "换个能写的地方，或者右键文件夹看一下是不是只读/"
+                    "被别的程序占住了。" % e}})
             else:
                 log("method %s failed: %r" % (method, e))
                 _log_error(params.get("window"), method,

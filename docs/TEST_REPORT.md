@@ -21,7 +21,8 @@
 | 环境 | 结果 |
 |---|---|
 | 系统 Python | 68 个测试，68 通过，3 跳过（没装 OpenEXR，跳过 EXR 相关 3 个） |
-| 全新 venv（OpenEXR 3.5.5，`/tmp/mb_venv`，不进仓库） | 57 个测试，57 通过，0 跳过（第 16-18 轮只在系统 Python 跑了，venv 没重跑） |
+| 系统 Python（第 19-21 轮） | 74 个测试，74 通过，3 跳过（没装 OpenEXR，跳过 EXR 相关 3 个） |
+| 全新 venv（OpenEXR 3.5.5，`/tmp/mb_venv`，不进仓库） | 57 个测试，57 通过，0 跳过（第 16-18 轮只在系统 Python 跑了，venv 没重跑；第 19-21 轮也在系统 Python 跑，venv 没重跑） |
 
 第 16-18 轮新增 11 个测试：停止（没任务时 idle、导出一半停、停两次、
 跑完再停、忙时第二个长任务被拦、停完马上重开、连点两次停止）7 个、
@@ -38,7 +39,7 @@ R13-1 改了行为而同步改了（`test_module_missing_is_clear_error`：
 | 模型目录 | 12 | 17 个模型、字段、SAM2 大小（tiny 156MB / small 184MB / base_plus 324MB / large 898MB）、MatAnyone2 141MB、协议、推荐模型、分模块数量、门控标记、镜像地址、目录唯一事实来源、URL 必须指向文件不是仓库主页（回归测试） |
 | trimap | 6 | 默认值、未知带宽、外扩越宽带越宽、阈值、cv2 缺失时的 numpy 兜底、erode/dilate 为 0 表示不做（回归测试） |
 | 导出 | 9 | EXR 压缩列表、PNG 序列、PNG 尺寸不一致报错、EXR 10 种压缩全过、EXR 32f、EXR 坏位深报错、坏压缩名报错、ProRes 命令形状、ProRes 序列不存在时先报错 |
-| 下载器 | 7 | 本地小文件下载 + SHA256、断点续传、坏 SHA256 报错、国外直链失败自动换镜像、并行上限排队（回归测试）、下到 HTML 网页直接报错（回归测试）、下到一半取消（.part 留着、正式文件不出现） |
+| 下载器 | 9 | 本地小文件下载 + SHA256、断点续传、坏 SHA256 报错、国外直链失败自动换镜像、并行上限排队（回归测试）、下到 HTML 网页直接报错（回归测试）、下到一半取消（.part 留着、正式文件不出现）、取消后立刻重下同一个模型（回归测试，第 19-21 轮）、旧线程收尾不踢掉队列里的新任务（回归测试，第 19-21 轮） |
 | 停止 + 错误日志 | 11 | 没任务时 stopTask 回 idle、导出一半停（TASK_STOPPED + 半成品比总数少）、停两次、跑完再停、忙时第二个长任务被拦 TASK_ALREADY_RUNNING、停完马上重开能跑完、连点两次停止（第一次真停、第二次 idle）、失败请求按 window 记进对应窗口日志、日志文件格式（时间/窗口/操作/错码/原因单行）、导出器 stop_event 置位立刻停 |
 | EXR 回读 | 额外手动验证 | ZIP / PIZ / DWAA / None 写出的文件能用 OpenEXR 读回，通道 R/G/B/A 齐全，压缩名对得上 |
 
@@ -880,13 +881,12 @@ CC 2026-12-10 15:02 决定加真实的“停止”按钮（之前的“不做取
    3 秒是上限不是每次都要等。没改成更短：杀太急可能留半写文件，
    3 秒是稳妥值。
 5. **超时后桥里还在跑的旧任务，界面上停不掉**（第 18 轮复查发现，
-   没修）：长任务超时（10-60 分钟）后导航已解开、停止按钮也灰了，
-   但桥还在跑那个旧任务，`stopCurrentTask` 要求 `m_pendingId != -1`
-   所以发不出去。旧任务自己跑完后回包会被当成超时旧任务丢掉，
-   在此之前新任务会被桥的 TASK_ALREADY_RUNNING 拦下来。想停它
-   只能关窗口停桥。没修的原因：要修得让停止按钮在超时后还亮着、
-   并且让 stop 走 m_timedOutId 那条路，改动不小，而超时的任务
-   本来就快跑完了（超时就是因为它跑得太久），关窗口也能停。
+   第 19 轮已修，不再是遗留）：长任务超时（10-60 分钟）后导航已解开、
+   停止按钮也灰了，但桥还在跑那个旧任务，`stopCurrentTask` 要求
+   `m_pendingId != -1` 所以发不出去。修法：`stopCurrentTask` 改成
+   `m_pendingId == -1 && m_timedOutId == -1` 才返回 false，超时后
+   也能对着还在跑的旧任务发 stopTask。
+   （`ui_runtime/cpp/runtime/mattebox_bridge_client.cpp`）
 
 ### 第 10-15 轮没修的（写清原因和位置）
 
@@ -914,6 +914,227 @@ CC 2026-12-10 15:02 决定加真实的“停止”按钮（之前的“不做取
 7. **电脑休眠再醒**（第 14 轮遗留）：见第 14 轮“没修”一节。
 8. **文件名超长（Windows 260 字符上限）**（第 14 轮遗留）：
    见第 14 轮“没修”一节。
+
+## 第 19-21 轮（2026-12-10，CC 要求继续人工检查）
+
+人工读代码找 bug 为主，自动测试只是辅助。`py_compile` 全过；
+测试重跑一遍作参考：系统 Python 74 个测试，74 通过，3 跳过
+（没装 OpenEXR，跳过 EXR 相关 3 个；第 16-18 轮是 68 个，
+本轮新增 6 个回归测试，见下面）。
+
+第 19-21 轮新增 6 个测试：半截临时视频不复用（`_synth` 帧数校验，
+`test_synth_matte_input_rejects_partial_tmp`）、换短片再合并时
+清掉旧帧（`test_apply_refined_clears_stale_merged`）、空日志文件
+不算“打不开”（`test_get_error_log_empty_file_not_unreadable`）、
+取消下载后立刻重下（`test_cancel_then_restart_same_model`）、
+旧线程收尾不踢掉队列里的新任务
+（`test_old_thread_finish_does_not_kick_new_task`）、混进的文件
+不被数成帧（`test_expand_pattern_ignores_stray_files`，第 21 轮
+核对时发现的 R20-7）。
+
+### 第 19 轮：回归复查停止按钮 + 导出日志（刚加的功能）
+
+逐个复查了每个页面的停止按钮、桥的 `stopTask`、工作线程、
+failsafe 解锁、半成品处理（PNG/EXR 留不完整帧、ProRes/MP4 删半截文件、
+原片不删），和每个窗口的导出日志（按窗口分开记、只记出错的、文件名、
+空日志提示、文件打不开时直说、用户点的停止也记一条）。还逐行复查了
+第 16-18 轮的 3 个修复（UnboundLocalError、ProRes mock、日志打不开），
+3 个修复本身没错，但复查挖出下面 8 个新 bug（R19-1 ~ R19-8），全修了：
+
+1. **R19-1 桥崩溃重启后发不出任何请求**（最严重）：
+   `MatteboxBridgeClient::onProcessFinished` 没清 `m_timedOutId`，
+   桥重启后 `sendRequest` 还以为旧任务在跑，永远拒掉新请求
+   （“上一个任务超时了，等它跑完再点”），只能重启软件。
+   修：`onProcessFinished` 里 `m_timedOutId = -1`（旧任务跟着桥一起
+   死了，再也不会回包）。
+   （`ui_runtime/cpp/runtime/mattebox_bridge_client.cpp`）
+2. **R19-2 超时后桥里还在跑的旧任务停不掉**（第 16-18 轮“没修的”第 5 项，
+   本轮修掉）：`stopCurrentTask` 要求 `m_pendingId != -1`，超时后它
+   已经是 -1，发不出去。修：`m_pendingId == -1 && m_timedOutId == -1`
+   才返回 false，超时后也能停旧任务。
+   （`ui_runtime/cpp/runtime/mattebox_bridge_client.cpp`）
+3. **R19-3 没带 id 的回包被当成停止回包**：`handleLine` 里
+   `id = obj["id"].toInt(-1)`，桥回 `{"id": null, ...}`（它自己收到坏
+   JSON 时就这么回）时 id=-1，正好撞上“没在停”的 `m_stopId=-1`，
+   白白发一个 `stopFinished`，页面以为用户点了停止。修：id < 0 的行
+   直接忽略并报桥错；`m_stopId` / `m_timedOutId` 的比较都先判 `!= -1`。
+   （`ui_runtime/cpp/runtime/mattebox_bridge_client.cpp`，
+   头文件里 `m_timedOutId` 的注释同步写清“桥退出时清掉”。）
+4. **R19-4 半截临时视频被复用**：`_synth_matte_input_video` 只比
+   mtime，上次拼到一半被停掉的半截文件 mtime 比帧还新，直接复用，
+   抠出来是坏片还不报错。修：复用前用 ffprobe 数帧数，对不上就重拼；
+   拼失败/被停掉时把半截文件删掉（ffmpeg 路和 OpenCV 兜底路都删）。
+   回归测试 `test_synth_matte_input_rejects_partial_tmp`。
+   （`bridge/mattebox_bridge.py`，`_matte_input_valid` / `_remove_quiet`）
+5. **R19-5 合并目录里留旧帧**：`do_apply_refined` 换个更短的片子再点
+   “应用到导出”，上次合并的多余帧还留在 `refined_merged/` 里，导出
+   按 pattern 展开时会把它们也算进去，帧数对不上。修：合并前先清掉
+   目录里已有的 `alpha_*.png`。回归测试
+   `test_apply_refined_clears_stale_merged`。
+   （`bridge/mattebox_bridge.py`，`do_apply_refined`）
+6. **R19-6 空日志文件误报“打不开”**：桥的 `do_get_error_log` 只要文件在
+   就报 `unreadable`，空文件（真没出过错）导出时会说“打不开”；
+   C++ 的 `exportLog` 也一样（文件在就报打不开）。修：两边都改成
+   “能打开但没行 = 真没出过错”，只有打开真的失败才报打不开
+   （文件正好在两次检查之间被删掉不算打不开）。
+   回归测试 `test_get_error_log_empty_file_not_unreadable`。
+   （`bridge/mattebox_bridge.py`，`do_get_error_log`；
+   `ui_runtime/cpp/runtime/mattebox_error_log.cpp`，`exportLog`）
+7. **R19-7 导出写失败不检查**：C++ 的 `exportLog` 写文件不查返回值，
+   磁盘满了写到一半断了，还会回“已导出 N 条”，用户拿着半截文件
+   以为全导出来了。修：每行查返回值，写完再 flush + 查 error()，
+   失败就直说文件不完整、腾地方再试。
+   （`ui_runtime/cpp/runtime/mattebox_error_log.cpp`，`exportLog`）
+8. **R19-8 导航锁的提示没提停止按钮**：锁住时 tooltip 和 toast 只写
+   “跑完才能切页”，用户不知道点“停止”能主动解开，会干等最长 60 分钟。
+   修：导航按钮 tooltip、设置按钮 tooltip、主窗口两处 toast 都改成
+   “任务进行中：点“停止”停掉它再切页，或等它跑完。”；
+   `docs/ARCHITECTURE.md` 和 `docs/USAGE.md` 里的旧文案同步改掉。
+   （`ui_runtime/cpp/ui/controls/side_navigation.cpp/.h`、
+   `ui_runtime/cpp/ui/windows/mattebox_main_window.cpp`、
+   `docs/ARCHITECTURE.md`、`docs/USAGE.md`）
+
+### 第 20 轮：换新角度找 bug（多任务并发 / 文件系统 / 用户误操作）
+
+1. **R20-1 取消下载后立刻重下，报错“另一个 MatteBox 正在下”**：
+   旧线程还没退出（卡在读数据上，最长 60 秒），锁还在自己进程手里，
+   以前直接把自己当成别人报错。修：锁里是自己进程的 PID 时，等旧线程
+   收尾放锁，最长 65 秒；等的时候用户又点了取消就直接停，别傻等。
+   回归测试 `test_cancel_then_restart_same_model`（本地慢速服务器实测，
+   取消后立刻重下能下完）。
+   （`bridge/download_manager.py`，`_run_inner`）
+2. **R20-2 旧线程收尾把队列里的新任务踢掉**：`_task_finished` 按 id
+   从队列里删，取消后立刻重下、新任务排了队，旧线程收尾时把新任务
+   踢出队列，新任务永远卡在 queued，界面看着在排队其实永远轮不到它。
+   修：只认当前任务对象（`_tasks[id] is task`）才从队列里删。
+   回归测试 `test_old_thread_finish_does_not_kick_new_task`。
+   （`bridge/download_manager.py`，`_task_finished`）
+3. **R20-3 日志文件不设上限**：跑得久的任务会把 `logs/<窗口>.log`
+   一直写大，撑满日志目录。修：单个窗口的日志超过 1MB 时截到最后
+   1000 行（写临时文件再换名，换名是原子的；C++ 界面也往同一个文件
+   里追加，换名那一瞬间它可能追加到旧文件上丢一行——丢的是日志行，
+   不是业务数据，可以接受）。
+   （`bridge/mattebox_bridge.py`，`_log_error`；
+   `docs/ARCHITECTURE.md` 同步写清 1MB 上限。）
+4. **R20-4 没写入权限报含糊的 INTERNAL_ERROR**：输出目录只读/没权限
+   时，以前报 `INTERNAL_ERROR`，用户不知道是权限问题。修：长任务和
+   短请求两处 `OSError` 处理都加 `EACCES` 分支，报 `NO_WRITE_PERMISSION`，
+   讲清“换个能写的地方，或者右键文件夹看一下是不是只读/被占住了”。
+   （`bridge/mattebox_bridge.py`，`_run_task` 和 `main()`）
+5. **R20-5 导出目录填成了一个已有的文件**：比如误选了视频文件当输出目录，
+   以前要等写文件时才炸成含糊的错。修：`_validate_export_params` 里
+   `os.path.isfile(out_dir)` 直接报“导出目录不是文件夹，是一个文件”。
+   （`bridge/mattebox_bridge.py`，`_validate_export_params`）
+6. **R20-6 停止按钮连点提示写错**：已经在停了、第 2 下点进来时显示
+   “没有正在跑的任务，不用停。”，是错的：任务还在停，只是还没停下来。
+   修：`onStopClicked` 先判 `isStopInProgress()`，显示“正在停止，
+   请稍等…”。（平时点过一次按钮就禁用了，这里是防键盘/重复事件钻进来。）
+   `docs/USAGE.md` 里“连点两次提示没有正在跑的任务”的旧写法同步改掉。
+   （`ui_runtime/cpp/ui/pages/mattebox_task_bar.cpp`、`docs/USAGE.md`）
+7. **R20-7 帧文件夹里混进的文件被数成一帧**（第 21 轮核对时发现，
+   当时报告里写的“不影响”是错的）：`_expand_pattern` 把 `%04d` 换成
+   `*`，`frame_0005_backup.png` 也会被 `frame_*.png` 匹配进来，多算一帧，
+   导出报帧数对不上；`_extract_frames_inner` 清旧帧时还会把用户的
+   备份文件删掉。修：`_expand_pattern` 只认纯数字帧号（`%04d` 还原成
+   `\d+` 的正则再过一遍，位数不限）；`_synth` 计数、
+   `_extract_frames_inner` 清旧帧、`do_apply_refined` 读精修帧和清合并
+   目录都改成走 `_expand_pattern`；MatAnyone2 runner 数 fg/alpha 时也
+   只认 `^(fg|alpha)_\d+\.png$`。回归测试
+   `test_expand_pattern_ignores_stray_files`。
+   （`bridge/mattebox_bridge.py`，`_expand_pattern` / `_synth_matte_input_video` /
+   `_extract_frames_inner` / `do_apply_refined`；
+   `modules/matanyone2/runner.py`）
+
+第 20 轮还逐项核对过、没发现问题的（写下来，免得下次又查一遍）：
+
+- 同时跑抠像又点导出：桥一次只接一个长任务，第二个回
+  `TASK_ALREADY_RUNNING`；导航锁住也点不了别的页。没问题。
+- 同时下两个模型又点停止下载：下载走后台线程，不占长任务名额；
+  `cancel` 只停指定的模型，另一个继续下。没问题。
+- 停止一个任务马上开始另一个：`_run_task` 的 finally 里清 `_current_task`，
+  停完再发新任务能跑（测试 `test_stop_then_restart_immediately` 覆盖）。
+  没问题。
+- 两个窗口同时导出日志：桥和 C++ 各自按窗口分文件读，读的是不同文件；
+  同一个窗口连点两次导出：第二次读到的还是同一份内容，不会写坏。
+  没问题（只剩第 16-18 轮遗留的“最后一行可能截断”，见下）。
+- 输出目录不存在：导出参数校验里 `os.makedirs(out_dir, exist_ok=True)`，
+  不存在就建；建不出来（比如父目录是文件）会报 OSError，现在按
+  R20-4 报 `NO_WRITE_PERMISSION` 或 `DISK_FULL`，不再是含糊的错。
+  没问题。
+- 模型文件夹是快捷方式/符号链接：`listModules` 用 `os.path.isdir`，
+  符号链接指向的目录算在内，能正常用；断掉的链接算不在，报
+  `MODULE_NOT_INSTALLED`，不假装能用。没问题。
+- 临时视频文件删不掉：`_remove_quiet` 删不掉就算了，不盖掉真正的错；
+  删不掉时下次复用前有 ffprobe 帧数校验（R19-4），不会复用坏文件。
+  没问题。
+- 帧文件夹里混进别的文件：开始以为没问题，核对时发现是真 bug——
+  `_expand_pattern` 把 `%04d` 换成 `*`，`frame_0005_backup.png`
+  也会被数成一帧，导出报帧数对不上。已修（见下面 R20-7）：
+  `_expand_pattern` 只认纯数字帧号；`_synth` 计数、
+  `_extract_frames_inner` 清旧帧、`do_apply_refined` 读精修帧和清合并
+  目录、MatAnyone2 runner 数 fg/alpha 都改成走这条路。
+  回归测试 `test_expand_pattern_ignores_stray_files`。
+- 导入同一个视频两次：第二次导入重建帧文件夹，覆盖旧帧；`_synth`
+  的复用判断按最新帧 mtime + 帧数校验，旧临时视频对不上就重拼。
+  没问题。
+- 粗选点了背景当前景：界面上是用户自己的选择，桥不拦；跟踪会按那个
+  点去跟，结果不对用户自己能看出来重选。没问题（不替用户判断对错）。
+- 精修选了没有 alpha 的帧：`modules/vitmatte/runner.py` 入口先查
+  image/mask 文件在不在，缺了直接报错退出，桥回 `RUNNER_FAILED`，
+  不静默跑。没问题（错码是通用的 `RUNNER_FAILED`，没有专门的
+  `NO_ALPHA`——第 21 轮核对时发现之前记的 `NO_ALPHA` 不存在，
+  已按实际改过来）。
+- 导出选了空目录：空目录不是错，导出往里写文件；选成文件才报错
+  （R20-5）。没问题。
+- 模型管理里重复点下载：`start` 里已有任务时返回旧任务对象，不会
+  起两个线程下同一个模型。没问题。
+
+### 第 21 轮：最终核对（文档与代码逐条对）
+
+核对了 `README.md`、`docs/USAGE.md`、`docs/EXPORT.md`、
+`docs/MODEL_MANAGER.md`、`docs/ARCHITECTURE.md`、
+`docs/SPEC-界面与模型.md` 里停止按钮、导出日志、导航锁、置灰的写法，
+改掉 4 处假话/旧文案：
+
+1. `docs/ARCHITECTURE.md`：导航锁 tooltip 旧文案“跑完才能切页”→
+   新文案；停止协议补“超时后点停止也能发”和“桥退出时清 `m_timedOutId`”；
+   错误日志补“空文件算没有出错日志”和“写失败直说不完整”和“1MB 截断”。
+2. `docs/USAGE.md`：导航锁 tooltip 旧文案→新文案；“连点两次提示没有正在跑
+   的任务”→新行为（按钮已禁用，万一点上提示“正在停止，请稍等…”）。
+3. `README.md`：测试清单里“C++ 页面置灰（缺模块藏起对应页）”→
+   “缺模块的页置灰、不是藏起来”（藏是第 10-15 轮之前的旧行为）。
+4. 本报告第 16-18 轮“没修的”第 5 项（超时后停不掉）→ 标记为第 19 轮已修。
+   第 5 轮“其他检查”里的“手写文件都在 1500 行以内（桥 739 行）”是
+   第 5 轮当时的历史记录，不改历史；现状写在这里：桥现在 1809 行，
+   超了 1500 行，已按模板规矩在 `dev/config/source_ownership.json`
+   里做 hash 钉住的责任审计（sha256 `6bac9860…cd09`，上限 1850 行，
+   再长就先把停止/日志 helper 拆到 `bridge/task_control.py`）。
+
+### 第 19-21 轮没修的（写清原因和位置）
+
+1. **C++ 没编译过**（第 9 轮遗留，仍未修）：本机没有 Qt6 开发包，
+   第 19-21 轮所有 C++ 改动只做了人工复查（逐行读 diff、括号平衡、
+   信号槽、Qt 写法对过），没编过、没跑过。
+   Windows 上按 `docs/TESTING.md` 先编译再测。停止按钮、导出日志、
+   导航锁 tooltip、超时后停止的界面行为都在这一项里，桥侧已实跑验证，
+   界面侧只剩 Windows 实测。
+2. **导出日志的同时任务还在跑，最后一行可能截断**（第 17 轮遗留，
+   仍未修）：C++ 读日志文件时桥可能正在追加一行，读到的最后一行
+   可能是不完整的，下次导出再读就是整行。没加文件锁（Windows 上
+   记事本打开不锁文件，加锁反而可能卡住导出）。影响很小：导出的
+   文件里最多最后一行少几个字。
+3. **B6 / B13 / runner stdout / MatAnyone2 文件名 / 休眠 / 文件名超长**
+   （第 10-15 轮遗留，仍未修）：见上面“第 10-15 轮没修的”第 3-8 项。
+4. **停止时 runner 忽略 SIGTERM 要等 3 秒才 SIGKILL**（第 16-18 轮遗留，
+   仍未修）：`bridge/mattebox_bridge.py` 的 `_kill_current_proc` 先
+   terminate 等 3 秒，不死再 kill。torch 的 runner 一般收到 SIGTERM
+   就退，3 秒是上限不是每次都要等。没改成更短：杀太急可能留半写文件，
+   3 秒是稳妥值。
+5. **日志截断和 C++ 追加的竞态**（第 20 轮新发现，写清了影响，没修）：
+   桥把日志截到最后 1000 行时是写临时文件再换名，C++ 界面如果正好
+   在换名那一瞬间追加，会追加到旧文件上丢一行。丢的是日志行，
+   不是业务数据，影响很小，没加跨进程文件锁（Windows 上记事本打开
+   不锁文件，加锁反而可能卡住导出，和第 2 项同一个原因）。
 
 ## 没测过的（只能在 Windows 上测）
 

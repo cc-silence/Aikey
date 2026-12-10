@@ -125,8 +125,9 @@ trimap 的 erode/dilate 0 会报错 PARAM_INVALID，见 bridge 实现）。
   桥的 `taskRunningChanged` 信号是唯一的锁状态来源——导入解帧 /
   跟踪 / 抠像 / 精修 / 应用到导出 / 导出这 6 种长任务发出请求时
   置 true，左导航 6 个页按钮 + 左下角设置按钮全部禁用，tooltip 写
-  “任务进行中，跑完才能切页”；回包 / 超时 / 桥退出 / stop() /
-  停止确认 / 停止超时时置 false 解开。主窗口 `navigateToPage`
+  “任务进行中，点“停止”停掉它再切页，或等它跑完。”（第 19 轮改的，
+  以前只写“跑完才能切页”，没提停止按钮）；回包 / 超时 / 桥退出 /
+  stop() / 停止确认 / 停止超时时置 false 解开。主窗口 `navigateToPage`
   里还有第二道拦，防着快捷键/程序调用绕开按钮直接切页。
   锁不会永久卡死：超时定时器一定会到（最长 60 分钟），超时、
   失败、桥退出、停止都会解开。
@@ -149,7 +150,13 @@ trimap 的 erode/dilate 0 会报错 PARAM_INVALID，见 bridge 实现）。
   state:idle，不算错；10 秒内没停下来回 state:stopping，也不假装
   停了。停止超时 / 桥退出时 C++ 侧有 failsafe 解锁：把超时的
   任务 id 记成 m_timedOutId，晚到的回包按超时旧任务丢掉，导航
-  一定解开。下载不走 stopTask：下载是后台线程，模型管理窗口里
+  一定解开。超时后点停止也能发出去（第 19 轮修的：`stopCurrentTask`
+  以前要求 `m_pendingId != -1`，超时后它已经是 -1，发不出去，
+  超时后桥里还在跑的任务只能关窗口停；现在认 `m_timedOutId`，
+  超时后也能停它）。桥退出时 `m_timedOutId` 必须清掉（第 19 轮修的：
+  旧任务跟着桥一起死了，再也不会回包，不清的话桥重启后
+  `sendRequest` 会一直拒掉新请求，只能重启软件）。
+  下载不走 stopTask：下载是后台线程，模型管理窗口里
   有自己的“停止下载”按钮，调 `cancelDownload`，下了一半的
   `.part` 留着，下次断点续传。
   短请求（读模型列表、读预设、读压缩列表）和 downloadModel
@@ -170,7 +177,12 @@ trimap 的 erode/dilate 0 会报错 PARAM_INVALID，见 bridge 实现）。
 出错日志：一条都没有就提示“这个窗口没有出错日志”，不导出空文件；
 文件名带窗口名 + 日期时间，如“抠像_错误日志_20261210_150000.log”。
 日志文件被别的程序占住打不开时，导出会直说“打不开”，不假装
-“这个窗口没有出错日志”。实现：桥侧 `bridge/mattebox_bridge.py`
+“这个窗口没有出错日志”；文件在、能打开、就是空的，也算
+“没有出错日志”（第 19 轮修的：以前只要文件在就报“打不开”，
+空文件也会误报）。写导出文件时中途写失败（比如磁盘满了）也会
+直说文件不完整，不谎称“已导出 N 条”。单个窗口的日志超过 1MB
+时截到最后 1000 行，免得跑得久的任务把日志目录撑满。
+实现：桥侧 `bridge/mattebox_bridge.py`
 的 `_log_error` / `getErrorLog`，界面侧
 `ui_runtime/cpp/runtime/mattebox_error_log.{h,cpp}`。
 

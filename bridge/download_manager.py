@@ -197,6 +197,48 @@ class DownloadTask:
                     alive = True
                 except OSError:
                     alive = False
+            if alive and pid == os.getpid():
+                # R20：取消一个下载、立刻点同一个模型重下，旧线程还没
+                # 退出（卡在读数据上，最长 60 秒超时），锁还在自己
+                # 进程手里——以前直接报“另一个 MatteBox 正在下”，
+                # 把自己当成别人。等它收尾放锁，最长 65 秒；等不到
+                # 再报错。等的时候用户又点了取消就直接停，别傻等。
+                waited = 0.0
+                while waited < 65:
+                    if self._stop.is_set():
+                        self.status = "cancelled"
+                        self._report()
+                        return
+                    if not os.path.exists(lock):
+                        break
+                    time.sleep(0.2)
+                    waited += 0.2
+                else:
+                    self.status = "error"
+                    self.error = ("上一次下载还在收尾，等一下再点下载。"
+                                  "如果一直这样，重启 MatteBox 再试。")
+                    self._report()
+                    return
+                try:
+                    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                except OSError:
+                    fd = None  # 锁又被抢了：没锁也继续下
+                if fd is not None:
+                    try:
+                        os.write(fd, str(os.getpid()).encode())
+                    except OSError:
+                        pass
+                    os.close(fd)
+                    have_lock = True
+                try:
+                    self._run_inner_locked()
+                finally:
+                    if have_lock:
+                        try:
+                            os.remove(lock)
+                        except OSError:
+                            pass
+                return
             if alive:
                 self.status = "error"
                 self.error = (
@@ -365,10 +407,14 @@ class DownloadManager:
             self._queue.append(task.model["id"])
 
     def _task_finished(self, task):
-        """一个任务结束（成功/失败/取消）时腾出空位，启动排队的下一个。"""
+        """一个任务结束（成功/失败/取消）时腾出空位，启动排队的下一个。
+        只认当前任务对象：取消后立刻重下，_tasks[模型] 已经是新对象，
+        旧线程收尾时不能把新对象从队列里踢掉——以前按 id 踢，
+        新任务永远卡在 queued，界面看着在排队其实永远轮不到它。"""
         with self._lock:
-            if task.model["id"] in self._queue:
-                self._queue.remove(task.model["id"])
+            if self._tasks.get(task.model["id"]) is task:
+                if task.model["id"] in self._queue:
+                    self._queue.remove(task.model["id"])
             while self._queue and self._running_count() < self.max_parallel:
                 next_id = self._queue.pop(0)
                 nxt = self._tasks.get(next_id)

@@ -193,8 +193,11 @@ void SideNavigation::refreshPageStates() {
     auto *button = m_pages[i];
     button->setEnabled(!m_navigationLocked && m_available[i]);
     if (m_navigationLocked) {
+      // R19：以前只写“跑完才能切页”，没提停止按钮——用户不知道
+      // 点“停止”能主动解开，会干等最长 60 分钟。
       button->setToolTip(QString::fromUtf16(
-          u"\u4efb\u52a1\u8fdb\u884c\u4e2d\uff0c\u8dd1\u5b8c\u624d\u80fd\u5207\u9875"));
+          u"\u4efb\u52a1\u8fdb\u884c\u4e2d\uff0c\u70b9\u201c\u505c\u6b62\u201d"
+          u"\u505c\u6389\u5b83\u518d\u5207\u9875\uff0c\u6216\u7b49\u5b83\u8dd1\u5b8c\u3002"));
     } else if (!m_available[i]) {
       button->setToolTip(m_unavailableTip[i].isEmpty()
           ? QString::fromUtf16(u"\u8fd9\u4e2a\u9875\u9762\u8fd8\u6ca1\u88c5\uff1a"
@@ -208,7 +211,8 @@ void SideNavigation::refreshPageStates() {
   if (m_settingsButton) {
     m_settingsButton->setEnabled(!m_navigationLocked);
     m_settingsButton->setToolTip(m_navigationLocked
-        ? QString::fromUtf16(u"\u4efb\u52a1\u8fdb\u884c\u4e2d\uff0c\u8dd1\u5b8c\u624d\u80fd\u5207\u9875")
+        ? QString::fromUtf16(u"\u4efb\u52a1\u8fdb\u884c\u4e2d\uff0c\u70b9\u201c\u505c\u6b62\u201d"
+                             u"\u505c\u6389\u5b83\u518d\u5207\u9875\uff0c\u6216\u7b49\u5b83\u8dd1\u5b8c\u3002")
         : QString::fromUtf16(u"\u8bbe\u7f6e"));
     m_settingsButton->update();
   }

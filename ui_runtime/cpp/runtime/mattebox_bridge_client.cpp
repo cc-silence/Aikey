@@ -132,7 +132,10 @@ int MatteboxBridgeClient::sendRequest(const QString &method,
 bool MatteboxBridgeClient::stopCurrentTask() {
     // 没任务在跑：页面上的停止按钮应该是禁用的，走到这里就是误触，
     // 直接返回 false，页面提示“没有正在跑的任务”。
-    if (m_pendingId == -1 || !isRunning()) {
+    // R19：请求超时后 m_pendingId 已经清了，但任务还在桥里跑
+    // （m_timedOutId），这时点停止必须能发出去——不然超时后的任务
+    // 永远停不掉，只能等它自己跑完（最长 60 分钟）或关窗口。
+    if (!isRunning() || (m_pendingId == -1 && m_timedOutId == -1)) {
         return false;
     }
     if (m_stopId != -1) {
@@ -223,7 +226,16 @@ void MatteboxBridgeClient::handleLine(const QByteArray &line) {
         return;
     }
     const int id = obj.value(QStringLiteral("id")).toInt(-1);
-    if (id == m_stopId) {
+    if (id < 0) {
+        // R19：桥回了一行没带 id 的数据（比如它自己收到坏 JSON 时
+        // 回的 {"id": null, ...}）。以前 id=-1 会撞上“没在停”
+        // 的 m_stopId=-1，被当成停止回包，白白发一个 stopFinished，
+        // 页面以为用户点了停止。没 id 的行直接忽略。
+        emit bridgeError(QStringLiteral("桥回了一行没有 id 的数据，已忽略"
+                                        "（看桥日志）。"));
+        return;
+    }
+    if (m_stopId != -1 && id == m_stopId) {
         // stopTask 的回包：正常情况长任务的回包（TASK_STOPPED）已经
         // 先到了，导航锁已经解了，这里只把停止结果发给页面。
         // 如果桥回的是“10 秒内没停下来”（state=stopping），工作线程
@@ -246,7 +258,7 @@ void MatteboxBridgeClient::handleLine(const QByteArray &line) {
         emit stopFinished(stopOk, stopPayload);
         return;
     }
-    if (id == m_timedOutId) {
+    if (m_timedOutId != -1 && id == m_timedOutId) {
         // B15：超时那个旧任务终于跑完了——放行重发，并告诉用户一声，
         // 它跑完的结果已经被丢了（界面当时已经算它失败了），要重跑。
         m_timedOutId = -1;
@@ -301,6 +313,12 @@ void MatteboxBridgeClient::onProcessFinished(int exitCode,
     Q_UNUSED(exitCode)
     Q_UNUSED(status)
     failPending(QStringLiteral("Python 桥退出了"));
+    // R19：桥死了，超时的旧任务也跟着死了，再也不会回包——
+    // m_timedOutId 必须清掉，不然 sendRequest 会一直拒绝新请求
+    // （“上一个任务超时了，等它跑完再点”），桥都重启了也等不到，
+    // 界面从此发不出任何请求，只能重启软件。start() 里不重置它，
+    // 就在这里清（stop() 里本来就清了）。
+    m_timedOutId = -1;
     if (m_stopId != -1) {
         // 桥死了，正在等的停止也没了：页面别一直等“正在停止…”。
         m_stopId = -1;
