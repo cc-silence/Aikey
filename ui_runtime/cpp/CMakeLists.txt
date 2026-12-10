@@ -355,6 +355,15 @@ add_library(frame_ui STATIC
   # 的载体，见 Win_box 的做法）。模板演示页 FilesPage 仍在上面链接，
   # 左导航第 6 项直接建它。
   ui/windows/mattebox_main_window.h ui/windows/mattebox_main_window.cpp
+  # 注意（第 27 轮 Linux 首跑）：试过把 template_window.cpp 加回来
+  # 解决 ApplicationWindowPolicy 的链接问题，但它编不过——MatteBox
+  # 把 SideNavigation 的页枚举换成了自己的 6 页，演示窗口要的
+  # AboutPage/LayoutPage/FilesPage/ItemsPage/ConsolePage 都没了。
+  # 所以演示窗口不能简单加回来，链接问题见 TEST_REPORT 第 27 轮。
+  # 补在 template_window_presentation.cpp 里：只有那两个方法，
+  # 并且是 qFatal（产品里走不到，见那个文件的注释）。
+  ui/windows/template_window_presentation.cpp
+  ui/windows/mattebox_model_manager.h ui/windows/mattebox_model_manager.cpp
   ui/pages/mattebox_pages.h
   ui/pages/mattebox_page_shared.h ui/pages/mattebox_page_shared.cpp
   ui/pages/mattebox_page_import.h ui/pages/mattebox_page_import.cpp
@@ -536,6 +545,10 @@ if(BUILD_TESTING)
   target_link_libraries(FolderTabCacheTests PRIVATE frame_ui Qt6::Test)
   set_target_properties(FolderTabCacheTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
   add_test(NAME folder_tab_cache_contract COMMAND FolderTabCacheTests -o "${PROJECT_BINARY_DIR}/folder-tab-cache-contract.txt,txt")
+  qt_add_executable(MatteboxPreviewLabelTests ${PROJECT_SOURCE_DIR}/dev/tests/mattebox_preview_label_test.cpp)
+  target_link_libraries(MatteboxPreviewLabelTests PRIVATE frame_ui Qt6::Test)
+  set_target_properties(MatteboxPreviewLabelTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+  add_test(NAME mattebox_preview_label_resource COMMAND MatteboxPreviewLabelTests -o "${PROJECT_BINARY_DIR}/mattebox-preview-label-resource.txt,txt")
   target_link_libraries(GpuCounterTests PRIVATE frame_ui Qt6::Test)
   set_target_properties(GpuCounterTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
   add_test(NAME gpu_counter_contract COMMAND GpuCounterTests -o "${PROJECT_BINARY_DIR}/gpu-counter-contract.txt,txt")

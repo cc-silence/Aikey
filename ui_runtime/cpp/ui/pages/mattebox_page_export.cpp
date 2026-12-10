@@ -8,6 +8,7 @@
 #include "../controls/action_button.h"
 #include "../controls/markdown_view.h"
 #include <QCheckBox>
+#include <QSignalBlocker>
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QDir>
@@ -51,7 +52,9 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_prefixEdit = new QLineEdit(QStringLiteral("clip"), this);
     m_prefixEdit->setToolTip(tr("文件名前缀：如 clip_fg_0000.png。"));
     m_fpsSpin = new QSpinBox(this);
-    m_fpsSpin->setRange(1, 120);
+    // C-M2：帧率上限从 120 放宽到 240——240fps 慢动作以前直接被拦，
+    // 桥侧校验也同步放宽到 240。
+    m_fpsSpin->setRange(1, 240);
     m_fpsSpin->setValue(25);
     m_fpsSpin->setToolTip(tr("帧率：跟原片走；没读到原片帧率时默认 25。"));
     m_fgCheck = new QCheckBox(tr("前景序列"), this);
@@ -127,8 +130,10 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
             this, &ExportPage::saveParams);
     connect(m_compressionCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &ExportPage::saveParams);
+    // C-M5：帧率 spinbox 的 valueChanged 先置“用户改过”再存——
+    // loadParams 按原片帧率设值时也会触发 valueChanged，不能算用户改过。
     connect(m_fpsSpin, QOverload<int>::of(&QSpinBox::valueChanged),
-            this, &ExportPage::saveParams);
+            this, [this] { m_fpsUserEdited = true; saveParams(); });
     connect(m_prefixEdit, &QLineEdit::textChanged, this, &ExportPage::saveParams);
     connect(m_outDirEdit, &QLineEdit::textChanged, this, &ExportPage::saveParams);
     connect(m_fgCheck, &QCheckBox::toggled, this, &ExportPage::saveParams);
@@ -150,7 +155,7 @@ void ExportPage::loadParams() {
     if (RuntimePaths::settings().contains(QStringLiteral("mattebox/export/fps"))) {
         m_fpsSpin->setValue(PageShared::settingsValue("mattebox/export/fps", 25).toInt());
     } else if (m_project->fps > 0) {
-        m_fpsSpin->setValue(qBound(1, static_cast<int>(qRound(m_project->fps)), 120));
+        m_fpsSpin->setValue(qBound(1, static_cast<int>(qRound(m_project->fps)), 240));
     } else {
         m_fpsSpin->setValue(25);
     }
@@ -171,11 +176,19 @@ void ExportPage::saveParams() {
         PageShared::setSettingsValue("mattebox/export/exr_compression", compression);
     }
     PageShared::setSettingsValue("mattebox/export/dwa_quality", m_dwaQuality->value());
-    PageShared::setSettingsValue("mattebox/export/fps", m_fpsSpin->value());
+    // C-M5：只有用户改过帧率才存——以前第一次导出（onExportClicked 调
+    // saveParams）就把当前值存下来，换个帧率不同的片子再导出还沿用旧值。
+    if (m_fpsUserEdited) {
+        PageShared::setSettingsValue("mattebox/export/fps", m_fpsSpin->value());
+    }
     PageShared::setSettingsValue("mattebox/export/prefix", m_prefixEdit->text());
     PageShared::setSettingsValue("mattebox/export/out_dir", m_outDirEdit->text());
-    PageShared::setSettingsValue("mattebox/export/export_fg", m_fgCheck->isChecked());
-    PageShared::setSettingsValue("mattebox/export/export_alpha", m_alphaCheck->isChecked());
+    // C-M6：格式不是 PNG 时不存 fg/alpha 勾选——EXR/ProRes 必须两路都导，
+    // 存了“两路都导”会把用户 PNG 下的“只导前景”盖掉。
+    if (m_formatCombo->currentData().toString() == QStringLiteral("png_sequence")) {
+        PageShared::setSettingsValue("mattebox/export/export_fg", m_fgCheck->isChecked());
+        PageShared::setSettingsValue("mattebox/export/export_alpha", m_alphaCheck->isChecked());
+    }
     PageShared::setSettingsValue("mattebox/export/preview_mp4", m_previewCheck->isChecked());
 }
 
@@ -207,8 +220,21 @@ void ExportPage::onFormatChanged(int index) {
     // 导出页（构造函数里也会调一次）都把“只导前景”的设置盖掉了。
     const bool needsBoth = format != QStringLiteral("png_sequence");
     if (needsBoth) {
+        // C-M6：强制勾选时用 QSignalBlocker 挡住 toggled，别触发
+        // saveParams 把“两路都导”存进 settings——切回 PNG 时用户的
+        // “只导前景”就被吃掉了。
+        const QSignalBlocker blockFg(m_fgCheck);
+        const QSignalBlocker blockAlpha(m_alphaCheck);
         m_fgCheck->setChecked(true);
         m_alphaCheck->setChecked(true);
+    } else {
+        // 切回 PNG 时从 settings 恢复用户存的勾选。
+        const QSignalBlocker blockFg(m_fgCheck);
+        const QSignalBlocker blockAlpha(m_alphaCheck);
+        m_fgCheck->setChecked(PageShared::settingsValue(
+            "mattebox/export/export_fg", true).toBool());
+        m_alphaCheck->setChecked(PageShared::settingsValue(
+            "mattebox/export/export_alpha", true).toBool());
     }
     m_fgCheck->setEnabled(!needsBoth);
     m_alphaCheck->setEnabled(!needsBoth);
@@ -228,6 +254,10 @@ void ExportPage::onCompressionChanged(int index) {
     if (isDwa) {
         m_dwaLabel->setText(tr("DWAA 质量：%1（有损，数字越小画质越好）")
                                 .arg(m_dwaQuality->value()));
+    } else {
+        // C-m5：切到非 DWAA 压缩后标签还留着上次的“（有损，…）”后缀——
+        // 现在复位回“DWAA 质量：45”。
+        m_dwaLabel->setText(tr("DWAA 质量：%1").arg(m_dwaQuality->value()));
     }
 }
 
@@ -264,6 +294,8 @@ void ExportPage::onExportClicked() {
                      .filePath(QFileInfo(m_project->videoPath).baseName());
     }
     params[QStringLiteral("out_dir")] = outDir;
+    // C-M7：记住这次导出实际用的子文件夹，成功提示和“打开文件夹”用它。
+    m_lastOutDir = outDir;
     params[QStringLiteral("prefix")] = m_prefixEdit->text().isEmpty()
                                            ? m_project->prefix
                                            : m_prefixEdit->text();
@@ -284,8 +316,11 @@ void ExportPage::onExportClicked() {
 }
 
 void ExportPage::onOpenFolderClicked() {
-    const QString dir = m_outDirEdit->text().isEmpty() ? m_project->outDir
-                                                       : m_outDirEdit->text();
+    // C-M7：打开实际子文件夹，不是父目录。
+    const QString dir = !m_lastOutDir.isEmpty()
+                            ? m_lastOutDir
+                            : (m_outDirEdit->text().isEmpty() ? m_project->outDir
+                                                              : m_outDirEdit->text());
     if (!QDir(dir).exists()) {
         m_statusLabel->setText(tr("输出目录还不存在：%1，先导出一次").arg(dir));
         return;
@@ -346,8 +381,9 @@ void ExportPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
         return;
     }
     const QJsonArray files = payload.value(QStringLiteral("files")).toArray();
-    const QString outDir = m_outDirEdit->text().isEmpty() ? m_project->outDir
-                                                          : m_outDirEdit->text();
+    // C-M7：成功提示给实际子文件夹（<输出目录>/<视频文件名>/），
+    // 以前给的是父目录，用户按提示打开找不到导出的文件。
+    const QString outDir = m_lastOutDir.isEmpty() ? m_project->outDir : m_lastOutDir;
     QString out = tr("导出完成：%1 帧。\n\n").arg(payload.value(QStringLiteral("frames")).toInt());
     if (!files.isEmpty()) {
         out += tr("第一个文件：%1\n").arg(files.first().toString());

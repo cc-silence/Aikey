@@ -34,7 +34,11 @@ class TestCatalog(unittest.TestCase):
         self.assertEqual(by_id("sam2.1_hiera_small")["size_mb"], 184)
         self.assertEqual(by_id("sam2.1_hiera_base_plus")["size_mb"], 324)
         self.assertEqual(by_id("sam2.1_hiera_large")["size_mb"], 898)
-        self.assertEqual(by_id("rvm_mobilenetv3")["size_mb"], 14)
+        # C-S1：第 27 轮更正——rvm_mobilenetv3 14→16（实测 15.5MB），
+        # rvm_resnet50 100→108（实测 108.1MB），mematte_vits 111→117（实测 116.9MB）。
+        self.assertEqual(by_id("rvm_mobilenetv3")["size_mb"], 16)
+        self.assertEqual(by_id("rvm_resnet50")["size_mb"], 108)
+        self.assertEqual(by_id("mematte_vits")["size_mb"], 117)
         self.assertEqual(by_id("matanyone2")["size_mb"], 141)
 
     def test_licenses(self):

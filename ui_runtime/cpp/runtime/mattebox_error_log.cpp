@@ -48,10 +48,6 @@ QString windowName(const QString &key) {
     return windowNames().value(key, key);
 }
 
-QString keyForName(const QString &name) {
-    return windowNames().key(name, name);
-}
-
 void record(const QString &windowKey, const QString &operation,
             const QString &code, const QString &message) {
     const QString name = windowName(windowKey);
@@ -63,7 +59,36 @@ void record(const QString &windowKey, const QString &operation,
                                  QStringLiteral("yyyy-MM-dd HH:mm:ss")),
                                  name, operation, code, flat);
     QDir().mkpath(logDir());
-    QFile file(logFilePath(windowKey));
+    // D-10：单个窗口的日志超过 1MB 时截到最后 1000 行——
+    // 以前 C++ 侧没有截断，桥侧有（bridge/error_log.py），两边
+    // 一个截一个不截，日志目录还是会被 C++ 写的撑满。
+    // 截断在追加之前做：读出来、留最后 1000 行、写回去、再追加。
+    const QString path = logFilePath(windowKey);
+    QFile probe(path);
+    if (probe.exists() && probe.size() > 1024 * 1024) {
+        if (probe.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            const QStringList all =
+                QString::fromUtf8(probe.readAll()).split(QChar('\n'));
+            probe.close();
+            QStringList kept;
+            for (const QString &raw : all) {
+                if (!raw.trimmed().isEmpty()) {
+                    kept.append(raw);
+                }
+            }
+            while (kept.size() > 1000) {
+                kept.removeFirst();
+            }
+            QFile rewrite(path);
+            if (rewrite.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                for (const QString &keptLine : kept) {
+                    rewrite.write(keptLine.toUtf8() + "\n");
+                }
+                rewrite.close();
+            }
+        }
+    }
+    QFile file(path);
     if (!file.open(QIODevice::Append | QIODevice::Text)) {
         return;  // 日志写不进去不能把正事也拦下来。
     }
@@ -143,11 +168,26 @@ QString exportLog(const QString &windowKey, QWidget *parent) {
     // R19：以前写失败不检查——磁盘满了写到一半断了，还会回
     // “已导出 N 条”，用户拿着半截文件以为全导出来了。
     // 每行都查返回值，写完再 flush + 查 error()，失败就直说。
+    // D-13：QFile::write 可能短写（返回的字节数比要写的少，不到 -1），
+    // 以前只查 < 0，短写也被当成成功。现在按字节数查，少一个字节都报错。
     for (const QString &line : lines) {
-        if (out.write((line + QStringLiteral("\n")).toUtf8()) < 0) {
+        const QByteArray bytes = (line + QStringLiteral("\n")).toUtf8();
+        qint64 written = 0;
+        while (written < bytes.size()) {
+            const qint64 n = out.write(bytes.constData() + written,
+                                       bytes.size() - written);
+            if (n < 0) {
+                out.close();
+                return QStringLiteral("导出失败：写到 %1 时出错了（磁盘可能满了），"
+                                      "文件不完整，腾点地方再试。").arg(path);
+            }
+            written += n;
+        }
+        if (written != bytes.size()) {
             out.close();
-            return QStringLiteral("导出失败：写到 %1 时出错了（磁盘可能满了），"
-                                  "文件不完整，腾点地方再试。").arg(path);
+            return QStringLiteral("导出失败：写到 %1 时没写全（只写了 %2 / %3 字节），"
+                                  "文件不完整，腾点地方再试。")
+                .arg(path).arg(written).arg(bytes.size());
         }
     }
     if (!out.flush() || out.error() != QFile::NoError) {

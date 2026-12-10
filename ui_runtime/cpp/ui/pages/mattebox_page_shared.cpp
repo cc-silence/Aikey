@@ -6,6 +6,7 @@
 
 #include "../../runtime/runtime_paths.h"
 #include "../controls/action_button.h"
+#include "../theme/pixel_paint.h"
 #include <QAction>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -30,23 +31,28 @@ namespace PageShared {
 // 直接放弃的话下拉一直是空的。500ms 后重试，最多 10 次（5 秒）；
 // 再不行就不重试了——切页回来会重建页面、重新问一次。
 // trySend 返回请求 id：-1 表示桥忙要重试，0 表示现在别发也别重试，
-// 正数表示发出去了。weak_ptr 打破 lambda 的自引用，别留循环引用。
+// 正数表示发出去了。
+// D-8：以前 lambda 只捕获 weak_ptr 打破自引用——sendWithRetry 返回后
+// 唯一的 shared_ptr 就没了，weak 断开，第一次重试里 lock() 失败，
+// 实际只重试了 1 次就停了。现在 lambda 直接捕获 shared_ptr 保持存活，
+// 重试满 10 次；结束时（成功或满 10 次）把 *retry 置空打破循环引用，
+// 不留泄漏。
 void sendWithRetry(QWidget *owner, const std::function<int()> &trySend) {
     if (trySend() != -1) {
         return;
     }
-    auto attempts = std::make_shared<int>(1);
+    auto attempts = std::make_shared<int>(0);
     auto retry = std::make_shared<std::function<void()>>();
-    std::weak_ptr<std::function<void()>> weak = retry;
-    *retry = [owner, trySend, attempts, weak] {
+    *retry = [owner, trySend, attempts, retry] {
         if (*attempts >= 10) {
+            *retry = std::function<void()>();  // 打破自引用循环
             return;
         }
         ++(*attempts);
         if (trySend() == -1) {
-            if (auto fn = weak.lock()) {
-                QTimer::singleShot(500, owner, *fn);
-            }
+            QTimer::singleShot(500, owner, *retry);
+        } else {
+            *retry = std::function<void()>();  // 发出去了，不用再重试
         }
     };
     QTimer::singleShot(500, owner, *retry);
@@ -119,6 +125,12 @@ void PreviewLabel::setPoints(const QList<QPoint> &fg, const QList<QPoint> &bg) {
 }
 
 void PreviewLabel::mousePressEvent(QMouseEvent *event) {
+    // D-16：只响应左键（前景点）和右键（背景点）——以前中键也被
+    // 当成“不是左键 = 背景点”打上去，滚轮中键一点就多一个背景点。
+    if (event->button() != Qt::LeftButton &&
+        event->button() != Qt::RightButton) {
+        return;
+    }
     if (m_pix.isNull() || m_imageSize.isEmpty()) {
         return;
     }
@@ -143,12 +155,14 @@ void PreviewLabel::paintEvent(QPaintEvent *event) {
     const QPoint origin((width() - shown.width()) / 2,
                         (height() - shown.height()) / 2);
     auto draw = [&](const QList<QPoint> &points, const QColor &color) {
-        painter.setPen(QPen(color, 2));
-        painter.setBrush(color);
+        // 绘图门禁（dev/tools/check_paint_contract.py）：UI 细线/画笔
+        // 归 PixelPaint 管，页面里不准自己写 QPen 配方。打点是实心圆，
+        // 用 PixelPaint::circleSurface 画，和模板其他控件同一个 owner。
         for (const QPoint &pt : points) {
             const int x = origin.x() + pt.x() * shown.width() / m_imageSize.width();
             const int y = origin.y() + pt.y() * shown.height() / m_imageSize.height();
-            painter.drawEllipse(QPoint(x, y), 5, 5);
+            PixelPaint::circleSurface(painter, QRectF(x - 5, y - 5, 10, 10),
+                                      color, color);
         }
     };
     draw(m_fg, QColor(0, 200, 80));   // 前景点：绿

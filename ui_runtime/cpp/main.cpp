@@ -98,8 +98,8 @@ int main(int argc, char **argv) {
     if (bridgeExecutable.isEmpty()) {
         QMessageBox::warning(
             nullptr, product,
-            QStringLiteral("找不到 Python：MatteBox.exe 旁边没有 runtime/common "
-                           "里的 Python，系统里也找不到 python3。\n"
+            QStringLiteral("找不到 Python：程序旁边没有 runtime/common "
+                           "里的 Python，系统里也找不到 Python（python3 / python）。\n"
                            "界面还能打开，但粗选、抠像、精修这些 AI 功能用不了；"
                            "导入、导出、模板演示照常用。"));
     } else if (!bridge->start()) {

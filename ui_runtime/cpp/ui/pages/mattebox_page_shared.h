@@ -18,7 +18,7 @@
 //   切换时销毁；页面不自建窗口壳，不自己起桥进程，业务一律走
 //   MatteboxBridgeClient（唯一的桥 owner，由主窗口持有）。
 // - 按钮用模板的 ActionButton（QAction 驱动），输出区用 MarkdownView；
-//   直接 new QPushButton / QTextEdit / QMenu 是构建错误。
+//   直接用原生按钮 / 文本编辑 / 菜单是构建错误。
 // - 第 6 页“模板演示”是模板原样文件浏览器（FilesPage），不在这个文件里，
 //   由 MatteBoxMainWindow 直接建。
 
@@ -30,6 +30,11 @@
 // - PageShared：原来两个 .cpp 里各抄了一份的助手函数（makeButton /
 //   settingsValue / labeledRow / bridgeErrorText / sendWithRetry，
 //   第二份带 2 后缀），现在只有一份，5 个页都调它。
+// - MatteTaskBar：5 个页工具栏里的“停止 + 导出日志”也在这个头文件里
+//   顺带引进来（第 27 轮 Linux 首跑补：各页 .cpp 里 new MatteTaskBar，
+//   却没人 include 它的头文件，编不过）。
+
+#include "mattebox_task_bar.h"
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -51,7 +56,6 @@ class QDoubleSpinBox;
 class QCheckBox;
 class QSlider;
 class QLineEdit;
-class QProgressBar;
 class ActionButton;
 class MarkdownView;
 class QAction;
@@ -73,6 +77,9 @@ struct MatteBoxProject {
                             // 放这里而不是 RefinePage 的成员里：切页会销毁
                             // 页面，成员就丢了，备份文件还在磁盘上却没人认。
     double fps = 25.0;
+    double duration = 0; // 原片时长（秒）；导入页切走再切回要靠它恢复信息区。
+    QString codec;       // 原片编码（如 h264）；同上，恢复显示用。
+    QString warning;     // 桥回的导入提示（如超 10 秒建议先切段）；同上。
     int width = 0;
     int height = 0;
     int frames = 0;      // 解出来的帧数（不是原片总帧数）
@@ -116,8 +123,12 @@ private:
 // 各抄了一份，第二份带 2 后缀；现在统一在这里，只留一份）。
 namespace PageShared {
 
+// A-L1/B-S1/D-1：头文件以前只声明 3 个参数，定义却有 5 个
+// （enabled、parent）——别的翻译单元按 3 参调它链接不过。
+// 现在声明和定义一致，都是 5 个参数。
 ActionButton *makeButton(QAction **actionOut, const QString &text,
-                         const QString &tooltip);
+                         const QString &tooltip, bool enabled,
+                         QWidget *parent);
 QVariant settingsValue(const QString &key, const QVariant &fallback);
 void setSettingsValue(const QString &key, const QVariant &value);
 QHBoxLayout *labeledRow(const QString &label, QWidget *control,

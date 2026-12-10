@@ -250,11 +250,9 @@ void Icons::paint(QPainter &p, const QRectF &rect, const QString &name,
 bool Icons::archiveName(const QString &name){return FileTypes::archiveName(name);}
 
 QImage Icons::visibleArtwork(const QImage &image){
-  if(image.isNull()||!image.hasAlphaChannel())return image;
-  const auto pixels=image.convertToFormat(QImage::Format_ARGB32);int left=image.width(),top=image.height(),right=-1,bottom=-1;
-  for(int y=0;y<pixels.height();++y){const auto *row=reinterpret_cast<const QRgb *>(pixels.constScanLine(y));for(int x=0;x<pixels.width();++x)if(qAlpha(row[x])>8){left=qMin(left,x);right=qMax(right,x);top=qMin(top,y);bottom=qMax(bottom,y);}}
-  if(right<left||bottom<top)return {};
-  const QRect bounds(QPoint(left,top),QPoint(right,bottom));return bounds==image.rect()?image:image.copy(bounds);
+  // 第 27 轮 Linux 首跑：实现挪到 frame_theme 的 RasterIcons::visibleArtwork
+  //（分层：低层不能调高层），这里只转发，调用者不用改。
+  return RasterIcons::visibleArtwork(image);
 }
 namespace {
 void paintFileVector(QPainter &p,const QRectF &rect,bool folder,bool archive) {

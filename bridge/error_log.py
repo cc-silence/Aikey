@@ -19,13 +19,22 @@ _log_lock = threading.Lock()
 _WINDOW_FILE_SAFE = set('/\\:*?"<>|')
 
 
+def _safe_window(window):
+    """D-3：window 必须是字符串才按它分文件——C++ 发来的 window
+    万一不是字符串（比如数字/列表），.strip() 会直接打崩桥。
+    非字符串一律当成“桥”，不崩、不报 PARAM_INVALID（日志不能拦正事）。"""
+    if isinstance(window, str) and window.strip():
+        return window.strip()
+    return "桥"
+
+
 def _log_error(window, method, code, message):
     """记一条出错日志。window 为空时归到“桥”下面。
     文件超过 1MB 时截到最后 1000 行，免得跑得久的任务把日志目录
     撑满（R20：日志目录满了）。截断是写临时文件再换名，换名是原子的；
     但 C++ 界面也往同一个文件里追加，换名那一瞬间它可能追加到旧文件
     上丢一行——丢的是日志行，不是业务数据，可以接受。"""
-    name = (window or "桥").strip() or "桥"
+    name = _safe_window(window)
     name = "".join(c if c not in _WINDOW_FILE_SAFE else "_" for c in name)
     path = os.path.join(LOG_DIR, name + ".log")
     try:
@@ -51,11 +60,13 @@ def _log_error(window, method, code, message):
 
 
 def _log_error_lines(window):
-    name = (window or "桥").strip() or "桥"
+    name = _safe_window(window)
     name = "".join(c if c not in _WINDOW_FILE_SAFE else "_" for c in name)
     path = os.path.join(LOG_DIR, name + ".log")
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        # D-11：日志里可能混进非法 UTF-8（别的程序写坏的），
+        # errors="replace" 别让它变成 UnicodeDecodeError 冒泡成 INTERNAL_ERROR。
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
             return [ln.rstrip("\n") for ln in f if ln.strip()]
     except OSError:
         return []
@@ -68,7 +79,7 @@ def do_get_error_log(params):
     别回 count:0 让人以为没出过错——C++ 侧同理。"""
     window = params.get("window", "")
     lines = _log_error_lines(window)
-    name = (window or "桥").strip() or "桥"
+    name = _safe_window(window)
     name = "".join(c if c not in _WINDOW_FILE_SAFE else "_" for c in name)
     path = os.path.join(LOG_DIR, name + ".log")
     # 空文件不是“打不开”：文件在、能打开、没行 = 这个窗口真没出过错。
@@ -78,11 +89,11 @@ def do_get_error_log(params):
     unreadable = False
     if not lines and os.path.isfile(path):
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
                 f.read(1)
         except FileNotFoundError:
             unreadable = False
         except OSError:
             unreadable = True
-    return {"window": window or "桥", "lines": lines, "count": len(lines),
+    return {"window": _safe_window(window), "lines": lines, "count": len(lines),
             "unreadable": unreadable}

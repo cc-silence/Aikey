@@ -78,6 +78,12 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     connect(shortcut, &QShortcut::activated, this, &ImportPage::onChooseClicked);
     // 页面切换会销毁本页：代理和帧范围改了就存，下次打开还是上次的值。
     loadParams();
+    // 切页重建：如果工程里已经有导入的视频，把它显示出来，别只剩
+    // “还没有导入视频”（第 27 轮截图复查发现：切走再切回就丢了显示，
+    // 粗选页却还能看到首帧，工程本身没丢）。
+    if (!m_project->videoPath.isEmpty()) {
+        showImportedVideo();
+    }
     connect(m_proxyCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &ImportPage::saveParams);
     connect(m_startFrame, QOverload<int>::of(&QSpinBox::valueChanged),
@@ -108,6 +114,13 @@ void ImportPage::dragEnterEvent(QDragEnterEvent *event) {
 void ImportPage::dropEvent(QDropEvent *event) {
     const QList<QUrl> urls = event->mimeData()->urls();
     if (!urls.isEmpty()) {
+        // A-L5：一次拖多个视频，以前一声不吭只导第一个——现在状态栏明说。
+        if (urls.size() > 1) {
+            m_statusLabel->setText(tr("一次拖了 %1 个视频，只导入第一个：%2；"
+                                      "想导别的，一个一个拖。")
+                                       .arg(urls.size())
+                                       .arg(urls.first().fileName()));
+        }
         // B23：以前拖什么都接，拖个音频/图片进来也要等桥走完
         // ffprobe 才报错。文件对话框有扩展过滤，拖放也要有。
         const QString path = urls.first().toLocalFile();
@@ -207,6 +220,12 @@ void ImportPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
         auto settings = RuntimePaths::settings();
         settings.remove(QStringLiteral("mattebox/sam/fg_points"));
         settings.remove(QStringLiteral("mattebox/sam/bg_points"));
+        // A-M2：换视频后旧框选也得清——以前只清点不清框，旧框还留在
+        // 新片子上，点“开始跟踪”直接拿旧框去框新片子。
+        settings.remove(QStringLiteral("mattebox/sam/box_x1"));
+        settings.remove(QStringLiteral("mattebox/sam/box_y1"));
+        settings.remove(QStringLiteral("mattebox/sam/box_x2"));
+        settings.remove(QStringLiteral("mattebox/sam/box_y2"));
         settings.sync();
     }
     m_project->videoPath = payload.value(QStringLiteral("path")).toString();
@@ -228,10 +247,21 @@ void ImportPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
     m_project->endFrame = m_endFrame->value();
     m_project->outDir = QDir(QFileInfo(m_project->videoPath).absolutePath())
                             .filePath(QStringLiteral("mattebox_out"));
+    // 时长/编码/提示也记进工程：切页重建导入页时要靠它们恢复信息区。
+    m_project->duration = payload.value(QStringLiteral("duration")).toDouble();
+    m_project->codec = payload.value(QStringLiteral("codec")).toString();
+    m_project->warning = payload.value(QStringLiteral("warning")).toString();
+    showImportedVideo();
+}
+
+void ImportPage::showImportedVideo() {
     // 结束帧是原片帧号：上限是截取段最后一帧的原片帧号，不是解出的帧数。
     // 以前直接用帧数-1，startFrame>0 时上限就错了（比如从 50 帧起截 101 帧，
     // 上限该是 150 不是 100）。
     m_endFrame->setMaximum(qMax(0, m_project->startFrame + m_project->frames - 1));
+    // A-L12：起始帧旋钮也要按视频长度 clamp——以前上限是写死的
+    // 1000000，视频只有 100 帧也能把起始帧拨到 50000，桥再报超范围。
+    m_startFrame->setMaximum(qMax(0, m_project->frames - 1));
     if (!m_project->firstFramePath.isEmpty()) {
         const QPixmap pix(m_project->firstFramePath);
         if (!pix.isNull()) {
@@ -240,7 +270,7 @@ void ImportPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
             m_preview->setImageSize(QSize(m_project->width, m_project->height));
         }
     }
-    const double duration = payload.value(QStringLiteral("duration")).toDouble();
+    const double duration = m_project->duration;
     const QString durationText = duration > 0
         ? QString::number(duration, 'f', 1) + QStringLiteral(" 秒")
         : QStringLiteral("未知（读不到时长）");
@@ -251,11 +281,10 @@ void ImportPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
                        .arg(m_project->fps, 0, 'f', 2)
                        .arg(m_project->frames)
                        .arg(durationText)
-                       .arg(payload.value(QStringLiteral("codec")).toString())
+                       .arg(m_project->codec)
                        .arg(m_project->frameDir);
-    const QString warning = payload.value(QStringLiteral("warning")).toString();
-    if (!warning.isEmpty()) {
-        info += QStringLiteral("\n\n注意：%1").arg(warning);
+    if (!m_project->warning.isEmpty()) {
+        info += QStringLiteral("\n\n注意：%1").arg(m_project->warning);
     }
     m_infoView->setMarkdownText(info);
     m_statusLabel->setText(tr("导入完成，去粗选页打点"));

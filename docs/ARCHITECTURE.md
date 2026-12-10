@@ -38,30 +38,32 @@ docs/  tests/  dev/
 workaround，不是修法。桥的回归测试（`tests/test_bridge.py` 里的
 `test_no_bridge_file_over_1000_lines`）钉死了：桥里任何文件超
 1000 行测试就失败；模板上限是 1500 行，这里收得更紧。
-MatteBox 自己的文件现在最大 597 行，全部在 800 行以内。
+MatteBox 自己的文件现在最大 525 行（精修页），全部在 800 行以内。
 
 ### Python 桥（bridge/，NDJSON 协议 + 全部业务状态）
 
 | 文件 | 行数 | 只干什么事 | 为什么放这 |
-|---|---|---|---|
-| `mattebox_bridge.py` | 310 | 只做 NDJSON 协议：读请求、按方法名分发、回 JSON、写启动/退出日志到 stderr | 桥的入口，薄薄一层，没业务逻辑；C++ 只认这个文件的方法名 |
-| `common.py` | 261 | 桥共用的小东西：版本、默认参数、预设、模型目录、模块检测、日志到 stderr、`_emit`、`_expand_pattern` | 被其他桥文件共用的基础件，不属于任何一个业务 |
-| `task_control.py` | 430 | 长任务状态机：开始/停止/超时、runner 和 ffmpeg 子进程跟踪、SIGTERM/SIGKILL、导航锁信号 | 任务生命周期是一件事，停止按钮和超时都靠它 |
-| `error_log.py` | 88 | 按窗口分的错误日志：记错、读错、截到最后 1000 行、打不开和空文件分开报 | 一个窗口一份日志，导出日志按钮靠它 |
-| `video_io.py` | 571 | 视频进出：ffprobe 读信息、抽帧、拼抠像临时视频、mask 尺寸校验 | 帧和视频是一类东西，和导出校验分开 |
-| `export_validation.py` | 269 | 导出参数校验 + 错误码（EXPORT_NO_OUT_DIR / EXPORT_BAD_PREFIX / EXPORT_NOTHING_SELECTED / EXPORT_NEEDS_BOTH 等）+ 精修合并 | 导出前的检查是一件事，错码集中在这里 |
-| `exporters.py` | 374 | 真正写文件：PNG/EXR 序列、ProRes、MP4 预览、EXR 压缩列表 | 写文件和“检查能不能写”是两件事 |
-| `models_catalog.py` | 244 | 模型目录：17 个模型的大小、地址、门控、能不能跑 | 只是一张表，不下载、不跑模型 |
-| `download_manager.py` | 476 | 模型下载：并行、断点续传、进度事件、镜像重试、磁盘满了不重试 | 下载是一件事，跑在后台线程里 |
-| `trimap.py` | 91 | trimap 生成：阈值、腐蚀/膨胀、Pillow/numpy 兜底 | 只算 trimap，不碰视频 |
+|---|---|---|---|| `mattebox_bridge.py` | 357 | 只做 NDJSON 协议：读请求、按方法名分发、回 JSON、写启动/退出日志到 stderr | 桥的入口，薄薄一层，没业务逻辑；C++ 只认这个文件的方法名 |
+| `common.py` | 258 | 桥共用的小东西：版本、默认参数、预设、模型目录、模块检测、日志到 stderr、`_emit`、`_expand_pattern` | 被其他桥文件共用的基础件，不属于任何一个业务 |
+| `process_tools.py` | 30 | 进程小工具：进程还活着没、`_remove_quiet` 删文件不报错（第 27 轮从 common.py 拆出） | common.py 不再是杂烩：进程工具单独成文件 |
+| `task_control.py` | 459 | 长任务状态机：开始/停止/超时、runner 和 ffmpeg 子进程跟踪、SIGTERM/SIGKILL、导航锁信号 | 任务生命周期是一件事，停止按钮和超时都靠它 |
+| `error_log.py` | 99 | 按窗口分的错误日志：记错、读错、截到最后 1000 行、打不开和空文件分开报 | 一个窗口一份日志，导出日志按钮靠它 |
+| `video_io.py` | 342 | 视频进出：ffprobe 读信息、抽帧、首帧预览（第 27 轮只留导入/解帧，跟踪/抠像/精修已搬走） | 帧和视频是一类东西，和导出校验分开 |
+| `matte_tasks.py` | 456 | 跑模型：SAM2 跟踪、MatAnyone2 抠像、ViTMatte 精修（第 27 轮从 video_io.py 拆出） | 跑模型是另一件事，不和解帧堆在一个文件里 |
+| `export_validation.py` | 272 | 导出参数校验 + 错误码（EXPORT_NO_OUT_DIR / EXPORT_BAD_PREFIX / EXPORT_NOTHING_SELECTED / EXPORT_NEEDS_BOTH 等）+ 帧号连续性校验 | 导出前的检查是一件事，错码集中在这里 |
+| `apply_refined.py` | 161 | 精修合并：精修 alpha 按帧号盖进导出序列、去溢色前景合并、过期精修判失效（第 27 轮从 export_validation.py 拆出） | 精修结果怎么合并是精修的事，不堆在导出校验里 |
+| `exporters.py` | 423 | 真正写文件：PNG/EXR 序列、ProRes、MP4 预览、EXR 压缩列表 | 写文件和“检查能不能写”是两件事 |
+| `models_catalog.py` | 246 | 模型目录：17 个模型的大小、地址、门控、能不能跑 | 只是一张表，不下载、不跑模型 |
+| `download_manager.py` | 495 | 模型下载：并行、断点续传、进度事件、镜像重试、磁盘满了不重试 | 下载是一件事，跑在后台线程里 |
+| `trimap.py` | 100 | trimap 生成：阈值、腐蚀/膨胀、Pillow/numpy 兜底 | 只算 trimap，不碰视频 |
 
 ### 模型 runner（modules/，一个模型一个 runner，桥的子进程入口）
 
 | 文件 | 行数 | 只干什么事 |
 |---|---|---|
-| `modules/sam2/runner.py` | 142 | SAM2 跟踪：打点 → 第一帧 mask |
-| `modules/matanyone2/runner.py` | 165 | MatAnyone 2 时间抠像：视频 + 首帧 mask → 前景 + alpha |
-| `modules/vitmatte/runner.py` | 229 | ViTMatte 精修：关键帧 + mask → 细 alpha |
+| `modules/sam2/runner.py` | 219 | SAM2 跟踪：打点 → 第一帧 mask |
+| `modules/matanyone2/runner.py` | 172 | MatAnyone 2 时间抠像：视频 + 首帧 mask → 前景 + alpha |
+| `modules/vitmatte/runner.py` | 273 | ViTMatte 精修：关键帧 + mask → 细 alpha |
 | `modules/rvm/runner.py` | 34 | RVM 占位：Phase 2 未接通，直接报 RVM_NOT_IMPLEMENTED |
 
 ### C++ 界面（ui_runtime/cpp/，一页两个文件 .h + .cpp）
@@ -69,16 +71,17 @@ MatteBox 自己的文件现在最大 597 行，全部在 800 行以内。
 | 文件 | 行数 | 只干什么事 |
 |---|---|---|
 | `ui/pages/mattebox_pages.h` | 54 | 薄 umbrella：一次性 include 五个页头，旧代码不用改 include |
-| `ui/pages/mattebox_page_shared.h/.cpp` | 128 / 157 | 5 个页共用的：MatteBoxProject、PreviewLabel、PageShared 助手（makeButton / settingsValue / labeledRow / bridgeErrorText / sendWithRetry，只留一份） |
-| `ui/pages/mattebox_page_import.h/.cpp` | 44 / 263 | 导入页：选视频、抽帧 |
-| `ui/pages/mattebox_page_select.h/.cpp` | 64 / 499 | 粗选页：第一帧打点，SAM2 跟踪出 mask |
-| `ui/pages/mattebox_page_matte.h/.cpp` | 58 / 441 | 抠像页：MatAnyone2 出前景 + alpha |
-| `ui/pages/mattebox_page_refine.h/.cpp` | 54 / 441 | 精修页：ViTMatte 修 alpha，去溢色、撤销 |
-| `ui/pages/mattebox_page_export.h/.cpp` | 50 / 363 | 导出页：PNG/EXR 序列、ProRes、MP4 预览 |
-| `ui/pages/mattebox_task_bar.h/.cpp` | 46 / 114 | 每页工具栏：停止 + 导出日志两个按钮 |
-| `ui/windows/mattebox_main_window.h/.cpp` | 55 / 597 | 主窗口壳：导航、建页、持有桥、锁导航 |
-| `runtime/mattebox_bridge_client.h/.cpp` | 136 / 368 | 桥的唯一 owner：起桥进程、发请求、接回包/事件、超时、重启（一次崩溃一次，活过 10 秒计数归零） |
-| `runtime/mattebox_error_log.h/.cpp` | 54 / 168 | 界面侧错误日志读写（桥侧对应 bridge/error_log.py） |
+| `ui/pages/mattebox_page_shared.h/.cpp` | 131 / 171 | 5 个页共用的：MatteBoxProject、PreviewLabel、PageShared 助手（makeButton / settingsValue / labeledRow / bridgeErrorText / sendWithRetry，只留一份） |
+| `ui/pages/mattebox_page_import.h/.cpp` | 44 / 279 | 导入页：选视频、抽帧 |
+| `ui/pages/mattebox_page_select.h/.cpp` | 64 / 520 | 粗选页：第一帧打点，SAM2 跟踪出 mask |
+| `ui/pages/mattebox_page_matte.h/.cpp` | 59 / 453 | 抠像页：MatAnyone2 出前景 + alpha |
+| `ui/pages/mattebox_page_refine.h/.cpp` | 59 / 528 | 精修页：ViTMatte 修 alpha，去溢色、撤销 |
+| `ui/pages/mattebox_page_export.h/.cpp` | 56 / 399 | 导出页：PNG/EXR 序列、ProRes、MP4 预览 |
+| `ui/pages/mattebox_task_bar.h/.cpp` | 46 / 120 | 每页工具栏：停止 + 导出日志两个按钮 |
+| `ui/windows/mattebox_main_window.h/.cpp` | 55 / 362 | 主窗口壳：导航、建页、持有桥、锁导航（第 27 轮模型管理已拆出） |
+| `ui/windows/mattebox_model_manager.h/.cpp` | 12 / 261 | 模型管理窗口：列表、下载、进度、停止下载、导出日志 |
+| `runtime/mattebox_bridge_client.h/.cpp` | 139 / 383 | 桥的唯一 owner：起桥进程、发请求、接回包/事件、超时、重启（一次崩溃一次，活过 10 秒计数归零） |
+| `runtime/mattebox_error_log.h/.cpp` | 53 / 208 | 界面侧错误日志读写（桥侧对应 bridge/error_log.py） |
 | `ui/controls/side_navigation.cpp` | 306 | MatteBox 这份拷贝的导航：缺模块置灰（改的是这份拷贝，不动上游模板，Win_box 不受影响） |
 
 ### 测试（tests/）
@@ -99,7 +102,7 @@ MatteBox 自己的文件现在最大 597 行，全部在 800 行以内。
 `dev/config/source_ownership.json` 钉住（15 条，都是模板的，
 MatteBox 自己的桥那条已在拆分后删掉）：
 
-- `dev/tests/` 里的 13 个测试文件（1500–1718 行）：模板自己的回归测试，
+- `dev/tests/` 里的 12 个测试文件（1500–1718 行）：模板自己的回归测试，
   每个都是一个共享 fixture 带一整组场景，拆开会散掉 fixture。
 - `ui_runtime/cpp/ui/windows/window_folder_tabs.cpp`（1539 行）、
   `ui_runtime/cpp/ui/controls/file_browser.cpp`（1522 行）：模板的
@@ -107,7 +110,7 @@ MatteBox 自己的桥那条已在拆分后删掉）：
 - `ui_runtime/cpp/windowing/imported/external_shadow_controller.cpp`
   （1647 行）：模板从外部引入的阴影控制器，原样保留。
 - `dev/third_party/` 里的厂商代码（OpenEXR / IMath / zstd / OpenJPH 等，
-  12 个文件超 1500 行，最大的 7094 行）：第三方库原样带过来，
+  14 个文件超 1500 行，最大的 7094 行）：第三方库原样带过来，
   一个字都不能改。
 - 其余模板文件（`dev/`、`ui_runtime/cpp/windowing/`、
   `ui_runtime/cpp/runtime/imported/`）行数都在限内，也不动。
@@ -139,7 +142,8 @@ MatteBox 自己的桥那条已在拆分后删掉）：
 
 方法一览：ping、listModules、getModelStatus、getDefaults、listExrCompressions、
 importVideo、sam2Track、matanyone2Matte、vitmatteRefine、applyRefined、export、
-downloadModel、getDownloadStatus、pauseDownload、cancelDownload。
+downloadModel、getDownloadStatus、pauseDownload、cancelDownload、stopTask、
+getErrorLog。
 
 事件一览（桥主动推）：downloadProgress（下载进度/完成/失败）、
 taskProgress（任务进度：SAM2 逐帧报，MatAnyone2 只报开始/结束）。

@@ -45,6 +45,14 @@ def main():
     # 参数校验和 out 目录检查放推理之前：以前是跑完模型才发现没给 out，
     # 白白烧一次推理。out 的父目录现在就建好，建不出来（比如磁盘满了、
     # 路径不对）也在这里就报，不等到最后。
+    for _k, _d in (("core_erode", 10), ("outer_dilate", 10),
+                   ("despill_strength", 50), ("feather", 0),
+                   ("blur_radius", 0), ("shrink_expand", 0)):
+        _v = payload.get(_k, _d)
+        if isinstance(_v, bool) or (isinstance(_v, float) and not _v.is_integer()):
+            fail("%s 必须是整数，收到的是：%r" % (_k, _v))
+    if isinstance(payload.get("threshold"), bool):
+        fail("threshold 不能是布尔值。")
     try:
         threshold = float(payload.get("threshold", 0.5))
         core_erode = int(payload.get("core_erode", 10))
@@ -140,8 +148,16 @@ def _load_model(model_path):
     import torch
     from transformers import VitMatteImageProcessor, VitMatteForImageMatting
     if os.path.isdir(model_path):
-        processor = VitMatteImageProcessor.from_pretrained(model_path)
-        model = VitMatteForImageMatting.from_pretrained(model_path)
+        # B-M5：目录方式加载失败（缺 config.json、权重损坏）以前抛
+        # 原生 traceback，用户看不懂。现在包进 fail() 说人话。
+        try:
+            processor = VitMatteImageProcessor.from_pretrained(model_path)
+            model = VitMatteForImageMatting.from_pretrained(model_path)
+        except Exception as e:  # noqa: BLE001 - 目录加载失败也要说人话
+            fail("ViTMatte 模型目录加载失败：%s\n%s\n"
+                 "目录里要有 config.json 和权重文件；手动拷的话，"
+                 "按 ViTMatte_S_DIS.pth / ViTMatte_B_DIS.pth 的名字放。"
+                 % (model_path, e))
         return processor, model
     name = os.path.basename(model_path).lower()
     config_id = _PTH_TO_CONFIG.get(name)
@@ -175,15 +191,43 @@ def _load_model(model_path):
 
 def _post_process(alpha, feather=0, blur_radius=0, shrink_expand=0):
     """精修页的后处理，全部真实生效（以前界面传了这些参数，runner 全忽略）：
-    收缩/扩张改 alpha 边界；羽化/模糊柔化边缘。
-    去溢色不在这里：它改的是前景 RGB，单独写文件（见 _despill_image）。"""
+    收缩/扩张改 alpha 边界；羽化只柔化边缘带；模糊整张高斯。
+    去溢色不在这里：它改的是前景 RGB，单独写文件（见 _despill_image）。
+    B-L1：以前羽化和模糊合成一个高斯（取大的那个半径整张糊），
+    羽化 5px 会把整张 alpha 都糊掉。现在分开：羽化只动边缘带，
+    内部实心区和远处背景一点都不动。"""
     import numpy as np
     if shrink_expand != 0:
         alpha = _morph_alpha(alpha, shrink_expand)
-    radius = max(feather, blur_radius)
-    if radius > 0:
-        alpha = _blur_alpha(alpha, radius)
+    if feather > 0:
+        alpha = _feather_alpha(alpha, feather)
+    if blur_radius > 0:
+        alpha = _blur_alpha(alpha, blur_radius)
     return alpha
+
+
+def _feather_alpha(alpha, radius):
+    """羽化：只柔化边缘带。边缘带 = 前景边界向内外各扩 radius 像素；
+    带外（实心前景 alpha=1 的深处、远处背景 alpha=0）原样不动。
+    先整张高斯糊一份，再只在边缘带里取糊过的、带外取原来的。"""
+    import numpy as np
+    blurred = _blur_alpha(alpha, radius)
+    binary = (alpha > 0).astype(np.uint8)
+    try:
+        import cv2
+        k = np.ones((radius * 2 + 1, radius * 2 + 1), np.uint8)
+        outer = cv2.dilate(binary, k)
+        inner = cv2.erode(binary, k)
+        band = (outer - inner) > 0
+    except ImportError:
+        from PIL import Image
+        from trimap import _pillow_morph_filter
+        img = Image.fromarray(binary * 255)
+        size = radius * 2 + 1
+        outer = np.asarray(_pillow_morph_filter(img, size, erode=False)) > 0
+        inner = np.asarray(_pillow_morph_filter(img, size, erode=True)) > 0
+        band = outer & (~inner)
+    return np.where(band, blurred, alpha)
 
 
 def _morph_alpha(alpha, amount):

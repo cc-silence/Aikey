@@ -154,8 +154,18 @@ def require_model(model_id):
 
 def _as_int(params, key, default, minimum, maximum, label):
     """取整型参数：不是数字、超出范围都报清楚错，不让它在后面炸成
-    INTERNAL_ERROR 或静默变成别的值。"""
+    INTERNAL_ERROR 或静默变成别的值。
+    第 27 轮（A-L3/D-7）：bool 和非整数浮点不再静默截断——True 会被
+    int() 变成 1、25.9 会被截成 25，都是悄悄改用户参数，必须报错。"""
     raw = params.get(key, default)
+    if isinstance(raw, bool):
+        raise BridgeError("PARAM_INVALID",
+                          "参数 %s 不是整数：收到的是布尔值 %r，请改成 %d 到 %d 之间的整数。"
+                          % (label, raw, minimum, maximum))
+    if isinstance(raw, float) and not raw.is_integer():
+        raise BridgeError("PARAM_INVALID",
+                          "参数 %s 必须是整数，收到的是小数 %r，请改成 %d 到 %d 之间的整数。"
+                          % (label, raw, minimum, maximum))
     try:
         value = int(raw)
     except (TypeError, ValueError):
@@ -171,6 +181,9 @@ def _as_int(params, key, default, minimum, maximum, label):
 
 def _as_float(params, key, default, minimum, maximum, label):
     raw = params.get(key, default)
+    if isinstance(raw, bool):
+        raise BridgeError("PARAM_INVALID",
+                          "参数 %s 不是数字：收到的是布尔值 %r。" % (label, raw))
     try:
         value = float(raw)
     except (TypeError, ValueError):
@@ -195,24 +208,8 @@ def _emit(obj):
         sys.stdout.flush()
 
 
-def _pid_alive(pid):
-    """pid 对应的进程还活着吗（锁文件/ pid 文件里读出来的）？"""
-    if not pid:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
-
-
-def _remove_quiet(path):
-    """删一个文件，删不掉就算了（别让清理失败盖掉真正的错）。"""
-    try:
-        if path and os.path.isfile(path):
-            os.remove(path)
-    except OSError:
-        pass
+# 进程工具（_pid_alive / _remove_quiet）已搬到 process_tools.py，
+# 这里不再定义；需要的地方直接从那里 import。
 
 
 _RUNNABLE_FILES = {

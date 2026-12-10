@@ -66,6 +66,14 @@ qint64 RasterIcons::sharedImageBytes(){
   qint64 bytes=0;for(const auto &entry:sharedImages())if(const auto image=entry.lock())bytes+=image->sizeInBytes();return bytes;
 }
 
+QImage RasterIcons::visibleArtwork(const QImage &image){
+  if(image.isNull()||!image.hasAlphaChannel())return image;
+  const auto pixels=image.convertToFormat(QImage::Format_ARGB32);int left=image.width(),top=image.height(),right=-1,bottom=-1;
+  for(int y=0;y<pixels.height();++y){const auto *row=reinterpret_cast<const QRgb *>(pixels.constScanLine(y));for(int x=0;x<pixels.width();++x)if(qAlpha(row[x])>8){left=qMin(left,x);right=qMax(right,x);top=qMin(top,y);bottom=qMax(bottom,y);}}
+  if(right<left||bottom<top)return {};
+  const QRect bounds(QPoint(left,top),QPoint(right,bottom));return bounds==image.rect()?image:image.copy(bounds);
+}
+
 QPixmap RasterIcons::symbol(const QString &name,bool dark,int pixels,const QColor &color,QObject *transientOwner,bool fitMenuInk){
   pixels=qMax(1,pixels);
   const QString path=QString(":/ui_runtime/resources/icons/ui/%1/%2.png").arg(dark?"dark":"light",name);
@@ -78,7 +86,7 @@ QPixmap RasterIcons::symbol(const QString &name,bool dark,int pixels,const QColo
   if(fitMenuInk){
     // The overlapping window frames need breathing room after trimming the source padding.
     const int inkLimit=name==QLatin1String("restore")?qMax(1,qRound(pixels*.80)):pixels;
-    const auto artwork=Icons::visibleArtwork(decoded).scaled(inkLimit,inkLimit,Qt::KeepAspectRatio,Qt::SmoothTransformation);
+    const auto artwork=RasterIcons::visibleArtwork(decoded).scaled(inkLimit,inkLimit,Qt::KeepAspectRatio,Qt::SmoothTransformation);
     if(artwork.isNull())return {};
     decoded=QImage(pixels,pixels,QImage::Format_ARGB32_Premultiplied);
     decoded.fill(Qt::transparent);

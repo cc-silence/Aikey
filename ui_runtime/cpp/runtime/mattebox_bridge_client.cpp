@@ -30,10 +30,6 @@ MatteboxBridgeClient::MatteboxBridgeClient(const QString &appDir,
             &MatteboxBridgeClient::onStopTimeout);
 }
 
-QString MatteboxBridgeClient::errorLogDir() const {
-    return QDir(m_appDir).filePath(QStringLiteral("logs"));
-}
-
 MatteboxBridgeClient::~MatteboxBridgeClient() { stop(); }
 
 QString MatteboxBridgeClient::bridgeScriptPath() const {
@@ -45,9 +41,9 @@ bool MatteboxBridgeClient::start() {
         return true;
     }
     if (m_pythonExecutable.isEmpty()) {
-        emit bridgeError(QStringLiteral("找不到 Python：MatteBox.exe 旁边没有 "
+        emit bridgeError(QStringLiteral("找不到 Python：程序旁边没有 "
                                         "runtime/common 里的 Python，系统里也找不"
-                                        "到 python3。AI 功能用不了，导入/导出/模"
+                                        "到 Python（python3 / python）。AI 功能用不了，导入/导出/模"
                                         "板演示照常用。"));
         return false;
     }
@@ -126,7 +122,13 @@ int MatteboxBridgeClient::sendRequest(const QString &method,
         QJsonDocument(request).toJson(QJsonDocument::Compact) + "\n";
     m_pendingId = id;
     m_pendingTimeoutMs = timeoutMs;
-    m_process->write(line);
+    // D-14：QProcess::write 的返回值要查——管道满了/桥死了会短写，
+    // 以前不查，请求发一半丢了，界面还以为发出去了，一直等回包等到超时。
+    if (m_process->write(line) != line.size()) {
+        m_pendingId = -1;
+        emit bridgeError(QStringLiteral("发给桥的请求没写完（管道可能断了），请重试。"));
+        return -1;
+    }
     m_timeoutTimer.start(timeoutMs);
     // 长任务开始：主窗口据此锁住左导航（CC 2026-12-10 决定）。
     // 只有写出去成功了才算开始；上面任何一步返回 -1 都不会到这里。
@@ -154,7 +156,13 @@ bool MatteboxBridgeClient::stopCurrentTask() {
     const QByteArray line =
         QJsonDocument(request).toJson(QJsonDocument::Compact) + "\n";
     m_stopId = id;
-    m_process->write(line);
+    // D-14：同 sendRequest，停止请求短写了也不能当发出去了——
+    // 用户以为点了停止，桥根本没收到。
+    if (m_process->write(line) != line.size()) {
+        m_stopId = -1;
+        emit bridgeError(QStringLiteral("停止请求没发出去（管道可能断了），请重试。"));
+        return false;
+    }
     m_stopTimer.start(15000);
     return true;
 }
@@ -364,5 +372,12 @@ void MatteboxBridgeClient::onProcessError(QProcess::ProcessError error) {
     }
     if (error == QProcess::FailedToStart) {
         emit bridgeError(QStringLiteral("Python 桥起不来：找不到 Python 启动程序。"));
+    } else if (error == QProcess::WriteError) {
+        // D-14：以前 WriteError/ReadError 都没处理，管道断了界面一声不吭。
+        emit bridgeError(QStringLiteral("写给桥的数据失败了（管道断了）：桥可能已经退出了，"
+                                        "等它重起一次再试，任务如果还在跑，等它自己跑完。"));
+    } else if (error == QProcess::ReadError) {
+        emit bridgeError(QStringLiteral("读桥回来的数据失败了（管道断了）：桥可能已经退出了，"
+                                        "等它重起一次再试。"));
     }
 }

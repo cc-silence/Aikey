@@ -14,7 +14,7 @@
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QLabel>
-#include <QProgressBar>
+#include "../controls/task_progress.h"
 #include <QKeySequence>
 #include <QShortcut>
 #include <QSpinBox>
@@ -33,7 +33,9 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_presetCombo->addItem(tr("存档"), QStringLiteral("archive"));
     m_presetCombo->setToolTip(tr("预设：一键套一组参数，套完还能再单项改。"));
     m_modelCombo = new QComboBox(this);
-    m_modelCombo->setToolTip(tr("模型：默认 MatAnyone 2。RVM 是商用安全备选，画质差一点。"));
+    // B-L4：以前 tooltip 说“RVM 是商用安全备选”——RVM 是 Phase 2 未接通，
+    // 本版只能用 MatAnyone / MatAnyone 2，别让用户以为 RVM 能当备选。
+    m_modelCombo->setToolTip(tr("模型：本版只能用 MatAnyone / MatAnyone 2（RVM 是 Phase 2 未接通）。"));
     m_warmup = new QSpinBox(this);
     m_warmup->setRange(0, 30);
     m_warmup->setToolTip(tr("预热帧数（warmup）：首帧重复跑的次数。默认 10；首帧不稳调大。范围 0-30。"));
@@ -75,9 +77,9 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_previewCombo->addItems({tr("合成"), tr("前景"), tr("alpha（黑白）")});
     m_previewCombo->setToolTip(tr("预览模式：合成 / 前景 / alpha。检查头发先看 alpha。Phase 2 接入：本版抠像页没有预览图，只有文字结果，先置灰。"));
     m_previewCombo->setEnabled(false);
-    m_progress = new QProgressBar(this);
-    m_progress->setRange(0, 100);
-    m_progress->setValue(0);
+    // 控制门禁：进度条归 TaskProgress 管，页面不准自己建原生进度条。
+    m_progress = new TaskProgress(this);
+    m_progress->setProgress(0, 100);
     m_outputView = new MarkdownView(this);
     m_outputView->setMarkdownText(tr("还没跑抠像。先在粗选页跟踪出第一帧 mask，再点“开始抠像”。"));
     m_statusLabel = new QLabel(tr("就绪"), this);
@@ -95,7 +97,7 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     layout->addLayout(PageShared::labeledRow(tr("预设"), m_presetCombo,
                                   tr("预设：一键套一组参数，套完还能再单项改。")));
     layout->addLayout(PageShared::labeledRow(tr("模型"), m_modelCombo,
-                                  tr("模型：默认 MatAnyone 2。RVM 是商用安全备选，画质差一点。")));
+                                  tr("模型：本版只能用 MatAnyone / MatAnyone 2（RVM 是 Phase 2 未接通）。")));
     layout->addLayout(PageShared::labeledRow(tr("预热帧数（warmup）"), m_warmup,
                                   tr("预热帧数（warmup）：首帧重复跑的次数。默认 10；首帧不稳调大。范围 0-30。")));
     layout->addLayout(PageShared::labeledRow(tr("腐蚀（erode）"), m_erode,
@@ -294,7 +296,7 @@ void MattePage::onBridgeEvent(const QString &name, const QJsonObject &data) {
     const int frame = data.value(QStringLiteral("frame")).toInt(0);
     const int total = data.value(QStringLiteral("total")).toInt(0);
     if (percent >= 0) {
-        m_progress->setValue(qBound(0, static_cast<int>(percent), 100));
+        m_progress->setProgress(qBound(0, static_cast<int>(percent), 100), 100);
     }
     if (total > 1) {
         m_statusLabel->setText(tr("正在抠像…第 %1 / %2 帧").arg(frame).arg(total));
@@ -314,7 +316,16 @@ void MattePage::onMatteClicked() {
                                  tr("先在粗选页跟踪出第一帧 mask，再来抠像。"));
         return;
     }
+    // B-M8：模型列表还没读回来就点开始，以前发空模型名给桥，
+    // 桥报 MODEL_UNKNOWN（空名字）。现在先提示。
+    if (m_modelCombo->currentData().toString().isEmpty()) {
+        m_statusLabel->setText(tr("模型列表还没读到，等一下再点开始抠像"));
+        return;
+    }
     saveParams();
+    // B-L2：新一轮开始进度条归零——以前上一轮的 100% 一直留着，
+    // 新一轮开始还显示 100%，用户以为已经跑完了。
+    m_progress->setProgress(0, 100);
     QJsonObject params;
     params[QStringLiteral("window")] = QStringLiteral("抠像");
     params[QStringLiteral("video")] = m_project->videoPath;
@@ -381,22 +392,23 @@ void MattePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &payl
             for (const QJsonValue &v : models) {
                 const QJsonObject m = v.toObject();
                 const QString module = m.value(QStringLiteral("module")).toString();
-                if (module != QStringLiteral("matanyone2") &&
-                    module != QStringLiteral("rvm")) {
+                if (module != QStringLiteral("matanyone2")) {
                     continue;
                 }
-                // RVM 还是 Phase 2：桥会直接拦下，界面上先标清楚，
-                // 别让用户以为选了就能跑。
+                // B-M1：以前 RVM 也列出来（标“Phase 2 未接通”），点了
+                // 才知道跑不了。精修页早就按 supported 过滤跑不了的模型，
+                // 这里照抄：supported==false 的不列，MatAnyone2 本版只
+                // 支持 MatAnyone / MatAnyone 2。
+                if (!m.value(QStringLiteral("supported")).toBool(true)) {
+                    continue;
+                }
                 const QString suffix = m.value(QStringLiteral("installed")).toBool()
                     ? QString()
                     : tr("（未下载）");
-                const QString label = QStringLiteral("%1（%2）%3%4")
+                const QString label = QStringLiteral("%1（%2）%3")
                                           .arg(m.value(QStringLiteral("name")).toString(),
                                                m.value(QStringLiteral("remark")).toString(),
-                                               suffix,
-                                               module == QStringLiteral("rvm")
-                                                   ? tr("（Phase 2 未接通）")
-                                                   : QString());
+                                               suffix);
                 m_modelCombo->addItem(label, m.value(QStringLiteral("id")).toString());
                 if (m.value(QStringLiteral("id")).toString() == saved) {
                     m_modelCombo->setCurrentIndex(m_modelCombo->count() - 1);
@@ -432,7 +444,7 @@ void MattePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &payl
         m_project->alphaPattern = QFileInfo(alpha.first().toString()).absolutePath() +
                                   QStringLiteral("/alpha_%04d.png");
     }
-    m_progress->setValue(100);
+    m_progress->setProgress(100, 100);
     m_outputView->setMarkdownText(tr("抠像完成：前景 %1 帧，alpha %2 帧。\n\n去精修页看有问题的帧，或去导出页出序列。")
                                       .arg(fg.size())
                                       .arg(alpha.size()));

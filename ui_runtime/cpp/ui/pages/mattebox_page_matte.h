@@ -3,6 +3,7 @@
 // 抠像页：MatAnyone2 出前景 + alpha。实现见 mattebox_page_matte.cpp。
 
 #include "mattebox_page_shared.h"
+#include "../controls/task_progress.h"
 
 // 抠像页：MatAnyone 2 时间抠像。参数名见 docs/SPEC，默认值 5060 Ti 推荐。
 // 快捷键 Ctrl+R 开始抠像。
@@ -49,7 +50,7 @@ private:
     // 停止 + 导出日志在工具栏的 MatteTaskBar 里（mattebox_task_bar.h），
     // 不是这里的取消按钮：以前的 m_cancelButton 是置灰的 Phase 2 占位，
     // CC 2026-12-10 决定加真实停止按钮后由 MatteTaskBar 接替。
-    QProgressBar *m_progress = nullptr;
+    TaskProgress *m_progress = nullptr;
     QLabel *m_statusLabel = nullptr;
     MarkdownView *m_outputView = nullptr;
     int m_pendingRequest = -1;

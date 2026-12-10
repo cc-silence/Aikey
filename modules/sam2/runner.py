@@ -54,6 +54,12 @@ def main():
     box = payload.get("box") or None
     if points is None and box is None:
         fail("没给提示：至少要在第一帧点一个前景点，或拖一个框。")
+    # A-L10：frame_idx/obj_id 必须是整数——bool 和小数（25.9、
+    # True）以前 int() 静默截断/当 1，悄悄改用户参数。
+    for _k in ("frame_idx", "obj_id"):
+        _v = payload.get(_k, 0 if _k == "frame_idx" else 1)
+        if isinstance(_v, bool) or (isinstance(_v, float) and not _v.is_integer()):
+            fail("%s 必须是整数，收到的是：%r" % (_k, _v))
     try:
         frame_idx = int(payload.get("frame_idx", 0))
         obj_id = int(payload.get("obj_id", 1))
@@ -63,8 +69,43 @@ def main():
              "frame_idx=%r obj_id=%r threshold=%r"
              % (payload.get("frame_idx"), payload.get("obj_id"),
                 payload.get("threshold")))
+    if isinstance(payload.get("threshold"), bool):
+        fail("threshold 不能是布尔值。")
     if frame_idx < 0:
         fail("起始帧号不能是负数：%d" % frame_idx)
+    # A-L10：points/labels 长度、点/框超画面、frame_idx 超总帧，
+    # 在加载模型之前拦——桥里也拦了一道，这里是最后一道（直接调
+    # runner 时桥不在中间）。
+    _frame_files = [p for p in os.listdir(frame_dir)
+                    if __import__("re").match(r"frame_\d+\.png$", p)] \
+        if os.path.isdir(frame_dir) else []
+    if frame_idx >= len(_frame_files):
+        fail("打点帧 %d 超出范围：帧文件夹里只有 %d 帧（0 到 %d）。"
+             % (frame_idx, len(_frame_files), len(_frame_files) - 1))
+    if points is not None and labels is not None and len(points) != len(labels):
+        fail("points 有 %d 个，labels 只有 %d 个，数量对不上："
+             "每个点都要配一个标签（1=前景，0=背景）。"
+             % (len(points), len(labels)))
+    _fw = _fh = 0
+    try:
+        from PIL import Image as _Image
+        _fw, _fh = _Image.open(
+            os.path.join(frame_dir, "frame_%04d.png" % frame_idx)).size
+    except Exception:
+        pass
+    if _fw and _fh:
+        if points is not None:
+            for _i, _pt in enumerate(points):
+                if (not isinstance(_pt, (list, tuple)) or len(_pt) != 2
+                        or not (0 <= _pt[0] < _fw and 0 <= _pt[1] < _fh)):
+                    fail("第 %d 个点 %r 超出画面：这帧是 %dx%d，点要落在画面里。"
+                         % (_i, _pt, _fw, _fh))
+        if box is not None:
+            if (len(box) != 4 or not (box[0] < box[2] and box[1] < box[3])
+                    or not (0 <= box[0] < _fw and 0 <= box[1] < _fh
+                            and 0 < box[2] <= _fw and 0 < box[3] <= _fh)):
+                fail("框选 %r 不对：要在 %dx%d 的画面里，且 x1<x2、y1<y2。"
+                     % (box, _fw, _fh))
     # 目录里 sam2 模块下还挂着 EfficientTAM 和 SAM3：它们的权重不是
     # SAM2 格式，build_sam2_video_predictor 一定会炸。以前按名字猜
     # config，未知名字默认当成 "s"，错得悄无声息；现在直接拦下来讲清楚。
@@ -110,7 +151,6 @@ def main():
             frame_idx=frame_idx,
             obj_id=obj_id,
             **kwargs)
-        masks = []
         import glob as _glob
         import re as _re
         # R14-4：帧文件夹路径里有 [ ] * ?（视频名里带的）时，
@@ -121,10 +161,11 @@ def main():
             os.path.join(_glob.escape(frame_dir), "frame_*.png"))
             if _re.match(r"frame_\d+\.png$", os.path.basename(p))]) \
             or len(_glob.glob(os.path.join(_glob.escape(frame_dir), "*.jpg"))) or 0
-        for f_idx, obj_ids, mask_logits in predictor.propagate_in_video(state):
+
+        def _write_mask(f_idx, mask_logits, done_count):
             # 进度走 stderr 的 PROGRESS 行，桥实时转成 taskProgress 事件：
             # stdout 只留最后一行 JSON，别混进度进去。
-            print("PROGRESS %d %d sam2" % (f_idx + 1, total_frames or f_idx + 1),
+            print("PROGRESS %d %d sam2" % (done_count, total_frames or done_count),
                   file=sys.stderr, flush=True)
             mask = (mask_logits[0] > threshold).cpu().numpy().squeeze()
             if payload.get("fill_hole", True):
@@ -138,7 +179,38 @@ def main():
                 mask = mask_u8 > 0
             path = os.path.join(out_dir, "mask_%04d.png" % f_idx)
             cv2.imwrite(path, (mask.astype(np.uint8)) * 255)
-            masks.append(path)
+            return path
+
+        # A-S2：打点帧 > 0 时只向前跟踪，交出的 mask 从打点帧开始，
+        # “第一帧 mask”其实是第 N 帧——抠像页拿它当第 0 帧的 mask，
+        # 全程错位。SAM2 上游 propagate_in_video 有 reverse 参数
+        # （facebookresearch/sam2，start_frame_idx / reverse），
+        # 先向前跑一遍，再从打点帧向后跑一遍，两边按帧号合并，
+        # masks[0] 一定是第 0 帧，全片一帧不少。
+        # 上游版本不支持 reverse（旧版 sam2）时明确报错，不假装全片都有。
+        by_idx = {}
+        done = 0
+        for f_idx, obj_ids, mask_logits in predictor.propagate_in_video(state):
+            by_idx[f_idx] = _write_mask(f_idx, mask_logits, done + 1)
+            done += 1
+        if frame_idx > 0:
+            try:
+                rev_iter = predictor.propagate_in_video(
+                    state, start_frame_idx=frame_idx, reverse=True)
+            except TypeError:
+                fail("当前 SAM2 版本不支持反向传播（propagate_in_video 没有 "
+                     "reverse 参数）：打点帧 %d 只能向后跟踪，之前的帧没有 "
+                     "mask。请升级 sam2 到支持 reverse 的版本，或在第 0 帧打点。"
+                     % frame_idx)
+            for f_idx, obj_ids, mask_logits in rev_iter:
+                if f_idx not in by_idx:
+                    by_idx[f_idx] = _write_mask(f_idx, mask_logits, done + 1)
+                    done += 1
+        if len(by_idx) != (total_frames or len(by_idx)):
+            fail("SAM2 跟踪完只出了 %d 帧 mask，这段片子有 %d 帧："
+                 "缺的帧没 mask，抠像会错位，请重跑一次。"
+                 % (len(by_idx), total_frames))
+        masks = [by_idx[i] for i in sorted(by_idx)]
     print(json.dumps({"ok": True, "masks": masks, "frames": len(masks)},
                        ensure_ascii=False))
 

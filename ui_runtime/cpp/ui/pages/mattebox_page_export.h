@@ -47,4 +47,10 @@ private:
     MarkdownView *m_outputView = nullptr;
     int m_pendingRequest = -1;
     QString m_pendingAction;
+    // C-M7：上次导出实际用的子文件夹（<输出目录>/<视频文件名>/），
+    // 成功提示和“打开文件夹”都用它，别给父目录。
+    QString m_lastOutDir;
+    // C-M5：用户有没有手动改过帧率。没改过就跟原片（loadParams 时按
+    // 原片帧率设值，不存档）；改过才存，下次沿用改过的值。
+    bool m_fpsUserEdited = false;
 };

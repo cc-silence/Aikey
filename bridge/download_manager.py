@@ -104,7 +104,11 @@ class DownloadTask:
         except urllib.error.HTTPError as e:
             # 416 = Range 超出范围：.part 很可能已经下完了，交给后面的
             # 大小校验 + SHA256 去判断，不要直接报错。
+            # 第 27 轮（C-m1）：416 时 downloaded 要记成已有的断点
+            # （resume_from），以前停在 0，进度事件看着像没下过。
             if e.code == 416:
+                self.downloaded = resume_from
+                self._report()
                 return True
             raise
         with resp:
@@ -129,6 +133,11 @@ class DownloadTask:
             last_time = time.time()
             last_bytes = resume_from
             last_report = 0.0
+            # 第 27 轮（C-m8）：只看 Content-Type 不够——有的服务器
+            # 下 HTML 也不标 text/html。第一块数据到手就闻一下：
+            # 权重是 PK（ZIP）/ \x80（pickle）/ 数字（safetensors）
+            # 开头，绝不会以 '<' 开头；以 '<' 开头就是网页。
+            _first_chunk = True
             with open(self.part, mode) as f:
                 while not self._stop.is_set() and self._gen == gen:
                     while self._pause.is_set() and not self._stop.is_set() \
@@ -139,6 +148,13 @@ class DownloadTask:
                     chunk = resp.read(CHUNK)
                     if not chunk:
                         break
+                    if _first_chunk:
+                        _first_chunk = False
+                        if chunk.lstrip()[:1] == b"<":
+                            raise DownloadError(
+                                "这个链接下到的是网页，不是模型文件：%s\n"
+                                "内容开头是 HTML，请手动去页面里找具体的 "
+                                ".pth/.safetensors 文件。" % url)
                     # 取消可能正好落在 read() 返回之后、write() 之前：
                     # 不再查一次就把这块写进去——旧线程写完这 256KB 才退，
                     # 新任务又从断点续传，文件中间就多一块垃圾，
@@ -308,7 +324,10 @@ class DownloadTask:
                         # 会被 os.replace 成正式权重。收紧到 max(1MB, 2%)：
                         # 目录里的 size_mb 是四舍五入的 MB 数，真实文件
                         # 差几百 KB 正常，差 2% 以上一定是下错/下断了。
-                        if abs(got - want) > max(1 * 1000 * 1000, want * 0.02):
+                        # 第 27 轮（C-S2）：容差从 max(1MB, 2%) 收紧到
+                        # max(256KB, 1%)——1MB 下限会让小文件（比如 16MB 的
+                        # RVM，下到 15MB 也算过）蒙混过关。
+                        if abs(got - want) > max(256 * 1000, want * 0.01):
                             last_error = (
                                 "下载的大小和目录里写的不一样：下了 %.1f MB，"
                                 "目录里写的是 %.1f MB，可能下错了文件，"

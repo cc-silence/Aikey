@@ -11,12 +11,11 @@ import os
 import subprocess
 
 from common import (
-    BridgeError, _as_float, _as_int, _expand_pattern, _pid_alive,
-    _remove_quiet, log, module_dir, require_model, require_module,
+    BridgeError, _as_float, _as_int, _expand_pattern, log, module_dir,
+    require_model, require_module,
 )
-from task_control import (
-    _check_stop, _run_interruptible, _set_partial, run_runner,
-)
+from process_tools import _pid_alive, _remove_quiet
+from task_control import _check_stop, _run_interruptible, _set_partial
 
 def do_import_video(params):
     path = params.get("path", "")
@@ -92,32 +91,73 @@ def do_import_video(params):
                 "NO_PROBE_TOOL",
                 "没有 ffprobe 也没有 OpenCV，读不到视频信息。\n"
                 "装 ffmpeg（加进 PATH）或装 OpenCV 再试。")
-    if info["duration"] > 10:
-        info["warning"] = ("这段片子 %.1f 秒，超过 10 秒：建议先切成 5-10 秒一段跑，"
-                           "显存和稳定性都好很多。" % info["duration"])
+    # A-L11：结束帧超过总帧数就按最后一帧 clamp，别让 ffmpeg 拿着
+    # 超范围的帧数去解（也别让界面以为真有那么多帧）；起始帧本身
+    # 超过总帧数就是参数错，直接报。
+    # 帧范围参数在校验之前先解析出来（后面预览和解帧都用同一份）。
+    _start0 = _as_int(params, "start_frame", 0, 0, 10 ** 9, "起始帧")
+    _total_frames = info.get("frames") or 0
+    _end0 = _as_int(params, "end_frame", -1, -1, 10 ** 9, "结束帧")
+    if _total_frames and _start0 >= _total_frames:
+        raise BridgeError("PARAM_INVALID",
+                          "起始帧 %d 超出范围：这段片子总共只有 %d 帧（0 到 %d）。"
+                          % (_start0, _total_frames, _total_frames - 1))
+    if _total_frames and _end0 >= _total_frames:
+        _end0 = _total_frames - 1
+        info["warning"] = ("结束帧超过总帧数，已按最后一帧（第 %d 帧）处理。"
+                           % _end0)
     # 抽第一帧给导入页预览（粗选页打点也用它）。
+    # A-M1：截了范围时首帧是截取段第 0 帧（原片第 start_frame 帧），
+    # 不是原片第 0 帧——抽之前先 -ss 到 start_frame，fps 读不到时用
+    # select 按帧号取。
+    # A-L6：临时文件名加 PID 区分两个 MatteBox 同名文件互相盖；
+    # 预览失败（ffmpeg 报错/没出图）就清掉旧预览文件，info 里不回
+    # first_frame，别让界面显示上次那张陈旧图。
     import tempfile
-    preview = os.path.join(tempfile.gettempdir(), "mattebox_first_frame.png")
+    preview = os.path.join(
+        tempfile.gettempdir(),
+        "mattebox_first_frame_%d.png" % os.getpid())
     try:
+        _pre_cmd = ["ffmpeg", "-y", "-v", "error"]
+        _pre_vf = []
+        if _start0 and info.get("fps"):
+            _pre_cmd += ["-ss", str(_start0 / info["fps"])]
+        elif _start0:
+            _pre_vf.append("select='eq(n\\,%d)'" % _start0)
+        _pre_cmd += ["-i", path]
+        if _pre_vf:
+            _pre_cmd += ["-vf", ",".join(_pre_vf)]
+        _pre_cmd += ["-frames:v", "1", preview]
         proc = subprocess.run(
-            ["ffmpeg", "-y", "-v", "error", "-i", path,
-             "-frames:v", "1", preview],
-            capture_output=True, text=True, timeout=60)
+            _pre_cmd, capture_output=True, text=True, timeout=60)
         if proc.returncode == 0 and os.path.isfile(preview):
             info["first_frame"] = preview
+        else:
+            _remove_quiet(preview)
     except (OSError, subprocess.SubprocessError):
-        pass
+        _remove_quiet(preview)
     # 解帧：SAM2 跟踪要的是帧文件夹，不是视频文件。
     # 以前这步根本没做，导入完直接去跟踪一定会报“没有帧文件夹”。
     # 帧范围和代理从界面传：start_frame / end_frame（-1 = 到结尾）、
     # proxy = none / half / quarter（4K 先降一半/四分之一跑，省显存）。
     frame_dir, frame_count = _extract_frames(
         path, info,
-        start_frame=_as_int(params, "start_frame", 0, 0, 10 ** 9, "起始帧"),
-        end_frame=_as_int(params, "end_frame", -1, -1, 10 ** 9, "结束帧"),
+        start_frame=_start0,
+        end_frame=_end0,
         proxy=params.get("proxy", "none"))
     info["frame_dir"] = frame_dir
     info["frame_count"] = frame_count
+    # A-L4：超过 10 秒的提示按截取段算，不是按原片全长算——
+    # 原片 1 分钟、只截 5 秒跑，根本不用提示先切段。
+    if info.get("fps"):
+        _seg_seconds = frame_count / info["fps"]
+    else:
+        _seg_seconds = info["duration"]
+    if _seg_seconds > 10:
+        _warn = ("这段片子 %.1f 秒，超过 10 秒：建议先切成 5-10 秒一段跑，"
+                 "显存和稳定性都好很多。" % _seg_seconds)
+        info["warning"] = (info.get("warning") + " " + _warn
+                           if info.get("warning") else _warn)
     return info
 
 
@@ -150,7 +190,17 @@ def _extract_frames(path, info, start_frame=0, end_frame=-1, proxy="none"):
             os.remove(lock)
         except OSError:
             pass
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        # A-L7：清掉陈旧锁之后再建锁也可能被另一个进程抢先——
+        # 以前这里的 os.open 在 try 外面，FileExistsError 会直接
+        # 冒泡成 INTERNAL_ERROR。现在包进来，抢到了就老实报
+        # IMPORT_IN_PROGRESS。
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            raise BridgeError(
+                "IMPORT_IN_PROGRESS",
+                "另一个 MatteBox 正在导入这个视频，等它导完再试；"
+                "如果那个进程已经没了，删掉 %s 再试。" % lock)
     try:
         os.write(fd, str(os.getpid()).encode())
     except OSError:
@@ -169,6 +219,15 @@ def _extract_frames(path, info, start_frame=0, end_frame=-1, proxy="none"):
 
 def _extract_frames_inner(path, info, frame_dir, start_frame=0, end_frame=-1,
                           proxy="none"):
+    # A-M5：参数校验必须在清旧帧之前——以前先清帧再校验，代理写错
+    # 一个字母、结束帧比起始帧小，旧帧已经被删光了，等于白丢一次导入。
+    if proxy not in ("none", "half", "quarter"):
+        raise BridgeError("PARAM_INVALID",
+                          "代理模式只能是 none / half / quarter，收到的是：%s" % proxy)
+    if end_frame >= 0 and end_frame < start_frame:
+        raise BridgeError("PARAM_INVALID",
+                          "帧范围不对：结束帧 %d 比起始帧 %d 还小。"
+                          % (end_frame, start_frame))
     # 重复导入会复用同一个帧文件夹：先清掉上次的 frame_*.png，
     # 否则这次范围更短（比如只取前 10 帧）时，旧的多余帧还留在里面，
     # 帧数数出来是错的，SAM2 还会去跟踪那些根本不存在的旧帧。
@@ -181,14 +240,7 @@ def _extract_frames_inner(path, info, frame_dir, start_frame=0, end_frame=-1,
         except OSError:
             pass
     pattern = os.path.join(frame_dir, "frame_%04d.png")
-    if proxy not in ("none", "half", "quarter"):
-        raise BridgeError("PARAM_INVALID",
-                          "代理模式只能是 none / half / quarter，收到的是：%s" % proxy)
     total = info.get("frames") or 0
-    if end_frame >= 0 and end_frame < start_frame:
-        raise BridgeError("PARAM_INVALID",
-                          "帧范围不对：结束帧 %d 比起始帧 %d 还小。"
-                          % (end_frame, start_frame))
     count = None
     if end_frame >= 0:
         count = end_frame - start_frame + 1
@@ -219,7 +271,10 @@ def _extract_frames_inner(path, info, frame_dir, start_frame=0, end_frame=-1,
                 cmd += ["-vsync", "0"]
             if count:
                 cmd += ["-frames:v", str(count)]
-            cmd += [pattern]
+            # A-S1：ffmpeg 的 image2 输出默认从 frame_0001.png 开始
+            # 编号，代码却按 frame_0000.png 是第 0 帧假设——解出来
+            # 的帧号全错一位。加 -start_number 0，让第 0 帧就叫 0000。
+            cmd += ["-start_number", "0", pattern]
             _check_stop("解帧")
             try:
                 proc = _run_interruptible(cmd, timeout=3600, label="解帧")
@@ -281,291 +336,7 @@ def _extract_frames_inner(path, info, frame_dir, start_frame=0, end_frame=-1,
     return frame_dir, len(files)
 
 
-def do_sam2_track(params):
-    model_id = params.get("model", "sam2.1_hiera_base_plus")
-    # 校验放前面：参数错了先报参数错，别让“缺模型”把它盖住。
-    frame_dir = params.get("frame_dir", "")
-    if not frame_dir or not os.path.isdir(frame_dir):
-        raise BridgeError(
-            "NO_FRAME_DIR",
-            "没有帧文件夹：先在导入页导入视频（导入时会把视频解成帧），"
-            "再来跟踪。")
-    frame_idx = _as_int(params, "frame_idx", 0, 0, 10 ** 9, "起始帧号")
-    _as_int(params, "obj_id", 1, 1, 10 ** 9, "目标编号")
-    _as_float(params, "threshold", 0.0, -10.0, 10.0, "mask 阈值")
-    # R13-1：打点帧超出范围在这里拦——以前直接进 runner，SAM2 在
-    # add_new_points_or_box 里炸，报的是英文 traceback，用户看不懂。
-    # 界面现在也会拦（粗选页 onTrackClicked），这里是最后一道。
-    # R22：同上，别用裸 glob 数帧——混进来的备份文件会被多算一帧，
-    # 打点帧的范围校验就松了（本来超范围的帧号也会放过去）。
-    _frames = _expand_pattern(os.path.join(frame_dir, "frame_%04d.png"))
-    if not _frames:
-        raise BridgeError(
-            "NO_FRAME_DIR",
-            "帧文件夹里一帧都没有：%s\\n先在导入页重新导入一次视频。" % frame_dir)
-    if frame_idx >= len(_frames):
-        raise BridgeError(
-            "PARAM_INVALID",
-            "打点帧 %d 超出范围：这段片子解出来只有 %d 帧（0 到 %d）。"
-            % (frame_idx, len(_frames), len(_frames) - 1))
-    require_module("sam2")
-    model, path = require_model(model_id)
-    _set_partial(frame_dir=frame_dir, out_dir=params.get("out_dir", ""))
-    payload = dict(params)
-    payload["model_path"] = path
-    payload["config"] = params.get("config", "")
-    result = run_runner("sam2", payload)
-    # 代理模式修掉（B6）：导入时若用了 1/2 或 1/4 代理，帧是半分辨率的，
-    # SAM2 出的 mask 也是半分辨率的；直接拿去抠像，全分辨率视频 +
-    # 半分辨率 mask 尺寸对不上。桥在这里把 mask 放大回原片尺寸
-    #（最近邻，不模糊边缘），再交给抠像页。界面发 video_width /
-    # video_height（导入时读到的原片尺寸）；没发就跳过，不猜。
-    target_w = params.get("video_width")
-    target_h = params.get("video_height")
-    try:
-        target_w = int(target_w) if target_w else 0
-        target_h = int(target_h) if target_h else 0
-    except (TypeError, ValueError):
-        target_w = target_h = 0
-    if target_w and target_h and result.get("masks"):
-        try:
-            from PIL import Image
-            first = Image.open(result["masks"][0])
-            if first.size != (target_w, target_h):
-                log("mask 是 %s，原片是 %dx%d，放大回原片尺寸"
-                    % (first.size, target_w, target_h))
-                for mask_path in result["masks"]:
-                    _check_stop("跟踪")
-                    img = Image.open(mask_path)
-                    if img.size != (target_w, target_h):
-                        img.resize((target_w, target_h),
-                                   Image.NEAREST).save(mask_path)
-        except Exception as e:  # noqa: BLE001 - 放大失败不能静默出半尺寸 mask
-            raise BridgeError("RUNNER_FAILED",
-                              "mask 放大回原片尺寸失败了：%s\n"
-                              "重新导入时选“原片”代理再跟踪。" % e)
-    return result
-
-
-def _matte_input_valid(tmp, expected_frames):
-    """临时视频能不能用：ffprobe 数出来的帧数必须和帧文件夹里一样。
-    只比 mtime 不够——上次拼到一半被停掉/被杀掉会留半截文件，
-    mtime 比帧还新，以前会直接复用它，抠出来是坏片还不报错。
-    读不出帧数就当不能用，重拼一段（慢几秒，好过出坏片）。"""
-    try:
-        proc = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "v:0",
-             "-show_entries", "stream=nb_frames", "-of", "csv=p=0", tmp],
-            capture_output=True, text=True, timeout=30)
-        if proc.returncode != 0:
-            return False
-        return int(proc.stdout.strip()) == expected_frames
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return False
-
-
-def _synth_matte_input_video(frame_dir, video, fps):
-    """导入截了范围时（R13-2），抠像不能直接喂原片视频：MatAnyone2
-    要的是视频 + 视频第一帧的 mask，而 mask 是截取段第一帧的——
-    直接喂原片，mask 对的是原片第 N 帧，抠出来全程错位还不报错。
-    这里用解出来的帧拼一段临时视频（CRF 16，接近无损）喂给抠像，
-    帧号和 mask 就对上了。帧没变过就不重拼（按最新帧的 mtime 判断，
-    再加 ffprobe 帧数校验——半截文件 mtime 也比帧新，不能只信 mtime）。
-    拼失败/被停掉时把半截临时视频删掉，别留给下次复用。
-    """
-    import glob
-    stem = os.path.splitext(os.path.basename(video or "clip"))[0]
-    tmp = os.path.join(os.path.dirname(frame_dir) or ".",
-                       stem + "_matte_input.mp4")
-    # R20：别用裸 glob 读 frame_*.png——混进 frame_0005_backup.png
-    # 也会被数成一帧，ffprobe 校验的帧数就对不上，每次都重拼。
-    # 走 _expand_pattern，只认纯数字帧号。
-    frames = _expand_pattern(os.path.join(frame_dir, "frame_%04d.png"))
-    if not frames:
-        raise BridgeError(
-            "NO_FRAME_DIR",
-            "帧文件夹里一帧都没有：先在导入页重新导入一次视频。")
-    try:
-        fps_f = float(fps) if fps else 25.0
-    except (TypeError, ValueError):
-        fps_f = 25.0
-    if fps_f <= 0:
-        fps_f = 25.0
-    try:
-        newest = max(os.path.getmtime(f) for f in frames)
-    except OSError:
-        # 另一个 MatteBox 正在重导同一段视频、帧文件夹被改写：
-        # 当旧的，复用已有的临时视频（和旧 mask 是一套的），别去读
-        # 一半新一半旧的帧。
-        newest = 0
-    if os.path.isfile(tmp) and os.path.getmtime(tmp) >= newest:
-        if _matte_input_valid(tmp, len(frames)):
-            log("抠像输入是截取段：复用临时视频 %s" % tmp)
-            return tmp
-        log("抠像输入是截取段：旧临时视频帧数对不上，重拼一段 %s" % tmp)
-    pattern = os.path.join(frame_dir, "frame_%04d.png")
-    ffmpeg_err = ""
-    try:
-        # R14-3：yuv420p 要求宽高都是偶数，1919x1079 这种奇数边
-        # 会直接报错；改 yuv444p（无色度抽样，奇数边也能编，画质
-        # 还更好），反正是临时文件，大一点没关系。
-        _check_stop("拼临时视频")
-        proc = _run_interruptible(
-            ["ffmpeg", "-y", "-v", "error", "-framerate", str(fps_f),
-             "-i", pattern, "-c:v", "libx264", "-crf", "16",
-             "-pix_fmt", "yuv444p", tmp],
-            timeout=600, label="拼临时视频")
-        if proc.returncode == 0 and os.path.isfile(tmp):
-            log("抠像输入是截取段：已用解出的帧拼临时视频 %s" % tmp)
-            return tmp
-        ffmpeg_err = (proc.stderr or "").strip()[-500:]
-    except BridgeError:
-        # 停止要原样抛上去，别被下面当成“没 ffmpeg”走 OpenCV 兜底
-        # 继续拼——用户都点了停止了，兜底也是白拼。
-        # 半截临时视频要删掉：不删的话它 mtime 比帧新，下次会被复用。
-        _remove_quiet(tmp)
-        raise
-    except FileNotFoundError:
-        ffmpeg_err = "没找到 ffmpeg"
-    # 没有 ffmpeg：OpenCV 兜底写一段 mp4v 编码的临时视频。
-    # 兜底里任何一步失败，半截临时视频也要删掉，原因同上。
-    try:
-        import cv2
-        first = cv2.imread(frames[0])
-        if first is None:
-            raise BridgeError("VIDEO_EXTRACT_FAILED",
-                              "读不出第一帧，没法拼临时视频。")
-        h, w = first.shape[:2]
-        vw = cv2.VideoWriter(tmp, cv2.VideoWriter_fourcc(*"mp4v"),
-                             fps_f, (w, h))
-        if not vw.isOpened():
-            raise BridgeError("VIDEO_EXTRACT_FAILED",
-                              "写不出临时视频：%s" % tmp)
-        for i, f in enumerate(frames):
-            _check_stop("拼临时视频")
-            img = cv2.imread(f)
-            if img is None:
-                # 读不出的帧不能悄悄跳过——少一帧后面全错位一帧，
-                # 还不如直接报错让用户重导。
-                vw.release()
-                raise BridgeError(
-                    "VIDEO_EXTRACT_FAILED",
-                    "第 %d 帧读不出来，没法拼临时视频：%s\\n"
-                    "先在导入页重新导入一次。" % (i, f))
-            vw.write(img)
-        vw.release()
-        log("抠像输入是截取段：ffmpeg 不在，用 OpenCV 拼了临时视频 %s" % tmp)
-        return tmp
-    except BridgeError:
-        # 兜底里读帧失败/被停掉：半截临时视频删掉，别留给下次复用。
-        _remove_quiet(tmp)
-        raise
-    except ImportError:
-        _remove_quiet(tmp)
-        raise BridgeError(
-            "NO_EXTRACT_TOOL",
-            "导入截了范围，抠像要先拼一段临时视频，但没有 ffmpeg 也没有 "
-            "OpenCV。%s\\n要么装 ffmpeg，要么回导入页选整段再跟踪。"
-            % ffmpeg_err)
-
-
-def do_matanyone2_matte(params):
-    model_id = params.get("model", "matanyone2")
-    if model_id.startswith("rvm_"):
-        # RVM 还没接通：桥在这里直接拦下来，别等进了 runner 才报，
-        # 也别让界面以为点了就能跑。
-        raise BridgeError(
-            "RVM_NOT_IMPLEMENTED",
-            "RVM 还是 Phase 2，还没接通：先用 MatAnyone2，RVM 的视频读/写"
-            "还没接好。模型可以先下载着，等 Phase 2。")
-    # 参数校验放 require_model 前面：参数错了先报参数错。
-    _as_int(params, "warmup", 10, 0, 60, "预热帧数")
-    _as_int(params, "erode", 10, 0, 64, "腐蚀")
-    _as_int(params, "dilate", 10, 0, 64, "膨胀")
-    max_size = params.get("max_size", 1080)
-    try:
-        max_size = int(max_size)
-    except (TypeError, ValueError):
-        raise BridgeError("PARAM_INVALID", "参数 最大边 不是数字：%r。" % (max_size,))
-    if max_size != -1 and max_size < 64:
-        raise BridgeError("PARAM_INVALID",
-                          "参数 最大边 超出范围：%d，只能是 -1（不限）或不小于 64。"
-                          % max_size)
-    _as_float(params, "temporal_smooth_strength", 0.55, 0.0, 1.0, "时间平滑强度")
-    require_module("matanyone2")
-    model, path = require_model(model_id)
-    # R13-2：导入截了范围（start_frame>0 或 end_frame>=0）时，抠像
-    # 不能直接喂原片视频——mask 是截取段第一帧的，原片第一帧是另一帧。
-    # 用解出的帧拼临时视频喂抠像；整段导入时仍用原片，不多一次转码。
-    video = params.get("video", "")
-    frame_dir = params.get("frame_dir", "")
-    try:
-        start_frame = int(params.get("start_frame") or 0)
-        end_frame = int(params.get("end_frame")
-                        if params.get("end_frame") is not None else -1)
-    except (TypeError, ValueError):
-        start_frame, end_frame = 0, -1
-    if frame_dir and os.path.isdir(frame_dir) and (start_frame > 0 or end_frame >= 0):
-        video = _synth_matte_input_video(frame_dir, video,
-                                         params.get("fps") or 25)
-    # 尺寸守门（B6 的后备）：mask 和视频第一帧尺寸必须一致，
-    # 否则 MatAnyone2 轻则报错、重则错位出坏片。代理 mask 已在
-    # sam2Track 里放大回原片尺寸，这里再拦一道，别让错配溜过去。
-    # 截取段时用拼出来的临时视频比（它的第 0 帧就是截取段第 0 帧）。
-    _check_mask_video_size(video, params.get("mask", ""))
-    _set_partial(video=video, out_dir=params.get("out_dir", ""))
-    payload = dict(params)
-    payload["video"] = video
-    payload["model_path"] = path
-    payload["module"] = "matanyone2"
-    return run_runner("matanyone2", payload)
-
-
-def _check_mask_video_size(video, mask):
-    """mask 尺寸 vs 视频第一帧尺寸：不一样就报错，别硬跑。"""
-    if not video or not mask:
-        return
-    try:
-        from PIL import Image
-        mw, mh = Image.open(mask).size
-    except Exception:
-        return  # mask 读不出来由 runner 去报，这里不抢
-    vw = vh = 0
-    try:
-        import tempfile
-        tmp = os.path.join(tempfile.gettempdir(), "mattebox_size_check.png")
-        proc = subprocess.run(
-            ["ffmpeg", "-y", "-v", "error", "-i", video,
-             "-frames:v", "1", tmp],
-            capture_output=True, text=True, timeout=60)
-        if proc.returncode == 0 and os.path.isfile(tmp):
-            from PIL import Image as _Image
-            vw, vh = _Image.open(tmp).size
-    except (OSError, subprocess.SubprocessError):
-        pass
-    if vw and vh and (mw, mh) != (vw, vh):
-        raise BridgeError(
-            "MASK_VIDEO_SIZE_MISMATCH",
-            "mask 是 %dx%d，视频是 %dx%d，尺寸对不上，不能抠。\n"
-            "一般是导入时用了代理模式：重新导入时选“原片”再跟踪，"
-            "或者检查第一帧 mask 是不是别的视频的。" % (mw, mh, vw, vh))
-
-
-def do_vitmatte_refine(params):
-    model_id = params.get("model", "vitmatte_base")
-    # 参数校验放 require_model 前面：参数错了先报参数错。
-    _as_float(params, "threshold", 0.5, 0.0, 1.0, "trimap 阈值")
-    _as_int(params, "core_erode", 10, 0, 64, "核心腐蚀")
-    _as_int(params, "outer_dilate", 10, 0, 64, "外扩")
-    _as_int(params, "despill_strength", 50, 0, 100, "去溢色强度")
-    _as_int(params, "feather", 0, 0, 64, "羽化")
-    _as_int(params, "blur_radius", 0, 0, 64, "模糊半径")
-    _as_int(params, "shrink_expand", 0, -64, 64, "收缩/扩张")
-    require_module("vitmatte")
-    model, path = require_model(model_id)
-    _set_partial(out_dir=params.get("out_dir", ""))
-    payload = dict(params)
-    payload["model_path"] = path
-    return run_runner("vitmatte", payload)
-
-
+# 跟踪/抠像/精修三个方法已搬到 bridge/matte_tasks.py（第 27 轮拆分：
+# video_io.py 只管视频进来、帧出来；跑模型是另一件事）。
+# 老测试/老代码从 mattebox_bridge import 它们，桥里重新导出了，
+# 不用改调用方。

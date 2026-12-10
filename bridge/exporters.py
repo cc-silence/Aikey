@@ -112,6 +112,26 @@ def list_exr_compressions():
     ]
 
 
+def _clear_old_outputs(out_dir, prefix, which):
+    """C-S4：同前缀、同目录重导出，旧的长片多余帧要先清掉——
+    以前只写新帧，旧片子多出来的尾巴帧还留在目录里，导出按
+    pattern 展开会把它们也算进去，帧数就对不上了。
+    只清这个前缀的纯数字帧号文件，别的东西不动。"""
+    pats = []
+    if which in ("both", "fg"):
+        pats.append(os.path.join(out_dir, "%s_fg_%%04d.png" % prefix))
+    if which in ("both", "alpha"):
+        pats.append(os.path.join(out_dir, "%s_alpha_%%04d.png" % prefix))
+    if which == "exr":
+        pats.append(os.path.join(out_dir, "%s_%%04d.exr" % prefix))
+    for pat in pats:
+        for old in _pattern_files(pat):
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+
+
 def _check_pair_sizes(fg_files, alpha_files):
     """写之前先把所有帧的尺寸对一遍（只读文件头，不解像素）：
     尺寸不一致要报错就该在动笔之前报——以前是边写边校验，第 5 帧
@@ -157,6 +177,8 @@ def write_png_sequence(fg_files, alpha_files, out_dir, prefix, start=0,
     # R15-2：两路都导时先把尺寸对一遍再动笔，别写一半才发现不对。
     if which == "both":
         _check_pair_sizes(fg_files, alpha_files)
+    # C-S4：先清同前缀旧文件，再写新帧（见 _clear_old_outputs）。
+    _clear_old_outputs(out_dir, prefix, which)
     written = []
     # B20：只导一边时别读另一边——以前每帧都 _load_pair 两边都读，
     # alpha 损坏/尺寸不对也会让“只导前景”失败。
@@ -212,6 +234,8 @@ def write_exr_sequence(fg_files, alpha_files, out_dir, prefix,
     os.makedirs(out_dir, exist_ok=True)
     # R15-2：同 write_png_sequence，先对尺寸再动笔。
     _check_pair_sizes(fg_files, alpha_files)
+    # C-S4：先清同前缀旧文件，再写新帧。
+    _clear_old_outputs(out_dir, prefix, "exr")
     dtype = np.float16 if bit_depth == "16f" else np.float32
     # OpenEXR 3.x 里 Imath.PixelType.HALF 只是 int 常量，
     # Channel 要求传 PixelType 实例，要包一层 Imath.PixelType(...)。
@@ -246,10 +270,26 @@ def write_exr_sequence(fg_files, alpha_files, out_dir, prefix,
         out = OpenEXR.OutputFile(path, header)
         try:
             out.writePixels(channels)
+        except Exception:
+            # C-m6：写一半出错（比如磁盘满了）不能留半截 EXR 在
+            # 输出目录里——下次按 pattern 展开会把它当成一帧。
+            # 关掉文件再删掉，错本身继续往上抛，桥会报失败。
+            try:
+                out.close()
+            except Exception:
+                pass
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            raise
         finally:
             # 写一半出错（比如磁盘满了）也要把文件关掉，不留一个
             # 占着句柄的半截文件；出错本身继续往上抛，桥会报失败。
-            out.close()
+            try:
+                out.close()
+            except Exception:
+                pass
         written.append(path)
     return written
 
@@ -288,6 +328,15 @@ def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25,
     first_files = _pattern_files(fg_pattern)
     if not first_files:
         raise RuntimeError("MP4 预览失败：没找到前景序列文件：%s" % fg_pattern)
+    # C-M4：MP4 预览也要校验两路帧数——以前不校验，前景 50 帧、
+    # alpha 48 帧也能直接喂 ffmpeg，预览出来尾巴是错的还不报错。
+    alpha_files = _pattern_files(alpha_pattern)
+    if not alpha_files:
+        raise RuntimeError("MP4 预览失败：没找到 alpha 序列文件：%s" % alpha_pattern)
+    if len(first_files) != len(alpha_files):
+        raise RuntimeError(
+            "MP4 预览失败：前景和 alpha 帧数不一样：前景 %d 帧，alpha %d 帧，"
+            "先检查抠像输出。" % (len(first_files), len(alpha_files)))
     try:
         w, h = Image.open(first_files[0]).size
     except Exception as e:

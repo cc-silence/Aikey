@@ -97,13 +97,17 @@ class TestStop(unittest.TestCase):
         # 里点停止，do_stop_task 直接 task["thread"].join() 会报
         # AttributeError。NDJSON 主循环里这个空档到不了（建记录
         # 和起线程在同一次请求处理里），但直接调也别崩。
+        # D-5：第 27 轮改了——线程还没赋上去时根本没有东西可停，
+        # 以前回 stopped:true 是谎报，还占着任务位。现在回 idle，
+        # 并且清掉这条占位记录。
         import task_control as tc
         task = tc.try_start_task(999, "export")
         try:
             self.assertIsNone(task["thread"])
             r = tc.do_stop_task({})
-            self.assertTrue(r["stopped"])
-            self.assertEqual(r["state"], "stopped")
+            self.assertFalse(r["stopped"])
+            self.assertEqual(r["state"], "idle")
+            self.assertIsNone(tc.current_task())
         finally:
             tc.finish_task(task)
 

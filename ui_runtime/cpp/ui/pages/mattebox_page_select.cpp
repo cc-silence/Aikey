@@ -64,7 +64,10 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_nonOverlap->setEnabled(false);
     m_directionCombo = new QComboBox(this);
     m_directionCombo->addItems({tr("双向"), tr("向前"), tr("向后")});
-    m_directionCombo->setToolTip(tr("跟踪方向：默认双向，前后都传。Phase 2 接入，本版只向前跟踪，先置灰。"));
+    // A-L2：以前 tooltip 前后矛盾（“默认双向”又说“本版只向前”）——
+    // 第 27 轮修了 A-S2 之后，runner 打点帧>0 时向前跑一遍、再反向
+    // 跑一遍，本版就是双向；方向选择本身还是 Phase 2 的事，先置灰。
+    m_directionCombo->setToolTip(tr("跟踪方向：本版打点帧向前后都传（双向）。方向选择是 Phase 2 的事，先置灰。"));
     m_directionCombo->setEnabled(false);
 
     // 状态 label 要先建：任务栏（停止 + 导出日志）要往它上面写字。
@@ -108,14 +111,14 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     boxRow->addStretch();
     layout->addLayout(boxRow);
     layout->addLayout(PageShared::labeledRow(tr("mask 阈值（threshold）"), m_threshold,
-                                 tr("mask 阈值（threshold）：SAM2 logits 大于它才算前景。默认 0.0；mask 太胖调高。范围 0-1。")));
+                                 tr("mask 阈值（threshold）：SAM2 logits 大于它才算前景。默认 0.0；mask 太胖调高。范围 -10 到 10。")));
     auto *checkRow = new QHBoxLayout();
     checkRow->addWidget(m_fillHole);
     checkRow->addWidget(m_nonOverlap);
     checkRow->addStretch();
     layout->addLayout(checkRow);
     layout->addLayout(PageShared::labeledRow(tr("跟踪方向"), m_directionCombo,
-                                 tr("跟踪方向：默认双向，前后都传。")));
+                                 tr("跟踪方向：本版打点帧向前后都传（双向）。方向选择是 Phase 2 的事，先置灰。")));
     layout->addLayout(toolbar);
     layout->addWidget(m_statusLabel);
 
@@ -162,7 +165,11 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
         if (!pix.isNull()) {
             m_preview->setPreviewPixmap(pix.scaled(960, 540, Qt::KeepAspectRatio,
                                                    Qt::SmoothTransformation));
-            m_preview->setImageSize(QSize(m_project->width, m_project->height));
+            // A-S3：setImageSize 必须取帧图实际像素尺寸——代理模式下
+            // 帧图是半尺寸（比如 960x540），原片是 1920x1080；以前
+            // 传原片宽高，点按原片坐标换算，打点全错位一半。
+            // 没缩过的首帧图和原片一样大时，两者一致，不影响。
+            m_preview->setImageSize(pix.size());
         }
     }
 }
@@ -284,7 +291,8 @@ void SelectPage::onFrameChanged(int frame) {
     if (!pix.isNull()) {
         m_preview->setPreviewPixmap(pix.scaled(960, 540, Qt::KeepAspectRatio,
                                                Qt::SmoothTransformation));
-        m_preview->setImageSize(QSize(m_project->width, m_project->height));
+        // A-S3：同上，帧图实际尺寸（代理时半尺寸），不用原片宽高。
+        m_preview->setImageSize(pix.size());
     }
 }
 
@@ -311,11 +319,24 @@ void SelectPage::onClearPointsClicked() {
     m_bgPoints.clear();
     m_preview->setPoints(m_fgPoints, m_bgPoints);
     m_pointsList->clear();
+    // A-M3：tooltip 写的是“清空已打的点和框”，以前只清点不清框——
+    // 现在把四个框 spinbox 也归 0 并存回去。
+    m_boxX1->setValue(0);
+    m_boxY1->setValue(0);
+    m_boxX2->setValue(0);
+    m_boxY2->setValue(0);
     savePoints();
+    saveParams();
 }
 
 void SelectPage::onTrackClicked() {
     if (m_pendingRequest != -1) {
+        return;
+    }
+    // B-M8：模型列表还没读回来（下拉是空的）就点开始，以前发了个空
+    // 模型名给桥，桥报 MODEL_UNKNOWN（空名字）。现在先提示，等列表读回来。
+    if (m_modelCombo->currentData().toString().isEmpty()) {
+        m_statusLabel->setText(tr("模型列表还没读到，等一下再点开始跟踪"));
         return;
     }
     if (m_project->videoPath.isEmpty()) {

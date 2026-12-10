@@ -18,8 +18,9 @@ import sys
 import threading
 
 from common import (
-    BRIDGE_DIR, MODULES_DIR, BridgeError, _emit, _pid_alive, log, module_dir,
+    BRIDGE_DIR, MODULES_DIR, BridgeError, _emit, log, module_dir,
 )
+from process_tools import _pid_alive
 
 
 # ---- 停止任务的状态（stopTask 用）----
@@ -148,11 +149,22 @@ def try_start_task(req_id, method):
     mattebox_bridge.py 的 main() 用它，免得直接改 _current_task 全局。"""
     global _current_task
     with _task_lock:
-        if _current_task is not None and not _current_task["finished"].is_set():
-            return None
+        if _current_task is not None:
+            if not _current_task["finished"].is_set():
+                return None
+            # 第 27 轮补（防御）：finished 已置位但槽还没清时也算空着。
+            # 正常路径下 _run_task 是先清槽再发回包（见 mattebox_bridge.py），
+            # 到这里时槽应该是空的；这行只是兜底——万一有别的路只置了
+            # finished 没清槽，也别把新请求误报成 TASK_ALREADY_RUNNING。
+            # finish_task 只清自己的那条，不会误清新任务。
+            _current_task = None
         task = {"id": req_id, "method": method, "thread": None,
                 "stop_event": threading.Event(),
-                "finished": threading.Event(), "partial": {}}
+                "finished": threading.Event(), "partial": {},
+                # D-6：工作线程结束时写 outcome（ok/stopped/error），
+                # do_stop_task 在 join 之后复查它——任务自然跑完的那一瞬
+                # 间点停止，不能既回“已完成”又回“已停止”两份矛盾回包。
+                "outcome": None}
         _current_task = task
         return task
 
@@ -346,19 +358,27 @@ def run_runner(module, payload):
         err = "".join(stderr_tail).strip()[-800:] or "".join(stdout_lines).strip()[-800:]
         raise BridgeError("RUNNER_FAILED",
                           "模块 %s 跑失败了：\n%s" % (module, err or "没有报错信息"))
+    # B-S3：结果行必须带 ok 字段才认——以前倒序找第一个能解析的
+    # JSON 行，库打的一行 {"progress": ...} 也会被当成结果，
+    # runner 明明没说 ok，桥却拿着它当成功（或报含糊的错）。
+    # 没有任何一行带 ok，就报 RUNNER_BAD_OUTPUT。
     result = None
     for line in reversed(stdout_lines):
         line = line.strip()
         if not line:
             continue
         try:
-            result = json.loads(line)
-            break
+            parsed = json.loads(line)
         except ValueError:
             continue  # 不是 JSON 的行（库打的日志）直接跳过，别误报
+        if isinstance(parsed, dict) and "ok" in parsed:
+            result = parsed
+            break
     if not isinstance(result, dict):
         raise BridgeError("RUNNER_BAD_OUTPUT",
-                          "模块 %s 的输出不是合法 JSON，请看日志。" % module)
+                          "模块 %s 的输出里没有带 ok 的结果行（最后一行 JSON 不是"
+                          "结果）：stdout 尾部是 %r，请看日志。"
+                          % (module, "".join(stdout_lines[-3:]).strip()[-300:]))
     if result.get("ok") is False:
         # runner 明确说失败了（即使退出码是 0）：别包一层 ok:true 回给界面，
         # 否则界面会当成功处理，后面全是错的。
@@ -393,6 +413,7 @@ def do_stop_task(params):
       界面收到这个也要解开导航（见 C++ 侧的 failsafe），任务自己跑完
       之后回包会被客户端丢掉（m_timedOutId）。
     下载不在这里停：下载是后台线程，有自己的 cancelDownload。"""
+    global _current_task
     with _task_lock:
         task = _current_task
     if task is None:
@@ -402,25 +423,40 @@ def do_stop_task(params):
         return {"stopped": False, "state": "finished",
                 "task": task["method"],
                 "message": "任务已经跑完了，不用停。"}
+    # D-5：thread 是 None 说明工作线程还没赋上去（刚占位、还没开始跑），
+    # 根本没有东西可停——以前直接回 stopped:true 谎报“已停止”，
+    # 还占着任务位不放。清掉这条占位记录，回 idle，别谎报。
+    thread = task.get("thread")
+    if thread is None:
+        task["finished"].set()
+        with _task_lock:
+            if _current_task is task:
+                _current_task = None
+        return {"stopped": False, "state": "idle", "task": task["method"],
+                "message": "任务还没真正开始跑，不用停。"}
     task["stop_event"].set()
     _kill_current_proc()
-    # R22：task["thread"] 可能是 None——try_start_task 建了记录、
-    # 工作线程还没赋上去的空档里点了停止，直接 .join() 会报
-    # AttributeError，停止按钮等于点了个错。NDJSON 主循环里这
-    # 个空档到不了（建记录和起线程在同一次请求处理里），但防一手：
-    # 没线程就当已经停了，别崩。
-    thread = task.get("thread")
-    if thread is not None:
-        thread.join(timeout=10)
+    thread.join(timeout=10)
     partial = dict(task["partial"])
-    if thread is not None and thread.is_alive():
+    if thread.is_alive():
+        # D-12：半成品位置没写进 partial 就别提位置——以前默认写
+        # “半成品在输出目录里”，没半成品也谎称有。
+        _out = partial.get("out_dir") or partial.get("frame_dir") or ""
+        _msg = ("已发停止信号，但任务 10 秒内还没停下来："
+                "runner 可能正在写一个大文件。导航已解开，任务跑完"
+                "之后不用管它。")
+        if _out:
+            _msg += "半成品在 %s 里，不完整，别当正式结果用。" % _out
         return {"stopped": False, "state": "stopping",
                 "task": task["method"], "partial": partial,
-                "message": "已发停止信号，但任务 10 秒内还没停下来："
-                "runner 可能正在写一个大文件。导航已解开，任务跑完"
-                "之后不用管它；半成品在 %s 里，不完整，别当正式结果用。"
-                % (partial.get("out_dir") or partial.get("frame_dir")
-                   or "输出目录")}
+                "message": _msg}
+    # D-6：join 之后复查——工作线程可能在停止信号到达之前就自然
+    # 跑完了（outcome 是 ok/error），那就回“已完成”，别回“已停止”。
+    # 两份回包（一份成功、一份已停止）不能同时发给界面。
+    if task.get("outcome") in ("ok", "error"):
+        return {"stopped": False, "state": "finished",
+                "task": task["method"], "partial": partial,
+                "message": "任务已经跑完了，不用停。"}
     out = partial.get("out_dir") or partial.get("frame_dir") or ""
     msg = "已停止：%s没跑完。" % task["method"]
     if out:

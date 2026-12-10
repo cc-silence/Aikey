@@ -30,6 +30,10 @@ private:
     void importVideo(const QString &path);
     void loadParams();
     void saveParams();
+    // 把 m_project 里已导入的视频显示出来（首帧预览 + 信息区）。
+    // 导入成功回包时调一次；构造时如果工程里已有视频也调一次——
+    // 切页会销毁本页重建，不调的话切回来就只剩“还没有导入视频”。
+    void showImportedVideo();
     MatteboxBridgeClient *m_bridge = nullptr;
     MatteBoxProjectPtr m_project;
     PreviewLabel *m_preview = nullptr;

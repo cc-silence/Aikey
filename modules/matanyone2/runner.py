@@ -49,6 +49,13 @@ def main():
         fail("没给输出目录（out_dir）。")
     os.makedirs(out_dir, exist_ok=True)
     # 参数校验放加载模型之前：数字写错了先拦下来，别等模型加载完才炸。
+    # A-L3：bool 和非整数浮点不再静默截断（True 当 1、10.9 当 10）。
+    for _k in ("warmup", "erode", "dilate", "max_size"):
+        _v = payload.get(_k, 10 if _k != "max_size" else -1)
+        if isinstance(_v, bool) or (isinstance(_v, float) and not _v.is_integer()):
+            fail("%s 必须是整数，收到的是：%r" % (_k, _v))
+    if isinstance(payload.get("temporal_smooth_strength"), bool):
+        fail("temporal_smooth_strength 不能是布尔值。")
     try:
         warmup = int(payload.get("warmup", 10))
         erode = int(payload.get("erode", 10))

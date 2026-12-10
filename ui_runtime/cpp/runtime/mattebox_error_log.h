@@ -26,8 +26,7 @@ namespace MatteBoxErrorLog {
 // 注意：桥的 window 参数传的是中文名，C++ 这边 record 时传同样的
 // 中文名，两边才能写进同一个文件。
 QString windowName(const QString &key);
-// 反过来：中文名 → 键名（读桥写的日志文件时用）。
-QString keyForName(const QString &name);
+// D-15：keyForName() 是死代码（没人调），已删掉。
 
 // 记一条出错日志。operation 是操作名（比如“开始抠像”），
 // code 是错码（比如 RUNNER_FAILED / NO_VIDEO），message 是中文原因。

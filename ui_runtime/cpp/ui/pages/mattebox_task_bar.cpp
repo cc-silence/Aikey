@@ -49,10 +49,13 @@ void MatteTaskBar::onTaskRunningChanged(bool running) {
     // 停止按钮只在任务跑着的时候亮：和左导航锁是同一个信号。
     // 正在停止时别把按钮又亮起来——onStopClicked 已经把它禁用了，
     // 这里只在 running 从 true 变 false（任务彻底结束）时恢复。
+    // D-4：超时后 taskRunningChanged(false) 也会到这里，但桥里
+    // 那个超时的旧任务还在跑（hasTimedOutTask），停止按钮不能变灰——
+    // 以前直接禁用，超时后桥里还在跑的任务就再也停不掉了。
     if (running) {
         m_stopAction->setEnabled(true);
     } else if (m_stopAction->text() == tr("停止")) {
-        m_stopAction->setEnabled(false);
+        m_stopAction->setEnabled(m_bridge->hasTimedOutTask());
     }
 }
 
@@ -86,7 +89,10 @@ void MatteTaskBar::onStopFinished(bool ok, const QJsonObject &payload) {
     m_stopAction->setText(tr("停止"));
     // 任务是不是还在跑，以桥的 taskRunning 为准：stop 回包时
     // TASK_STOPPED 已经先到了，锁已经解了，这里一般是 false。
-    m_stopAction->setEnabled(m_bridge->isTaskRunning());
+    // D-4：停止超时（state=stopping）时桥里可能还有超时的旧任务
+    // 在跑，按钮要留着能再点，别直接变灰。
+    m_stopAction->setEnabled(m_bridge->isTaskRunning() ||
+                             m_bridge->hasTimedOutTask());
     if (!m_statusLabel) {
         return;
     }

@@ -14,7 +14,7 @@
       "split_plan": "Keep behavior on the shared production controls; if this fixture grows, move a complete independent control family together with its assertions.",
       "regression_evidence": "avatarStatusHasSolidUnclippedRing checks profile spacing, glow and status pixels; consolePageReleasesSamplingAndExpandsExamples checks status font and interaction, while consoleDisclosureKeepsOverviewStableInScrollHost checks card edges and geometry. Current-source platform acceptance pending.",
       "source_sha256": "5622428be45b3862697a27851a67f592e24042067626372828e46dda8c1f2d09",
-      "max_lines": 1535
+      "max_lines": 1530
     },
     "dev/tests/application_behavior_test.cpp": {
       "owner": "ApplicationBehaviorTests window and page integration fixture",
@@ -29,8 +29,8 @@
       "responsibility": "Checks real catalogue and shared controls, including all six AppDialog entries and partial backing-store repaint through the existing composition probe.",
       "split_plan": "Keep catalogue and control lifecycle scenarios with their shared fixture; move complete independent rendering families only when necessary.",
       "regression_evidence": "dialogBroadShadowUsesExistingOverlayAndRetires checks catalogue partial repaint, absence of a second shadow widget, and shared dialog retirement. Current-source platform acceptance pending.",
-      "source_sha256": "5e2348be7982aaa500b0f06b181a896b7286e6711ae8777b32c80a0b4d1bbba4",
-      "max_lines": 1501
+      "source_sha256": "72c9a954582764ba0202edb65f3d7071dc82ee472e9efb3562ee4c4121c5cbc8",
+      "max_lines": 1479
     },
     "ui_runtime/cpp/ui/windows/window_folder_tabs.cpp": {
       "owner": "WindowFolderTabs tab identity and retained presentation",
@@ -38,15 +38,15 @@
       "split_plan": "Keep tab activation and receipt identity together; move the complete durable snapshot transaction behind the existing cache owner if further growth requires a split.",
       "regression_evidence": "FolderTabRecoveryTests covers page reentry first paint, failed reconciliation recovery and expanded drop publication; FolderTabsTests covers deferred title-strip drops. Windows and Linux current-source acceptance pending.",
       "source_sha256": "fa38bf8c4e49beffa23147e93556bb221bbaab16898e6adf8e3c346bc7305341",
-      "max_lines": 1541
+      "max_lines": 1539
     },
     "dev/tests/widgets_test.cpp": {
       "owner": "WidgetsTest shared control and transition integration fixture",
       "responsibility": "The existing shared widget fixture covers public controls, layout and theme-transition lifecycle through the production TemplateWindow. Theme fade reentry now also proves the single ThemeAppearance transition owner publishes progress and retires it on animation completion or geometry interruption; it adds no alternate animation, native-border owner or timer.",
       "split_plan": "Move a complete independent control family into its existing dedicated fixture if this file grows further; keep the theme transition lifecycle cases together and do not duplicate application theme state.",
       "regression_evidence": "CRoundedFrameTests::themeFadeReentryAndCleanup verifies progress, reentry and interruption cleanup; the shared day text assertion checks #010101 while strong text remains #000000. Windows/Linux widget, appearance and memory acceptance is pending for this source hash.",
-      "source_sha256": "34ce111a63a9b50cb7036f67bf819a7b078d5de2b0b546d1b7bc8168659b2363",
-      "max_lines": 1520
+      "source_sha256": "2ce70d71440825ace3282e4b4d3cea876746625a48c138819e4873ae08e8492e",
+      "max_lines": 1515
     },
     "ui_runtime/cpp/ui/controls/file_browser.cpp": {
       "owner": "FileBrowser shared file-view presentation coordinator",
@@ -54,7 +54,7 @@
       "split_plan": "Complete tab-preparation implementation lives in file_browser_tabs.cpp behind the same FileBrowser owner. Move another complete independent presentation responsibility behind an existing shared owner if the file grows further; do not split view modes into divergent state machines or duplicate navigation, restoration and disclosure state.",
       "regression_evidence": "field_raster_contract, file_browser_contract and file_synchronization_contract on Windows and input-isolated Linux, including copied installed tab state, interrupted restoration, retained first frames, atomic unloaded disclosure, restoration, navigation and all three view modes; folder_tab_recovery_contract covers failed first-screen capture and updated expanded rows. FolderTabRecoveryTests::computerAndVolumeTabsNeverExchangeRoots covers first paints across tree, details and tiles; FolderTabCacheTests::detailsMissingRootDoesNotExposeComputerRows covers a missing snapshot root. DocumentPreviewTests::rowPreviewArrowUsesSharedPreview covers preview arrow forwarding. The missing non-root index guard prevents an invalid native index from fetching the Computer root. Navigation suppresses unsupported-directory monitoring until the visible committed identity and watched root agree. Source-hash acceptance and multi-platform real-volume validation remain pending.",
       "source_sha256": "844f27821fa7b7915ddb9081c312e42161207f8049fbca38f262bc5cd549f11f",
-      "max_lines": 1523
+      "max_lines": 1522
     },
     "dev/tests/folder_tabs_test.cpp": {
       "owner": "FolderTabsTests shared folder navigation and tab integration fixture",
@@ -86,8 +86,8 @@
       "split_plan": "A future distinct fixture must move the complete native command/association regression family into its own executable with the shared test application; do not scatter individual tests, duplicate runtime owners or compress lines.",
       "regression_evidence": "runtime_policy_contract on Windows and input-isolated Linux, especially registeredCatalogFindsScriptCommandsBeforeSelectingTheirFiles, productHelpersAreCountedAndRetireWithTheirOwner, shellHelperRetirementOwnsOnlyIsolatedProcessGroups, linuxReadSupervisorRetiresDescendants, linuxReadSupervisorRetiresAfterParentCrash, linuxReadSupervisorCanCancelDuringStartup, shellHelperCanRetireDuringStartup, malformedUserDataLockCannotPermanentlyBlockUpdateHandoff, liveUserDataLockStillBlocksConcurrentUpdateHandoff and the existing native association matrix; the Linux cases check group retirement, invocation isolation, supervisor cleanup after completion, cancellation or parent crash, and startup cancellation. verify_retail_release --browser-entry additionally checks normal installed-runtime exit before temporary package retirement. Acceptance pending on this source hash. linuxSupervisorWorkerMemoryIncludesOnlyProductProcesses asserts that both supervised product processes are sampled; linuxReadSupervisorRetiresDescendants excludes an external child. Acceptance remains pending on both platforms. Linux supervisor accounting fixture executes the real test product binary at both process levels, so the registration and identity paths are exercised without relying on the test runner being the installed product. Worker identity is matched to the supervisor via procfs parent PID before requiring both exact IDs in memory samples.",
       "folder_handler_review": "The isolated per-user registration fixture covers generic Folder verbs and legacy migration. Its installed-package scenario now also verifies that the Shell-facing launcher remains alive until the empty selection stand-in retires and reuses the same browser. This extends the existing installed-package fixture without another test owner. Dedicated FileManagerTakeoverTests cover verb routing and fallback.",
-      "source_sha256": "974954b5cfb2ab09bdb219b38a6fa63a435ef1a2e819a4fce272aa492a14ee40",
-      "max_lines": 1725
+      "source_sha256": "8e2e811aa1e461bc2151f6d104b588fb29bf9e238be681249db50af462580f5f",
+      "max_lines": 1718
     },
     "dev/tests/file_browser_test.cpp": {
       "owner": "FileBrowser public behavior regressions",
@@ -95,14 +95,14 @@
       "split_plan": "When adding a separate fixture responsibility, move that complete behavior fixture into its own test executable; keep shared restoration transitions together. Do not duplicate browser setup or product state.",
       "regression_evidence": "FileBrowserTests retainedTreeUserCollapseSupersedesBackgroundRestoration, retainedTreeResetPublishesTheRestoredHierarchy, pageReentryDoesNotPaintAnIncompleteTree, passiveDirectoryFailureIsSilentAndExplicitFailuresStillAggregate and delayedRefreshFailureIsReplacedBySuccess. The delayed receipt uses QPointer to avoid dereferencing a retired notification during asynchronous replacement. Bookmark command recycling enters through the shared physical pointer event rather than manually emitting entered. The complete Items login/page lifecycle case remains in ApplicationBehaviorTests, its existing app-navigation owner. propertyFirstFrameUsesConfirmedSelectionType verifies the visible image row and stable panel geometry through the real selection action, and rejects a folder with an image suffix. systemPropertiesUsesFileManagerInterface checks the Linux private D-Bus request and failure boundary. systemPropertiesUsesFileManagerInterface checks the Linux private D-Bus request and failure boundary. Both platforms must pass on the current source. Gallery variants now include the shared record-button presentations; file rename arrow probes retain their existing fixture owner.",
       "source_sha256": "6154f4e9a81d7eb158a74df32079a0c01f5b60cc9cba30e986e40af23e0c9387",
-      "max_lines": 1552
+      "max_lines": 1546
     },
     "dev/tests/appearance_test.cpp": {
       "owner": "AppearanceTests shared theme and material invariants",
       "responsibility": "One application-style fixture validates public color/material/font/interaction variants and the complete rendered night hue contract. The new pixel regression examines the public ThemeAppearance field, rather than introducing another renderer or palette owner. Uniform halo enlargement keeps the original six-level foundation chroma bound on the true surface base, with a separate analytic bound on decorated edge contribution. The narrowed decorative envelope separately includes the actual RGB8 card foundation hue, avoiding an arbitrary tolerance for near-gray hue quantization. The themed night field verifies retained spatial variation and central halo, no green lobe for blue themes, and unchanged day variation. The analytic card halo reference includes the authored default chroma ceiling, fully saturated accents, and the requested 1.5 radius, tighter edge fade and reduced strength.",
       "split_plan": "If another distinct fixture responsibility is added, extract a complete material-field fixture with its own selectors and move the existing matching cases together; do not duplicate ThemeAppearance state or reduce assertions.",
       "regression_evidence": "AppearanceTests::wideSurfaceFieldsTransitionHorizontally checks exact day and bounded premultiplied night endpoints with the shared field fixture helper; renderedNightDecorationsUseDistinctLocalHues and settingsAndMonitorShareOneOwnerAndReleaseWork cover night hue and retained monitor state. Current-source Windows/Linux and visual acceptance pending.",
-      "source_sha256": "42fc35903a5fbe1dce9e5f6de0fc8047ccca1d27bd99b476293c0a67e2e7a468",
+      "source_sha256": "5b20e99871e5145a6daa1d64fe0ec2d1af79967d6d5e0ae1c530fb20f808bb75",
       "max_lines": 1513
     },
     "dev/tests/tile_thumbnails_test.cpp": {
@@ -110,7 +110,7 @@
       "responsibility": "One fixture exercises the shared thumbnail scheduler, visible demand, persistent presentation, artwork first frame, decoder results and resource retirement. It also verifies that retained-presentation eviction follows live workspace owners, directory verification retires only its own lease, and system artwork shutdown rejects late invalidation after unregistering native theme delivery. Shortcut batch assertions use the per-item Windows key and shared per-type Linux key while preserving batch and persistence checks. The native batch cases validate the existing shared helper, and large PNG cases compare streamed output with Qt pixels for bounded decoding. It does not implement production scheduling or duplicate its ownership. The type-artwork fixture verifies cached association reuse across file timestamps and requested sizes. Its startup presentation case uses the dedicated artwork worker barrier helper for both lanes, and per-item artwork rejects a mismatched known content timestamp.",
       "split_plan": "Move a complete independent integration family to a dedicated shared-application fixture when responsibilities diverge; keep scheduler and first-frame contracts intact and do not mechanically split or remove assertions.",
       "regression_evidence": "tile_thumbnails_contract, startupSnapshotWaitsForPersistedSystemArtwork, perItemArtworkSurvivesMetadataReplacement, and affected real-entry and mixed-window resource checks on Windows and input-isolated Linux; execution against this source remains pending.",
-      "source_sha256": "865978ab1eb8c93f240b424d56f123c26b083f6fb8afeac541a23931a8c4bf1b",
+      "source_sha256": "85f04164724b8f0823cfd2d6109e406d2cce45fa09e0c3b313db82e87d468ef1",
       "max_lines": 1598
     },
     "dev/tests/popup_lifetime_test.cpp": {

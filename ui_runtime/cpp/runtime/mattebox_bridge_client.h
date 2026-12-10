@@ -39,7 +39,7 @@ public:
     // 意外退出后最多重启一次；第二次再断就停在错误提示上，不无限重启。
     // R23：上次启动后活了超过 10 秒才崩，计数归零、还能再重启一次
     // （一次崩溃最多重启一次，不是整个会话只重启一次）。
-    int restartCount() const { return m_restarts; }
+    // D-15：restartCount() 是死代码（没人调），已删掉，计数只在内部用。
 
     // 发一个请求。method 见 docs/ARCHITECTURE.md；timeoutMs 默认 30000。
     // 回包或超时后发 requestFinished(id, ok, resultOrError)。
@@ -58,9 +58,12 @@ public:
     // 回包（或 15 秒超时）后发 stopFinished。
     bool stopCurrentTask();
     bool isStopInProgress() const { return m_stopId != -1; }
-    // 按窗口分的错误日志目录（logs/<窗口>.log，和桥写的是同一个目录，
-    // 见 bridge/mattebox_bridge.py 的 LOG_DIR）。
-    QString errorLogDir() const;
+    // D-4：上一个请求超时了、但桥还在跑它（m_timedOutId != -1）。
+    // 超时后 taskRunningChanged(false) 会解开导航，但停止按钮
+    // 不能跟着变灰——超时旧任务仍然可以停。
+    // D-15：errorLogDir() 是死代码（没人调），已删掉；日志目录的
+    // 唯一 owner 是 MatteBoxErrorLog::logDir()，这里不再另有一份。
+    bool hasTimedOutTask() const { return m_timedOutId != -1; }
 
 signals:
     void bridgeStarted();

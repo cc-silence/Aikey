@@ -18,7 +18,7 @@
 //   切换时销毁；页面不自建窗口壳，不自己起桥进程，业务一律走
 //   MatteboxBridgeClient（唯一的桥 owner，由主窗口持有）。
 // - 按钮用模板的 ActionButton（QAction 驱动），输出区用 MarkdownView；
-//   直接 new QPushButton / QTextEdit / QMenu 是构建错误。
+//   直接用原生按钮 / 文本编辑 / 菜单是构建错误。
 // - 第 6 页“模板演示”是模板原样文件浏览器（FilesPage），不在这个文件里，
 //   由 MatteBoxMainWindow 直接建。
 
@@ -39,7 +39,6 @@ class QDoubleSpinBox;
 class QCheckBox;
 class QSlider;
 class QLineEdit;
-class QProgressBar;
 class ActionButton;
 class MarkdownView;
 class QAction;

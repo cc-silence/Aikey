@@ -6,6 +6,7 @@
 #include "../../runtime/mattebox_error_log.h"
 #include "../controls/action_button.h"
 #include <QCheckBox>
+#include "../controls/task_progress.h"
 #include <QComboBox>
 #include <QDir>
 #include <QFile>
@@ -96,10 +97,20 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                                   tr("模糊半径：边缘模糊几个像素。默认 0。范围 0-5。")));
     layout->addLayout(PageShared::labeledRow(tr("收缩/扩张（px）"), m_shrinkExpand,
                                   tr("收缩/扩张：负数往里缩，正数往外扩。默认 0。范围 -5 到 +5。")));
+    // B-L3：精修进度条（文字+进度条）。ViTMatte runner 只发开始/结束
+    // 两个进度点（0% 和 100%），中间是不定进度，别干等。
+    // 控制门禁：进度条归 TaskProgress 管，页面不准自己建原生进度条；
+    // 不定进度用 setProgress(0, 0) + setPendingText，TaskProgress 没总量
+    // 时就显示这段文字。
+    m_progress = new TaskProgress(this);
+    m_progress->setProgress(0, 100);
+    layout->addWidget(m_progress);
     layout->addLayout(toolbar);
     layout->addWidget(m_statusLabel);
     layout->addStretch();
 
+    connect(m_bridge, &MatteboxBridgeClient::bridgeEvent, this,
+            &RefinePage::onBridgeEvent);
     connect(m_refineButton, &ActionButton::clicked, this, &RefinePage::onRefineClicked);
     connect(m_undoButton, &ActionButton::clicked, this, &RefinePage::onUndoClicked);
     connect(m_resetButton, &ActionButton::clicked, this, &RefinePage::onResetClicked);
@@ -189,6 +200,12 @@ void RefinePage::onRefineClicked() {
     if (m_pendingRequest != -1) {
         return;
     }
+    // B-M8：模型列表还没读回来就点开始，以前发空模型名给桥，
+    // 桥报 MODEL_UNKNOWN（空名字）。现在先提示。
+    if (m_modelCombo->currentData().toString().isEmpty()) {
+        m_statusLabel->setText(tr("模型列表还没读到，等一下再点精修"));
+        return;
+    }
     if (m_project->frameDir.isEmpty() || m_project->maskPath.isEmpty()) {
         m_statusLabel->setText(tr("先跑完粗选跟踪，再来修有问题的帧"));
         MatteBoxErrorLog::record(QStringLiteral("refine"), tr("对这帧精修"),
@@ -268,6 +285,12 @@ void RefinePage::onRefineClicked() {
 }
 
 void RefinePage::onUndoClicked() {
+    // B-M7：任务进行中（m_pendingRequest != -1）撤销/重置会和跑着的
+    // 任务抢同一个 alpha 文件——直接返回并提示，等任务跑完再点。
+    if (m_pendingRequest != -1) {
+        m_statusLabel->setText(tr("任务还在跑，等它跑完再点撤销"));
+        return;
+    }
     if (m_project->undoAlphaPath.isEmpty() || m_project->lastAlphaPath.isEmpty() ||
         !QFile::exists(m_project->undoAlphaPath)) {
         return;
@@ -294,6 +317,11 @@ void RefinePage::onUndoClicked() {
 }
 
 void RefinePage::onResetClicked() {
+    // B-M7：任务进行中禁用重置（同 onUndoClicked）。
+    if (m_pendingRequest != -1) {
+        m_statusLabel->setText(tr("任务还在跑，等它跑完再点重置"));
+        return;
+    }
     // B18：以前只重置几个 spin 值，不删任何文件，文档却写“清空这帧
     // 的精修结果”——是假话。现在真删这帧的精修 alpha 和它的备份。
     const int frame = m_frameSpin->value();
@@ -303,9 +331,15 @@ void RefinePage::onResetClicked() {
     if (QFile::exists(out)) {
         deleted = QFile::remove(out);
     }
-    if (!m_project->undoAlphaPath.isEmpty() && QFile::exists(m_project->undoAlphaPath)) {
-        QFile::remove(m_project->undoAlphaPath);
-        m_project->undoAlphaPath.clear();
+    // B-M7：以前这里删的是 m_project->undoAlphaPath——那是“最后一次
+    // 精修那帧”的备份，不一定是当前帧，点“重置这帧”会删掉别的帧的
+    // 撤销备份。现在只删当前帧自己的备份（out + ".bak"），别的帧不动。
+    const QString ownBackup = out + QStringLiteral(".bak");
+    if (QFile::exists(ownBackup)) {
+        QFile::remove(ownBackup);
+        if (m_project->undoAlphaPath == ownBackup) {
+            m_project->undoAlphaPath.clear();
+        }
     }
     m_undoButton->setEnabled(false);
     m_threshold->setValue(0.5);
@@ -338,6 +372,9 @@ void RefinePage::onApplyRefinedClicked() {
     QJsonObject params;
     params[QStringLiteral("window")] = QStringLiteral("精修");
     params[QStringLiteral("alpha_pattern")] = m_project->alphaPattern;
+    // B-M6：把前景序列也传过去——despilled 图要进导出，桥按帧号把
+    // 去溢色后的前景合并进 refined_merged/fg_%04d.png。
+    params[QStringLiteral("fg_pattern")] = m_project->fgPattern;
     params[QStringLiteral("refined_dir")] =
         QDir(m_project->outDir).filePath(QStringLiteral("refined"));
     params[QStringLiteral("out_dir")] = m_project->outDir;
@@ -351,7 +388,39 @@ void RefinePage::onApplyRefinedClicked() {
 
 void RefinePage::setBusy(bool busy) {
     m_refineButton->setEnabled(!busy);
-    m_statusLabel->setText(busy ? tr("正在精修这帧…") : tr("就绪"));
+    // B-M7：任务进行中撤销/重置/应用到导出也禁用，别让它们和跑着的
+    // 任务抢同一个 alpha 文件。
+    m_undoButton->setEnabled(!busy && !m_project->undoAlphaPath.isEmpty() &&
+                             QFile::exists(m_project->undoAlphaPath));
+    m_resetButton->setEnabled(!busy);
+    m_applyButton->setEnabled(!busy);
+    if (busy) {
+        // B-L3：开始精修时进度条置不定进度，跑完在 onBridgeRequestFinished 里置 100。
+        m_progress->setPendingText(tr("处理中…"));
+        m_progress->setProgress(0, 0);
+        m_statusLabel->setText(tr("正在精修这帧…"));
+    } else {
+        m_progress->setPendingText(QString());
+        m_progress->setProgress(0, 100);
+        m_statusLabel->setText(tr("就绪"));
+    }
+}
+
+void RefinePage::onBridgeEvent(const QString &name, const QJsonObject &data) {
+    // B-L3：接桥的 taskProgress 事件。ViTMatte runner 发 PROGRESS 0 1 / 1 1，
+    // 桥转成 percent 0 / 100；中间 setBusy 已经把进度条置成不定进度。
+    if (name != QStringLiteral("taskProgress")) {
+        return;
+    }
+    if (m_pendingRequest == -1 ||
+        (m_pendingAction != QStringLiteral("refine") &&
+         m_pendingAction != QStringLiteral("applyRefined"))) {
+        return;
+    }
+    const double percent = data.value(QStringLiteral("percent")).toDouble(-1);
+    if (percent >= 0) {
+        m_progress->setProgress(qBound(0, static_cast<int>(percent), 100), 100);
+    }
 }
 
 void RefinePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &payload) {
@@ -405,12 +474,29 @@ void RefinePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
             m_statusLabel->setText(tr("应用精修失败：") + PageShared::bridgeErrorText(payload));
             return;
         }
+        m_progress->setProgress(100, 100);
         // B1：导出页从此用合并后的 alpha 序列（精修过的帧是精修版，
         // 没修过的仍是抠像原版），不是只改了 refined/ 里那几帧。
         m_project->alphaPattern = payload.value(QStringLiteral("alpha_pattern")).toString();
-        m_statusLabel->setText(tr("已应用到导出：共 %1 帧，其中精修过 %2 帧，去导出页导出即可。")
-                                   .arg(payload.value(QStringLiteral("frames")).toInt())
-                                   .arg(payload.value(QStringLiteral("refined_frames")).toInt()));
+        // B-M6：桥把去溢色后的前景也合并了，导出页改用合并后的前景序列。
+        const QString fgPattern = payload.value(QStringLiteral("fg_pattern")).toString();
+        if (!fgPattern.isEmpty()) {
+            m_project->fgPattern = fgPattern;
+        }
+        // B-M3：过期的旧精修（换截取范围重抠后，旧精修文件比新 alpha 还旧）
+        // 不采用，数量写出来，别让用户以为都用上了。
+        const int stale = payload.value(QStringLiteral("stale_frames")).toInt();
+        const int despilled = payload.value(QStringLiteral("despilled_frames")).toInt();
+        QString msg = tr("已应用到导出：共 %1 帧，其中精修过 %2 帧，去导出页导出即可。")
+                          .arg(payload.value(QStringLiteral("frames")).toInt())
+                          .arg(payload.value(QStringLiteral("refined_frames")).toInt());
+        if (stale > 0) {
+            msg += tr("\n有 %1 帧是上一轮抠像的旧精修（重抠后已过期），没采用，重新精修那几帧再点一次。").arg(stale);
+        }
+        if (despilled > 0) {
+            msg += tr("\n其中 %1 帧用了去溢色后的前景。").arg(despilled);
+        }
+        m_statusLabel->setText(msg);
         return;
     }
     if (!ok) {
@@ -424,6 +510,7 @@ void RefinePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
         m_statusLabel->setText(tr("精修失败：") + PageShared::bridgeErrorText(payload));
         return;
     }
+    m_progress->setProgress(100, 100);
     m_project->lastAlphaPath = payload.value(QStringLiteral("alpha")).toString();
     // 撤销只在精修前备过份时才可用：备份是 onRefineClicked 里拷的旧 alpha，
     // 这里不要再把新 alpha 拷成 .bak（以前就是这么干的，撤销等于没撤）。

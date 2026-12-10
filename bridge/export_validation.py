@@ -10,74 +10,14 @@ import os
 
 import exporters
 from common import (
-    BridgeError, _expand_pattern, _pid_alive,  # noqa: F401  (_pid_alive 供测试/兼容保留)
+    BridgeError, _expand_pattern,
 )
-from task_control import (
-    _check_stop, _set_partial, current_stop_event,
-)
-
-def do_apply_refined(params):
-    """把精修结果应用到导出（B1）：精修页只修了几帧关键帧，精修出的
-    alpha 在 <outDir>/refined/alpha_%04d.png；导出页读的是抠像出的
-    alpha 序列，两边没连起来，精修白做、全程没提示。
-    这个方法把抠像 alpha 全拷一份到 <out>/refined_merged/，再用精修过
-    的帧按帧号覆盖，返回合并后的 pattern；导出页改用这个 pattern。
-    没精修过的帧仍用原 alpha，不丢帧。"""
-    import glob
-    import re
-    import shutil
-    alpha_pattern = params.get("alpha_pattern", "")
-    refined_dir = params.get("refined_dir", "")
-    out_dir = params.get("out_dir", "")
-    if not alpha_pattern or not refined_dir or not out_dir:
-        raise BridgeError("PARAM_INVALID",
-                          "应用精修要给 alpha_pattern / refined_dir / out_dir，"
-                          "缺了一个。先跑完抠像和精修再点。")
-    matte_files = _expand_pattern(alpha_pattern)
-    if not matte_files:
-        raise BridgeError("EXPORT_NO_FRAMES",
-                          "没找到抠像出的 alpha 序列：%s" % alpha_pattern)
-    # R20：别用裸 glob 读 alpha_*.png——混进 alpha_0001_backup.png
-    # 也会被当成一帧精修结果。走 _expand_pattern，只认纯数字帧号。
-    refined_files = _expand_pattern(os.path.join(refined_dir, "alpha_%04d.png"))
-    if not refined_files:
-        raise BridgeError("PARAM_INVALID",
-                          "精修目录里一帧精修结果都没有：%s\n"
-                          "先在精修页修至少一帧再点“应用到导出”。" % refined_dir)
-
-    def _frame_no(path):
-        m = re.search(r"(\d+)\.png$", os.path.basename(path))
-        return int(m.group(1)) if m else -1
-
-    merged_dir = os.path.join(out_dir, "refined_merged")
-    os.makedirs(merged_dir, exist_ok=True)
-    # 上次合并的旧帧要先清掉：换个更短的片子再点“应用到导出”，
-    # 旧的多余帧还留在目录里，导出按 pattern 展开时会把它们也算进去，
-    # 帧数就对不上了。只清纯数字帧号的 alpha 文件，别的东西不动。
-    for _old in _expand_pattern(os.path.join(merged_dir, "alpha_%04d.png")):
-        try:
-            os.remove(_old)
-        except OSError:
-            pass
-    refined_by_no = {_frame_no(p): p for p in refined_files}
-    merged = []
-    for src in matte_files:
-        _check_stop("应用到导出")
-        _set_partial(merged=len(merged), total=len(matte_files),
-                     merged_dir=merged_dir)
-        no = _frame_no(src)
-        dst = os.path.join(merged_dir, "alpha_%04d.png" % no if no >= 0
-                           else os.path.basename(src))
-        if no in refined_by_no:
-            shutil.copyfile(refined_by_no[no], dst)
-        else:
-            shutil.copyfile(src, dst)
-        merged.append(dst)
-    pattern = os.path.join(merged_dir, "alpha_%04d.png")
-    return {"alpha_pattern": pattern, "frames": len(merged),
-            "refined_frames": len(refined_by_no),
-            "merged_dir": merged_dir}
-
+from process_tools import _pid_alive  # noqa: F401  (_pid_alive 供测试/兼容保留)
+from task_control import _set_partial, current_stop_event
+# do_apply_refined 已搬到 bridge/apply_refined.py（第 27 轮拆分：
+# export_validation.py 只管导出参数校验 + 导出编排；精修合并是精修的事）。
+# 老测试/老代码从这里 import 它，下面重新导出一行，不用改调用方。
+from apply_refined import do_apply_refined  # noqa: F401,E402
 
 _PREFIX_BAD = set('/\\:*?"<>|')
 
@@ -98,6 +38,14 @@ def _validate_export_params(params):
         raise BridgeError("EXPORT_NO_OUT_DIR",
                           "导出目录不是文件夹，是一个文件：%s\n"
                           "重新选一个文件夹当输出目录。" % out_dir)
+    # C-M3：导出目录路径太长（Windows 上限 260 个字符）先拦下来，
+    # 别等写文件时炸成 ENAMETOOLONG 再报含糊的 INTERNAL_ERROR。
+    if len(out_dir) > 240:
+        raise BridgeError(
+            "EXPORT_NO_OUT_DIR",
+            "导出目录路径太长了（%d 个字符）：%s\n"
+            "Windows 路径上限是 260 个字符，换个短一点的目录再导出。"
+            % (len(out_dir), out_dir))
     prefix = params.get("prefix", "clip")
     if (not prefix or prefix in (".", "..") or ".." in prefix.split(os.sep)
             or any(c in _PREFIX_BAD for c in prefix)):
@@ -107,8 +55,9 @@ def _validate_export_params(params):
                           "也不能是 ..。" % prefix)
     raw_fps = params.get("fps", 25)
     # 25.9 这种小数以前 int() 直接截成 25，静默改了用户的帧率：
-    # 必须是整数，小数就报错，别猜。
-    if isinstance(raw_fps, float) and raw_fps != int(raw_fps):
+    # 必须是整数，小数就报错，别猜。bool 也一样（True 会被 int 成 1）。
+    if isinstance(raw_fps, bool) or (
+            isinstance(raw_fps, float) and raw_fps != int(raw_fps)):
         raise BridgeError("PARAM_INVALID",
                           "参数 帧率 必须是整数，收到的是：%s。" % (raw_fps,))
     try:
@@ -116,10 +65,18 @@ def _validate_export_params(params):
     except (TypeError, ValueError):
         raise BridgeError("PARAM_INVALID",
                           "参数 帧率 不是数字：%r。" % (params.get("fps"),))
-    if fps < 1 or fps > 120:
+    # C-M2：帧率上限从 120 放宽到 240——120fps 以上的片子（240fps
+    # 慢动作）以前直接被拦，界面 spinbox 也只到 120。
+    if fps < 1 or fps > 240:
         raise BridgeError("PARAM_INVALID",
-                          "参数 帧率 超出范围：%d，只能在 1 到 120 之间。" % fps)
+                          "参数 帧率 超出范围：%d，只能在 1 到 240 之间。" % fps)
     dwa = params.get("dwa_quality", 45)
+    # C-M1：dwa_quality 和 fps 一个规矩——小数静默截断、bool 当 1，
+    # 都是悄悄改用户参数，报 PARAM_INVALID。
+    if isinstance(dwa, bool) or (
+            isinstance(dwa, float) and dwa != int(dwa)):
+        raise BridgeError("PARAM_INVALID",
+                          "参数 DWAA 质量 必须是整数，收到的是：%s。" % (dwa,))
     try:
         dwa = int(dwa)
     except (TypeError, ValueError):
@@ -208,11 +165,10 @@ def _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
             _check_one_side(fg_files, fg_pattern, "前景")
         if export_alpha:
             _check_one_side(al_files, alpha_pattern, "alpha")
-        if export_fg and export_alpha and len(fg_files) != len(al_files):
-            raise BridgeError(
-                "EXPORT_FRAME_MISMATCH",
-                "前景和 alpha 帧数不一样：前景 %d 帧，alpha %d 帧，"
-                "先检查抠像输出，别硬转。" % (len(fg_files), len(al_files)))
+        # C-S3：两路都导时走 _check_sequences——个数一样、帧号错开一位
+        # （前景 0-4、alpha 1-5）也算错位，以前这里只数个数，放过去了。
+        if export_fg and export_alpha:
+            _check_sequences(fg_files, al_files, fg_pattern, alpha_pattern)
         which = ("both" if export_fg and export_alpha
                  else "fg" if export_fg else "alpha")
         written = exporters.write_png_sequence(
@@ -236,13 +192,48 @@ def _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
     if isinstance(preview_mp4, str):
         preview_mp4 = preview_mp4.lower() in ("1", "true", "yes")
     if preview_mp4:
+        # B-M4/C-S5：MP4 预览只是“看效果”，它失败不能把已经导好的
+        # PNG/EXR/ProRes 也算失败——以前预览一炸整个导出回包都是错，
+        # 用户以为正式结果也没了。预览失败只记 warning，主导出照常算成功。
+        # 用户点了停止除外：ExportStopped 要原样抛上去，别当 warning 吞掉。
         preview_path = os.path.join(out_dir, prefix + "_preview.mp4")
-        exporters.export_mp4_preview(
-            fg_pattern, alpha_pattern, preview_path, fps=fps,
-            stop_event=stop_event)
-        result["preview_mp4"] = preview_path
-        result["files"] = result["files"] + [preview_path]
+        try:
+            exporters.export_mp4_preview(
+                fg_pattern, alpha_pattern, preview_path, fps=fps,
+                stop_event=stop_event)
+        except exporters.ExportStopped:
+            raise
+        except Exception as e:  # noqa: BLE001 - 预览失败只记 warning
+            result["preview_warning"] = "MP4 预览没导出来：%s（正式导出不受影响）。" % e
+        else:
+            result["preview_mp4"] = preview_path
+            result["files"] = result["files"] + [preview_path]
     return result
+
+
+def _frame_numbers(files):
+    """C-S3：只数个数不够——缺帧/错位（比如少了第 5 帧、两路帧号
+    错开一位）个数可能还对得上，导出来是坏片。返回排序后的帧号列表。"""
+    import re
+    nums = []
+    for p in files:
+        m = re.search(r"(\d+)\.(png|exr)$", os.path.basename(p))
+        if m:
+            nums.append(int(m.group(1)))
+    return sorted(nums)
+
+
+def _check_continuous(files, pattern, name):
+    nums = _frame_numbers(files)
+    if not nums:
+        return
+    if nums != list(range(nums[0], nums[0] + len(nums))):
+        missing = [n for n in range(nums[0], nums[-1] + 1) if n not in set(nums)]
+        raise BridgeError(
+            "EXPORT_FRAME_MISMATCH",
+            "%s序列帧号不连续：共 %d 帧，从 %d 到 %d，中间缺了 %s，"
+            "先检查抠像输出，别硬转。" % (name, len(nums), nums[0], nums[-1],
+                                        missing[:10]))
 
 
 def _check_one_side(files, pattern, name):
@@ -250,6 +241,7 @@ def _check_one_side(files, pattern, name):
         raise BridgeError(
             "EXPORT_NO_FRAMES",
             "没找到%s序列文件：%s（0 帧）" % (name, pattern))
+    _check_continuous(files, pattern, name)
 
 
 def _check_sequences(fg_files, al_files, fg_pattern, alpha_pattern):
@@ -264,6 +256,17 @@ def _check_sequences(fg_files, al_files, fg_pattern, alpha_pattern):
             "EXPORT_FRAME_MISMATCH",
             "前景和 alpha 帧数不一样：前景 %d 帧，alpha %d 帧，"
             "先检查抠像输出，别硬转。" % (len(fg_files), len(al_files)))
+    # C-S3：两路帧号集合必须一致——个数一样、帧号错开一位
+    # （前景 0-99、alpha 1-100）个数也一样，导出来全程错位。
+    _check_continuous(fg_files, fg_pattern, "前景")
+    _check_continuous(al_files, alpha_pattern, "alpha")
+    if _frame_numbers(fg_files) != _frame_numbers(al_files):
+        raise BridgeError(
+            "EXPORT_FRAME_MISMATCH",
+            "前景和 alpha 帧号对不上：前景是 %s…%s，alpha 是 %s…%s，"
+            "先检查抠像输出，别硬转。"
+            % (_frame_numbers(fg_files)[:1], _frame_numbers(fg_files)[-1:],
+               _frame_numbers(al_files)[:1], _frame_numbers(al_files)[-1:]))
 
 
 

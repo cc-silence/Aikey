@@ -27,12 +27,21 @@ def _pillow_morph_filter(img, size, erode):
     if size <= 7:
         filt = ImageFilter.MinFilter(size) if erode else ImageFilter.MaxFilter(size)
         return img.filter(filt)
-    filt7 = ImageFilter.MinFilter(7) if erode else ImageFilter.MaxFilter(7)
+    # 第 27 轮（B-L6）：以前按 ceil(half/3) 次 7 核硬凑，每边会多收/扩
+    # 1-2px（k=11 时要 5px 实际做了 6px，k=21 时要 10px 实际做了 12px）。
+    # 现在精确拆分：7 核一次 3px，5 核一次 2px，3 核一次 1px，
+    # 3 的倍数次 7 核 + 余数（1→3 核，2→5 核），加起来恰好是 half。
     half = size // 2  # 每边要收/扩的像素数
-    passes = -(-half // 3)  # 向上取整：7 核一次收/扩 3px/边
+    filt7 = ImageFilter.MinFilter(7) if erode else ImageFilter.MaxFilter(7)
+    filt5 = ImageFilter.MinFilter(5) if erode else ImageFilter.MaxFilter(5)
+    filt3 = ImageFilter.MinFilter(3) if erode else ImageFilter.MaxFilter(3)
     out = img
-    for _ in range(passes):
+    for _ in range(half // 3):
         out = out.filter(filt7)
+    if half % 3 == 1:
+        out = out.filter(filt3)
+    elif half % 3 == 2:
+        out = out.filter(filt5)
     return out
 
 

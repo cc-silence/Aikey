@@ -24,7 +24,10 @@ public:
     explicit MatteBoxMainWindow(MatteboxBridgeClient *bridge, QWidget *parent = nullptr);
 
     void restoreNavigation();
-    void showSavedState() override;
+    // 第 27 轮 Linux 首跑：基类 FramelessWindow::showSavedState 不是
+    // virtual，这里不能标 override（标了编不过）。实现只是调基类的，
+    // 隐藏不影响行为。
+    void showSavedState();
 
 protected:
     void closeEvent(QCloseEvent *event) override;

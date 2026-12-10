@@ -31,7 +31,9 @@
   EfficientTAM s_512x512 136.4MB（sha256 已核对，见下）。
   VideoMaMa 还要另下 SVD 基础模型（约 20GB），VideoMaMa UNet 约 3GB，
   合计约 23GB，下载要预留 25GB 磁盘。
-  MEMatte mam2_matter.pth 116,874,309 字节（Chenyi007/Matting-Anything-2）。
+  MEMatte mam2_matter.pth 116,874,309 字节 ≈ 117MB（Chenyi007/Matting-Anything-2）。
+  RVM mobilenetv3_fp32.torchscript 实测 15.5MB → 16MB，rvm_resnet50_fp32.torchscript
+  实测 108.1MB → 108MB（第 27 轮按十进制 MB 更正，之前写 14/100 是错的）。
   SAM3 sam3.pt 3.45GB，SAM3.1 sam3.1_multiplex.pt（facebook/sam3.1）。
 """
 from __future__ import annotations
@@ -150,8 +152,8 @@ MODELS = [
     {
         "id": "rvm_mobilenetv3", "module": "rvm",
         "name": "RVM mobilenetv3",
-        "file": "rvm_mobilenetv3_fp32.torchscript", "size_mb": 14,
-        "remark": "14MB，超轻，速度最快，画质差一点",
+        "file": "rvm_mobilenetv3_fp32.torchscript", "size_mb": 16,
+        "remark": "16MB，超轻，速度最快，画质差一点",
         "license": "GPL-3.0",
         "url": "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.torchscript",
         "mirror_url": None, "sha256": None, "gated": False,
@@ -160,8 +162,8 @@ MODELS = [
     {
         "id": "rvm_resnet50", "module": "rvm",
         "name": "RVM resnet50",
-        "file": "rvm_resnet50_fp32.torchscript", "size_mb": 100,
-        "remark": "约100MB，比 mobilenet 画质好，备选",
+        "file": "rvm_resnet50_fp32.torchscript", "size_mb": 108,
+        "remark": "约108MB，比 mobilenet 画质好，备选",
         "license": "GPL-3.0",
         "url": "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_resnet50_fp32.torchscript",
         "mirror_url": None, "sha256": None, "gated": False,
@@ -191,8 +193,8 @@ MODELS = [
     {
         "id": "mematte_vits", "module": "vitmatte",
         "name": "MEMatte ViT-S",
-        "file": "mam2_matter.pth", "size_mb": 111,
-        "remark": "约111MB，S 版快，高分辨率备选",
+        "file": "mam2_matter.pth", "size_mb": 117,
+        "remark": "约117MB，S 版快，高分辨率备选",
         "license": "见 Matting Anything 2 仓库",
         "url": "https://huggingface.co/Chenyi007/Matting-Anything-2/resolve/main/mam2_matter.pth",
         "mirror_url": "https://hf-mirror.com/Chenyi007/Matting-Anything-2/resolve/main/mam2_matter.pth",

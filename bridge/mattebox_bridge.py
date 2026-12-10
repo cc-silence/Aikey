@@ -32,14 +32,16 @@ from common import (
     module_installed, recommended_id,
 )
 from error_log import LOG_DIR, _log_error, do_get_error_log  # noqa: F401 (LOG_DIR 供老测试/兼容保留)
-from export_validation import do_apply_refined, do_export
+from apply_refined import do_apply_refined
+from export_validation import do_export
 from task_control import (
     LONG_METHODS, current_task, do_stop_task, finish_task, try_start_task,
 )
-from video_io import (
+from matte_tasks import (
     _synth_matte_input_video,  # noqa: F401 (老测试直接调它)
-    do_import_video, do_matanyone2_matte, do_sam2_track, do_vitmatte_refine,
+    do_matanyone2_matte, do_sam2_track, do_vitmatte_refine,
 )
+from video_io import do_import_video
 import exporters
 from exporters import list_exr_compressions  # noqa: E402
 from download_manager import DownloadManager
@@ -161,46 +163,73 @@ def do_cancel_download(params):
 
 def _run_task(req_id, method, fn, params, task):
     """长任务的工作线程：跑完/失败/被停都回包，然后清掉 _current_task。
-    主循环继续读 stdin，stopTask 才能在任务跑着的时候进来。"""
+    主循环继续读 stdin，stopTask 才能在任务跑着的时候进来。
+
+    第 27 轮补（竞态，D-6 的另一半）：回包和清槽的顺序必须是
+    “先清槽、再发回包”。以前是先 _emit 再在 finally 里 finish_task，
+    客户端收到回包马上发下一个请求时，主循环可能抢在工作线程的
+    finally 之前处理——槽还没清，新请求被误报 TASK_ALREADY_RUNNING
+    （test_export_bad_params 时有时无地失败就是这个原因）。
+    outcome 还是先写（D-6：do_stop_task 靠它区分 finished/stopped），
+    只是 _emit 移到 finish_task 之后。
+    """
+    response = None
     try:
         result = fn(params)
-        _emit({"id": req_id, "ok": True, "result": result})
+        task["outcome"] = "ok"  # D-6：先写 outcome 再发回包
+        response = {"id": req_id, "ok": True, "result": result}
     except BridgeError as e:
+        # D-6：被停的任务 outcome 是 stopped，别的错是 error。
+        task["outcome"] = ("stopped" if e.code == "TASK_STOPPED" else "error")
         _log_error(params.get("window"), method, e.code, e.message)
         payload = {"code": e.code, "message": e.message}
         if e.code == "TASK_STOPPED":
             payload["partial"] = dict(task["partial"])
-        _emit({"id": req_id, "ok": False, "error": payload})
+        response = {"id": req_id, "ok": False, "error": payload}
     except OSError as e:
+        task["outcome"] = "error"
         if e.errno == errno.ENOSPC:
             _log_error(params.get("window"), method, "DISK_FULL", str(e))
-            _emit({"id": req_id, "ok": False, "error": {
+            response = {"id": req_id, "ok": False, "error": {
                 "code": "DISK_FULL",
                 "message": "磁盘满了，写不进去了：%s\n"
-                "腾点地方再试（解帧、导出都要几百 MB 到几 GB）。" % e}})
+                "腾点地方再试（解帧、导出都要几百 MB 到几 GB）。" % e}}
         elif e.errno == errno.EACCES:
             # R20：输出目录只读/没写入权限，以前报含糊的 INTERNAL_ERROR。
             _log_error(params.get("window"), method, "NO_WRITE_PERMISSION",
                        str(e))
-            _emit({"id": req_id, "ok": False, "error": {
+            response = {"id": req_id, "ok": False, "error": {
                 "code": "NO_WRITE_PERMISSION",
                 "message": "没有写入权限，写不进去：%s\n"
                 "换个能写的地方（比如换个输出目录），或者右键文件夹看"
-                "一下是不是只读/被别的程序占住了。" % e}})
+                "一下是不是只读/被别的程序占住了。" % e}}
+        elif e.errno == errno.ENAMETOOLONG:
+            # C-M3：路径太长（Windows 260 字符上限）别报 INTERNAL_ERROR。
+            _log_error(params.get("window"), method, "PATH_TOO_LONG", str(e))
+            response = {"id": req_id, "ok": False, "error": {
+                "code": "PATH_TOO_LONG",
+                "message": "路径太长了，写不进去：%s\n"
+                "Windows 路径上限是 260 个字符，把视频/输出目录挪到"
+                "磁盘根目录下短路径再试。" % e}}
         else:
             log("method %s failed: %r" % (method, e))
             _log_error(params.get("window"), method, "INTERNAL_ERROR", str(e))
-            _emit({"id": req_id, "ok": False, "error": {
+            response = {"id": req_id, "ok": False, "error": {
                 "code": "INTERNAL_ERROR",
-                "message": "内部错误：%s（看桥日志）" % e}})
+                "message": "内部错误：%s（看桥日志）" % e}}
     except Exception as e:  # noqa: BLE001 - 桥不能因为一个请求崩掉
+        task["outcome"] = "error"
         log("method %s failed: %r" % (method, e))
         _log_error(params.get("window"), method, "INTERNAL_ERROR", str(e))
-        _emit({"id": req_id, "ok": False, "error": {
+        response = {"id": req_id, "ok": False, "error": {
             "code": "INTERNAL_ERROR",
-            "message": "内部错误：%s（看桥日志）" % e}})
+            "message": "内部错误：%s（看桥日志）" % e}}
     finally:
+        # 先清槽再发回包（见上面 docstring）：客户端读到回包时槽已空，
+        # 紧接着的下一个请求不会撞 TASK_ALREADY_RUNNING。
         finish_task(task)
+        if response is not None:
+            _emit(response)
 
 
 METHODS = {
@@ -236,9 +265,32 @@ def main():
             _emit({"id": None, "ok": False,
                    "error": {"code": "BAD_JSON", "message": "请求不是合法 JSON"}})
             continue
+        # D-2：合法 JSON 但不是对象（比如 [1, 2]、"abc"、42）——
+        # 以前直接 req.get() 打崩整个桥进程，界面跟着断连。
+        # 不是 dict 就回错，不崩。
+        if not isinstance(req, dict):
+            _emit({"id": None, "ok": False,
+                   "error": {"code": "BAD_JSON",
+                             "message": "请求必须是一个 JSON 对象，收到的是：%s"
+                             % type(req).__name__}})
+            continue
         req_id = req.get("id")
+        # D-17：id 必须是整数（字符串 id "12" 不认）——C++ 侧
+        # toInt(-1) 会把带字符串 id 的回包直接忽略，这里的校验
+        # 是桥侧最后一道，别让错 id 的请求占住任务位。
+        if req_id is not None and (isinstance(req_id, bool)
+                                   or not isinstance(req_id, int)):
+            _emit({"id": None, "ok": False,
+                   "error": {"code": "BAD_JSON",
+                             "message": "请求 id 必须是整数，收到的是：%r" % (req_id,)}})
+            continue
         method = req.get("method", "")
         params = req.get("params") or {}
+        if not isinstance(params, dict):
+            _emit({"id": req_id, "ok": False,
+                   "error": {"code": "BAD_JSON",
+                             "message": "请求 params 必须是一个 JSON 对象。"}})
+            continue
         fn = METHODS.get(method)
         if fn is None:
             _emit({"id": req_id, "ok": False, "error": {
@@ -290,6 +342,15 @@ def main():
                     "message": "没有写入权限，写不进去：%s\n"
                     "换个能写的地方，或者右键文件夹看一下是不是只读/"
                     "被别的程序占住了。" % e}})
+            elif e.errno == errno.ENAMETOOLONG:
+                # C-M3：同上，路径太长别报 INTERNAL_ERROR。
+                _log_error(params.get("window"), method,
+                           "PATH_TOO_LONG", str(e))
+                _emit({"id": req_id, "ok": False, "error": {
+                    "code": "PATH_TOO_LONG",
+                    "message": "路径太长了，写不进去：%s\n"
+                    "Windows 路径上限是 260 个字符，把视频/输出目录挪到"
+                    "磁盘根目录下短路径再试。" % e}})
             else:
                 log("method %s failed: %r" % (method, e))
                 _log_error(params.get("window"), method,
