@@ -313,7 +313,7 @@ def _pattern_files(pattern):
 
 
 def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25,
-                       stop_event=None):
+                       stop_event=None, in_frame=0, out_frame=-1):
     """前景 + alpha 序列 → MP4 合成预览（只看效果，不当正式输出）。
     黑底上合成，方便一眼看边缘和漏抠；不走 ProRes 那条重编码。
     R14-3：以前黑底是 `color=black` 不写尺寸——ffmpeg 的 color 源
@@ -341,18 +341,23 @@ def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25,
         w, h = Image.open(first_files[0]).size
     except Exception as e:
         raise RuntimeError("MP4 预览失败：读不出第一帧前景的尺寸：%s" % e)
-    cmd = [
-        "ffmpeg", "-y",
-        "-framerate", str(fps), "-i", fg_pattern,
-        "-framerate", str(fps), "-i", alpha_pattern,
-        "-filter_complex",
-        "[0:v][1:v]alphamerge[fg];"
-        "color=black:s=%dx%d[bg];"
-        "[bg][fg]overlay=shortest=1,pad=ceil(iw/2)*2:ceil(ih/2)*2[out]" % (w, h),
-        "-map", "[out]",
-        "-c:v", "libx264", "-pix_fmt", "yuv420p",
-        out_path,
-    ]
+    cmd = ["ffmpeg", "-y"]
+    if in_frame > 0:
+        cmd += ["-start_number", str(in_frame)]
+    cmd += ["-framerate", str(fps), "-i", fg_pattern]
+    if in_frame > 0:
+        cmd += ["-start_number", str(in_frame)]
+    cmd += ["-framerate", str(fps), "-i", alpha_pattern,
+            "-filter_complex",
+            "[0:v][1:v]alphamerge[fg];"
+            "color=black:s=%dx%d[bg];"
+            "[bg][fg]overlay=shortest=1,pad=ceil(iw/2)*2:ceil(ih/2)*2[out]" % (w, h),
+            "-map", "[out]"]
+    if out_frame >= 0 and out_frame >= in_frame:
+        cmd += ["-frames:v", str(out_frame - in_frame + 1)]
+    cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p",
+            out_path,
+            ]
     try:
         result = _run_ffmpeg(cmd, stop_event=stop_event, label="MP4 预览")
     except ExportStopped:
@@ -379,10 +384,12 @@ def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25,
 
 
 def export_prores4444(fg_pattern, alpha_pattern, out_path, fps=25,
-                      stop_event=None):
+                      stop_event=None, in_frame=0, out_frame=-1):
     """前景 + alpha 序列 → ProRes 4444 MOV（带 alpha）。
     命令与 matting-pipeline/scripts/export_prores.py 一致。
-    先检查两路序列确实存在且帧数一致，ffmpeg 报错才说得清。"""
+    先检查两路序列确实存在且帧数一致，ffmpeg 报错才说得清。
+    in_frame/out_frame：只导时间轴入/出点那段（段内帧号，-1 = 到段尾）；
+    用 ffmpeg 的 -start_number / -frames:v 截，不用先拷一份序列。"""
     for pattern, name in ((fg_pattern, "前景"), (alpha_pattern, "alpha")):
         # R14-4：目录部分先 escape，视频名带 [ ] 时 glob 不会错配。
         # R22：走 _pattern_files，只认纯数字帧号。
@@ -391,13 +398,20 @@ def export_prores4444(fg_pattern, alpha_pattern, out_path, fps=25,
             raise RuntimeError("ProRes 导出失败：没找到%s序列文件：%s" % (name, pattern))
     cmd = [
         "ffmpeg", "-y",
-        "-framerate", str(fps), "-i", fg_pattern,
-        "-framerate", str(fps), "-i", alpha_pattern,
-        "-filter_complex", "[0:v][1:v]alphamerge[out]",
-        "-map", "[out]",
-        "-c:v", "prores_ks", "-profile:v", "4444",
-        "-pix_fmt", "yuva444p10le",
-        out_path,
+    ]
+    if in_frame > 0:
+        cmd += ["-start_number", str(in_frame)]
+    cmd += ["-framerate", str(fps), "-i", fg_pattern]
+    if in_frame > 0:
+        cmd += ["-start_number", str(in_frame)]
+    cmd += ["-framerate", str(fps), "-i", alpha_pattern,
+            "-filter_complex", "[0:v][1:v]alphamerge[out]",
+            "-map", "[out]"]
+    if out_frame >= 0 and out_frame >= in_frame:
+        cmd += ["-frames:v", str(out_frame - in_frame + 1)]
+    cmd += ["-c:v", "prores_ks", "-profile:v", "4444",
+            "-pix_fmt", "yuva444p10le",
+            out_path,
     ]
     try:
         result = _run_ffmpeg(cmd, stop_event=stop_event, label="ProRes 导出")

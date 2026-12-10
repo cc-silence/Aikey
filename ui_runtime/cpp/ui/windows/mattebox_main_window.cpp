@@ -213,6 +213,14 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge, QWidget *pa
     // 左侧导航）、F7 切到抠像页（时间轴在那）、F12 渲染（切到抠像页
     // + 点开始抠像）。键位按设置里的来。
     {
+        // Ctrl+O 打开（去导入页选视频）：快捷键表里一直标“已接通”，
+        // 但以前主窗口根本没接——现在真的接上：切到导入页，导入页
+        // 自己的 Ctrl+O 会打开文件选择。
+        auto *open = new QShortcut(MatteboxShortcuts::sequence(
+                                       QStringLiteral("open")), this);
+        connect(open, &QShortcut::activated, this, [this] {
+            navigateToPage(SideNavigation::ImportPage);
+        });
         auto *f4 = new QShortcut(MatteboxShortcuts::sequence(
                                      QStringLiteral("toggle_views")), this);
         connect(f4, &QShortcut::activated, m_splitter,
@@ -321,6 +329,8 @@ void MatteBoxMainWindow::showPage(int page) {
             auto *selectPage = new SelectPage(m_bridge, m_project, m_viewport);
             connect(selectPage, &SelectPage::openModelManagerRequested, this,
                     &MatteBoxMainWindow::openModelManagerWindow);
+            connect(selectPage, &SelectPage::importFileRequested, this,
+                    &MatteBoxMainWindow::onImportFileRequested);
             content = selectPage;
             break;
         }
@@ -337,26 +347,29 @@ void MatteBoxMainWindow::showPage(int page) {
             auto *refinePage = new RefinePage(m_bridge, m_project, m_viewport);
             connect(refinePage, &RefinePage::openModelManagerRequested, this,
                     &MatteBoxMainWindow::openModelManagerWindow);
+            connect(refinePage, &RefinePage::importFileRequested, this,
+                    &MatteBoxMainWindow::onImportFileRequested);
             content = refinePage;
             break;
         }
-        case SideNavigation::ExportPage:
-            content = new ExportPage(m_bridge, m_project, m_viewport);
+        case SideNavigation::ExportPage: {
+            auto *exportPage = new ExportPage(m_bridge, m_project, m_viewport);
+            connect(exportPage, &ExportPage::importFileRequested, this,
+                    &MatteBoxMainWindow::onImportFileRequested);
+            content = exportPage;
             break;
+        }
         case SideNavigation::TemplateDemoPage: {
             // 模板原样文件浏览器：不改功能、不改样式，懒加载。
             // 只在外面包一层工具栏，放“导出日志”按钮（CC 2026-12-10 决定：
             // 每个窗口都要有导出日志按钮，位置要明显）。模板演示页没有
             // AI 任务，所以没有停止按钮；FilesPage 本身一个字都不改。
+            // 包裹层不加说明文字行：说明文字占一行挤画面，按钮右对齐即可。
             auto *wrapper = new QWidget(m_viewport);
             auto *wrapLayout = new QVBoxLayout(wrapper);
             wrapLayout->setContentsMargins(0, 0, 0, 0);
             auto *barRow = new QHBoxLayout();
-            auto *tip = new QLabel(
-                tr("模板演示页是模板原样的文件浏览器，没有 AI 任务，所以没有停止按钮；只有“导出日志”按钮。"),
-                wrapper);
-            tip->setWordWrap(true);
-            barRow->addWidget(tip, 1);
+            barRow->addStretch();
             auto *exportButton = new ActionButton(
                 new QAction(tr("导出日志"), wrapper), QString(), 0, wrapper);
             exportButton->setToolTip(

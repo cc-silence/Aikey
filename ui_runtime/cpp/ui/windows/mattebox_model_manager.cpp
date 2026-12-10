@@ -15,7 +15,8 @@
 
 #include "../controls/action_button.h"
 #include "../controls/app_toast.h"
-#include "../pages/mattebox_page_shared.h"
+#include "../pages/mattebox_param_card.h"
+#include "../pages/mattebox_page_utils.h"
 #include "../../runtime/mattebox_bridge_client.h"
 #include "../../runtime/mattebox_error_log.h"
 #include "../theme/icons.h"
@@ -117,6 +118,11 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
     // shared_ptr：窗口关了、连接断了就一起释放，不留泄漏。
     auto rows = std::make_shared<QMap<QString, ModelRow>>();
     auto reqId = std::make_shared<int>(-1);
+    // 重开弹窗时恢复进行中的下载状态：getDownloadStatus 的请求 id。
+    // 下载在桥进程里跑，关弹窗不停；但重开时只问 getModelStatus 的话，
+    // 进行中的下载会显示成“0% · 等待下载”，直到下一个 downloadProgress
+    // 事件才恢复——现在重开就问一次，把状态补回来。
+    auto dlReqId = std::make_shared<int>(-1);
 
     QObject::connect(bridge, &MatteboxBridgeClient::bridgeEvent, body,
                      [rows, status](const QString &name, const QJsonObject &data) {
@@ -197,7 +203,64 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                      });
 
     QObject::connect(bridge, &MatteboxBridgeClient::requestFinished, body,
-                     [bridge, body, cards, rows, status, reqId](int id, bool ok, const QJsonObject &payload) {
+                     [bridge, body, cards, rows, status, reqId, dlReqId](int id, bool ok, const QJsonObject &payload) {
+                         if (id == *dlReqId) {
+                             // 重开弹窗恢复进行中的下载：每行按状态补回进度和按钮。
+                             if (!ok) {
+                                 return;  // 问不到就先不管，等 downloadProgress 事件来。
+                             }
+                             const QJsonObject downloads = payload.value(QStringLiteral("downloads")).toObject();
+                             for (auto it = downloads.constBegin(); it != downloads.constEnd(); ++it) {
+                                 auto rowIt = rows->find(it.key());
+                                 if (rowIt == rows->end()) {
+                                     continue;
+                                 }
+                                 ModelRow &row = *rowIt;
+                                 const QJsonObject st = it.value().toObject();
+                                 const QString dlState = st.value(QStringLiteral("status")).toString();
+                                 if (dlState != QStringLiteral("downloading") &&
+                                     dlState != QStringLiteral("queued")) {
+                                     continue;
+                                 }
+                                 row.downloading = true;
+                                 const double total = st.value(QStringLiteral("total")).toDouble();
+                                 const double downloaded = st.value(QStringLiteral("downloaded")).toDouble();
+                                 const double speed = st.value(QStringLiteral("speed_bps")).toDouble() / 1000000.0;
+                                 const int percent = total > 0
+                                     ? qBound(0, static_cast<int>(downloaded * 100 / total), 100) : 0;
+                                 if (row.stateLabel) {
+                                     row.stateLabel->setText(dlState == QStringLiteral("queued")
+                                         ? QStringLiteral("排队中") : QStringLiteral("下载中"));
+                                 }
+                                 if (row.downloadAction) {
+                                     row.downloadAction->setText(QStringLiteral("停止"));
+                                     row.downloadAction->setEnabled(true);
+                                 }
+                                 if (row.bar) {
+                                     if (total > 0) {
+                                         row.bar->setProgress(percent, 100);
+                                     } else {
+                                         row.bar->setPendingText(
+                                             QStringLiteral("已下 %1 · %2 MB/s")
+                                                 .arg(formatSizeMb(downloaded)).arg(speed, 0, 'f', 1));
+                                         row.bar->setProgress(0, 0);
+                                     }
+                                 }
+                                 if (row.progressLabel) {
+                                     row.progressLabel->setText(
+                                         total > 0
+                                             ? QStringLiteral("%1% · %2/%3 · %4 MB/s")
+                                                   .arg(percent)
+                                                   .arg(formatSizeMb(downloaded))
+                                                   .arg(formatSizeMb(total))
+                                                   .arg(speed, 0, 'f', 1)
+                                             : QStringLiteral("已下 %1 · %2 MB/s")
+                                                   .arg(formatSizeMb(downloaded))
+                                                   .arg(speed, 0, 'f', 1));
+                                 }
+                             }
+                             return;
+                         }
                          if (id != *reqId) {
                              return;  // 不是模型管理这次要的回包，别乱清列表。
                          }
@@ -246,6 +309,14 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                              auto *nameLabel = new QLabel(
                                  m.value(QStringLiteral("name")).toString(), rowWidget);
                              rowLayout->addWidget(nameLabel);
+                             // 大小单独一列（不是只藏在备注文字里）：从桥的
+                             // size_mb 读，十进制 MB，和备注里的“约156MB”一致。
+                             const double sizeMb = m.value(QStringLiteral("size_mb")).toDouble();
+                             auto *sizeLabel = new QLabel(
+                                 sizeMb > 0
+                                     ? QStringLiteral("大小：约%1MB").arg(sizeMb, 0, 'f', 0)
+                                     : QStringLiteral("大小：未知"), rowWidget);
+                             rowLayout->addWidget(sizeLabel);
                              auto *remarkLabel = new QLabel(
                                  m.value(QStringLiteral("remark")).toString(), rowWidget);
                              remarkLabel->setWordWrap(true);
@@ -338,6 +409,9 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                          status->setText(QStringLiteral("共 %1 个模型。点每行自己的“下载”就下，"
                                                         "可以同时下多个；关了窗口下载还在后台跑。")
                                              .arg(models.size()));
+                         // 行建好了，问一次进行中的下载状态：重开弹窗时
+                         // 把后台还在下的进度补回来（见上面 dlReqId 分支）。
+                         *dlReqId = bridge->sendRequest(QStringLiteral("getDownloadStatus"), {});
                          // 备注换行高度实测补齐：QLabel 换行高度在多层嵌套布局
                          // 里算不准，备注每行最后一个字会被裁掉（“只适合快速
                          // 试”少了个“试”）。行建好、布局跑完后按标签实际宽度

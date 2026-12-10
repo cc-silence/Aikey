@@ -1,6 +1,12 @@
 // 粗选页实现：第一帧打点，SAM2 跟踪出 mask。
 
 #include "mattebox_page_select.h"
+#include "mattebox_page_utils.h"
+#include "mattebox_param_card.h"
+#include "mattebox_model_select.h"
+#include "mattebox_page_shell.h"
+#include "mattebox_task_bar.h"
+#include "mattebox_tool_bar.h"
 
 #include "../../runtime/mattebox_bridge_client.h"
 #include "../../runtime/mattebox_error_log.h"
@@ -9,13 +15,14 @@
 #include "../controls/check_box.h"
 #include "../controls/number_input.h"
 #include "../controls/option_select.h"
+#include "../controls/scale_slider.h"
+#include "../windows/mattebox_shortcuts.h"
 #include <QDir>
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QLabel>
 #include <QListWidget>
 #include <QPixmap>
-#include <QScrollArea>
 #include <QShowEvent>
 #include <QKeySequence>
 #include <QList>
@@ -53,16 +60,9 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_frameSpin = new NumberInput(this);
     m_frameSpin->setRange(0, 1000000);
     m_frameSpin->setToolTip(tr("打点帧：第几帧有问题就在第几帧补点。改了它预览会切到那帧。"));
-    // 第 4 轮：模板没有小数 NumberInput，阈值用 NumberInput ×100：
-    // 框里填的是阈值×100（0 表示 0.0，50 表示 0.50，-50 表示 -0.50），
-    // 存取 / 发给桥时 /100 换算。没选 TextInput + 数字校验：NumberInput
-    // 自带整数校验和上下键微调，比自由文本框更不容易填错。
-    m_threshold = new NumberInput(this);
-    // 桥允许 -10 到 10（SAM2 logits 的范围）；以前界面只给 0-1，
-    // 想调负阈值调不了。范围跟桥对齐（×100 后是 -1000 到 1000）。
-    m_threshold->setRange(-1000, 1000);
-    m_threshold->setSingleStep(5);
-    m_threshold->setToolTip(tr("mask 阈值（threshold）：SAM2 logits 大于它才算前景。默认 0.0；mask 太胖调高。范围 -10 到 10。框里填的是阈值×100：0 表示 0.0，50 表示 0.50。"));
+    // 阈值是小数（-10 到 10）：滑条在下面“跟踪参数”卡里用公用滑条行
+    // makeSliderRow 建（+ 格式回调显示 v/100.0），不再用 NumberInput
+    // ×100 那套换算（粗选/精修两页各写一份是重复代码）。
     m_fillHole = new CheckBox(tr("填洞（fill_hole）"), this);
     m_fillHole->setToolTip(tr("填洞：mask 里的小洞自动填上。默认开。"));
     m_nonOverlap = new CheckBox(tr("多目标不重叠"), this);  // 第 4 轮：英文名太长，框被顶出卡外；英文名放悬浮提示里。
@@ -78,34 +78,92 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
 
     // 状态 label 要先建：任务栏（停止 + 导出日志）要往它上面写字。
     m_statusLabel = new QLabel(tr("就绪：先导入视频，再来打点"), this);
-    auto *toolbar = new QHBoxLayout();
-    QAction *trackAction = nullptr;
-    m_trackButton = PageShared::makeButton(&trackAction, tr("开始跟踪（Ctrl+R）"),
-                               tr("用已打的点/框跑全片跟踪，出硬 mask。"), true, this);
-    m_resetButton = PageShared::makeButton(nullptr, tr("重置"),
-                               tr("清空已打的点和框，恢复默认参数。"), true, this);
-    toolbar->addWidget(m_trackButton);
-    toolbar->addWidget(m_resetButton);
-    toolbar->addWidget(new MatteTaskBar(m_bridge, QStringLiteral("select"),
-                                        m_statusLabel, this));
-    toolbar->addStretch();
+    // 第 3 轮：左上那行横向工具栏（开始跟踪 / 重置 / 停止 / 导出日志）
+    // 整个拿掉，抠像页 v5 也是这么做的。开始按钮在时间轴行最右
+    // （绿色“▶ 开始跟踪”），停止是它旁边的“取消”，导出日志在查看器
+    // 顶栏最右；MatteTaskBar 只留逻辑（不占布局、不显示），“取消”
+    // 调它的 requestStop() 走同一条停止协议。重置在竖工具栏里。
+    m_taskBar = new MatteTaskBar(m_bridge, QStringLiteral("select"),
+                                 m_statusLabel, this);
+    m_taskBar->setVisible(false);
+
+    // 竖工具栏（参考图：紧贴查看器右侧）：点选 / 框选 / 手形 / 放大镜
+    // 是切换类工具（画布模式跟着切），加前景点 / 删选中点 / 开始跟踪 /
+    // 重置是一次性动作。画笔不在这里：桥的 sam2Track 只接点/框，
+    // 画笔修 mask 是精修页的功能，粗选页先打点。
+    m_preview->setTools({
+        {QStringLiteral("point"), QStringLiteral("point"),
+         tr("点选"), tr("左键前景点（绿），右键背景点（红）。"),
+         QString(), true, true},
+        {QStringLiteral("marquee"), QStringLiteral("marquee"),
+         tr("框选"), tr("在图上拖一个框，框住要抠的人；框的坐标填进下面“框选”四格。"),
+         QString(), true, true},
+        {QStringLiteral("hand"), QStringLiteral("hand"),
+         tr("手形"), tr("拖动平移画面（只在固定缩放时有效）。"),
+         QString(), true, true},
+        {QStringLiteral("zoom"), QStringLiteral("zoom"),
+         tr("放大镜"), tr("左键放大一档，右键缩小一档。"),
+         QString(), true, true},
+        {QStringLiteral("add-point"), QStringLiteral("plus"),
+         tr("加前景点"), tr("按下面“点坐标”加一个前景点。"),
+         QString(), true, false},
+        {QStringLiteral("delete-point"), QStringLiteral("trash"),
+         tr("删选中点"), tr("删掉点列表里选中的那一个点（只删一个，不清空）。"),
+         QString(), true, false},
+        {QStringLiteral("track"), QStringLiteral("play"),
+         tr("开始跟踪"), tr("用已打的点/框跑全片跟踪，出硬 mask。"),
+         QStringLiteral("Ctrl+R"), true, false},
+        {QStringLiteral("reset"), QStringLiteral("refresh"),
+         tr("重置"), tr("清空已打的点和框，恢复默认参数。"),
+         QString(), true, false},
+    });
+    connect(m_preview, &PageShared::CompareViewer::toolActivated, this,
+            [this](const QString &id) {
+                if (id == QStringLiteral("add-point")) {
+                    onAddPointClicked();
+                } else if (id == QStringLiteral("delete-point")) {
+                    onDeletePointClicked();
+                } else if (id == QStringLiteral("track")) {
+                    onTrackClicked();
+                } else if (id == QStringLiteral("reset")) {
+                    onResetClicked();
+                }
+            });
+    connect(m_preview, &PageShared::CompareViewer::currentToolChanged, this,
+            &SelectPage::onToolChanged);
+    connect(m_preview, &PageShared::CompareViewer::marqueeSelected, this,
+            &SelectPage::onMarqueeSelected);
+    m_preview->setPreviewSwitchVisible(true);  // 预览切换：原片 / 前景 / Alpha / 合成，看 mask
+    m_preview->setExportLogVisible(true);      // 导出日志在顶栏最右
+    connect(m_preview, &PageShared::CompareViewer::exportLogClicked, this,
+            &SelectPage::onExportLogClicked);
+    // 拖文件到大画面上：主窗口接住，切到导入页导入（别页里自己导）。
+    connect(m_preview, &PageShared::CompareViewer::fileDropped, this,
+            [this](const QStringList &paths) { emit importFileRequested(paths); });
 
     // 界面重设计：中间大画面打点 + 底部时间轴，右边卡片放参数。
     // 打点画布是 CompareViewer（单窗口看原片打点；上面视图切到
     // “前景/Alpha/合成”时看跟踪出的 mask，见 onViewChanged）。
-    auto *mainLayout = new QHBoxLayout(this);
-    mainLayout->setContentsMargins(8, 8, 8, 8);
-    mainLayout->setSpacing(8);
+    // 骨架是公用的 makePageShell（中间 + 右边 280px 参数区），别各写一份。
+    PageShared::PageShell shell = PageShared::makePageShell(this);
     auto *centre = new QVBoxLayout();
-    centre->setSpacing(6);
-    centre->addLayout(toolbar);
+    centre->setSpacing(8);
     centre->addWidget(m_preview, 1);
     m_timeline = new PageShared::TimelineBar(this);
+    m_timeline->setPrimaryLabels(tr("▶ 开始跟踪"),
+        tr("用已打的点/框跑全片跟踪，出硬 mask。"),
+        tr("❚❚ 暂停"), tr("暂停跟踪：runner 先停住不动，点“继续”接着跑，不用重头来。"),
+        tr("▶ 继续"), tr("继续跟踪：从暂停的地方接着跑。"),
+        tr("✕ 取消"), tr("取消跟踪：停掉当前任务，导航解开，能切页。"));
+    m_timeline->setPrimaryState(PageShared::TimelineBar::PrimaryIdle);
+    connect(m_timeline, &PageShared::TimelineBar::primaryStartClicked, this,
+            &SelectPage::onTrackClicked);
+    connect(m_timeline, &PageShared::TimelineBar::primaryCancelClicked, this,
+            [this] { if (m_taskBar) { m_taskBar->requestStop(); } });
     centre->addWidget(m_timeline);
     centre->addWidget(m_statusLabel);
+    shell.centre->setLayout(centre);
 
-    auto *right = new QVBoxLayout();
-    right->setSpacing(8);
     QVBoxLayout *modelCard = nullptr;
     auto *modelCardBox = PageShared::makeParamCard(tr("模型"), this, &modelCard);
     modelCard->addLayout(PageShared::labeledRow(tr("模型"), m_modelCombo,
@@ -115,7 +173,7 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     connect(hintButton, &ActionButton::clicked, this,
             [this] { emit openModelManagerRequested(); });
     modelCard->addWidget(m_modelHint);
-    right->addWidget(modelCardBox);
+    shell.rightContent->addWidget(modelCardBox);
 
     QVBoxLayout *pointCard = nullptr;
     auto *pointCardBox = PageShared::makeParamCard(tr("打点 / 框选"), this, &pointCard);
@@ -123,66 +181,51 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                                  tr("打点帧：第几帧有问题就在第几帧补点。改了它预览会切到那帧。")));
     pointCard->addWidget(m_pointsList);
     // 点坐标、框选都拆行：原来一行塞 2 个数字框 + 2 个按钮 / 4 个数字框，
-    // 280 像素卡片根本放不下，截图里后面的框被窗口边裁掉。数字框定宽
-    // 72（像素坐标 4 位数 + 上下箭头够用了）。
-    for (auto *spin : {m_pointX, m_pointY, m_boxX1, m_boxY1, m_boxX2, m_boxY2}) {
-        spin->setFixedWidth(72);
-    }
-    auto *pointRow = new QHBoxLayout();
-    pointRow->addWidget(new QLabel(tr("点坐标 X")));
-    pointRow->addWidget(m_pointX);
-    pointRow->addWidget(new QLabel(tr("Y")));
-    pointRow->addWidget(m_pointY);
-    pointRow->addStretch();
-    pointCard->addLayout(pointRow);
+    // 280 像素卡片根本放不下，截图里后面的框被窗口边裁掉。现在一行
+    // 一格，用公用的 labeledRow（标签 + 数字框），不手写 QHBoxLayout。
+    pointCard->addLayout(PageShared::labeledRow(tr("点坐标 X"), m_pointX,
+                                 tr("点坐标 X：按这个坐标加前景点。")));
+    pointCard->addLayout(PageShared::labeledRow(tr("点坐标 Y"), m_pointY,
+                                 tr("点坐标 Y：按这个坐标加前景点。")));
     auto *pointBtnRow = new QHBoxLayout();
     auto *addPointButton = PageShared::makeButton(nullptr, tr("加前景点"),
                                       tr("按上面坐标加一个前景点。"), true, this);
     pointBtnRow->addWidget(addPointButton);
+    auto *deletePointButton = PageShared::makeButton(nullptr, tr("删选中点"),
+                                      tr("删掉点列表里选中的那一个点（只删一个，不清空）。"), true, this);
+    pointBtnRow->addWidget(deletePointButton);
     auto *clearButton = PageShared::makeButton(nullptr, tr("清空点"),
                                    tr("清空已打的点和框。"), true, this);
     pointBtnRow->addWidget(clearButton);
     pointBtnRow->addStretch();
     pointCard->addLayout(pointBtnRow);
-    auto *boxRow1 = new QHBoxLayout();
-    boxRow1->addWidget(new QLabel(tr("框选 x1")));
-    boxRow1->addWidget(m_boxX1);
-    boxRow1->addWidget(new QLabel(tr("y1")));
-    boxRow1->addWidget(m_boxY1);
-    boxRow1->addStretch();
-    pointCard->addLayout(boxRow1);
-    auto *boxRow2 = new QHBoxLayout();
-    boxRow2->addWidget(new QLabel(tr("x2")));
-    boxRow2->addWidget(m_boxX2);
-    boxRow2->addWidget(new QLabel(tr("y2")));
-    boxRow2->addWidget(m_boxY2);
-    boxRow2->addStretch();
-    pointCard->addLayout(boxRow2);
-    right->addWidget(pointCardBox);
+    pointCard->addLayout(PageShared::labeledRow(tr("框选 x1"), m_boxX1,
+                                 tr("框选左上角 X（原图像素）。图上拖框也能填这里。")));
+    pointCard->addLayout(PageShared::labeledRow(tr("框选 y1"), m_boxY1,
+                                 tr("框选左上角 Y（原图像素）。")));
+    pointCard->addLayout(PageShared::labeledRow(tr("框选 x2"), m_boxX2,
+                                 tr("框选右下角 X（原图像素）。")));
+    pointCard->addLayout(PageShared::labeledRow(tr("框选 y2"), m_boxY2,
+                                 tr("框选右下角 Y（原图像素）。")));
+    shell.rightContent->addWidget(pointCardBox);
 
     QVBoxLayout *paramCard = nullptr;
     auto *paramCardBox = PageShared::makeParamCard(tr("跟踪参数"), this, &paramCard);
-    paramCard->addLayout(PageShared::labeledRow(tr("mask 阈值（×100）"), m_threshold,
-                                 tr("mask 阈值（threshold）：SAM2 logits 大于它才算前景。默认 0.0；mask 太胖调高。范围 -10 到 10。框里填的是阈值×100：0 表示 0.0，50 表示 0.50。")));
+    // 阈值是小数（-10 到 10）：公用滑条行 + 格式回调显示 v/100.0。
+    QLayout *thresholdRow = PageShared::makeSliderRow(
+        tr("mask 阈值"), -1000, 1000, 5, 0, QString(),
+        tr("mask 阈值（threshold）：SAM2 logits 大于它才算前景。默认 0.0；mask 太胖调高。范围 -10 到 10。"),
+        &m_threshold, nullptr,
+        [](int v) { return QString::number(v / 100.0, 'f', 2); });
+    paramCard->addLayout(thresholdRow);
     // 两个复选框各占一行：并排时“多目标不重叠（non_overlap_masks）”
     // 太长，280 像素卡片放不下，截图里只剩“多目”几个字。
     paramCard->addWidget(m_fillHole);
     paramCard->addWidget(m_nonOverlap);
     paramCard->addLayout(PageShared::labeledRow(tr("跟踪方向"), m_directionCombo,
                                  tr("跟踪方向：本版打点帧向前后都传（双向）。方向选择是 Phase 2 的事，先置灰。")));
-    right->addWidget(paramCardBox);
-    right->addStretch();
-
-    auto *rightScroll = new QScrollArea(this);
-    rightScroll->setFrameShape(QFrame::NoFrame);
-    rightScroll->setWidgetResizable(true);
-    rightScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    auto *rightBody = new QWidget(this);
-    rightBody->setLayout(right);
-    rightScroll->setWidget(rightBody);
-    rightScroll->setFixedWidth(280);
-    mainLayout->addLayout(centre, 3);
-    mainLayout->addWidget(rightScroll);
+    shell.rightContent->addWidget(paramCardBox);
+    shell.rightContent->addStretch();
 
     connect(m_frameSpin, QOverload<int>::of(&QSpinBox::valueChanged),
             this, &SelectPage::onFrameChanged);
@@ -190,19 +233,20 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
             &SelectPage::onPointClicked);
     connect(addPointButton, &ActionButton::clicked, this,
             &SelectPage::onAddPointClicked);
+    connect(deletePointButton, &ActionButton::clicked, this,
+            &SelectPage::onDeletePointClicked);
     connect(clearButton, &ActionButton::clicked, this,
             &SelectPage::onClearPointsClicked);
-    connect(m_trackButton, &ActionButton::clicked, this,
-            &SelectPage::onTrackClicked);
-    connect(m_resetButton, &ActionButton::clicked, this,
-            &SelectPage::onResetClicked);
     connect(m_bridge, &MatteboxBridgeClient::requestFinished, this,
             &SelectPage::onBridgeRequestFinished);
     connect(m_preview, &PageShared::CompareViewer::viewChanged, this,
             &SelectPage::onViewChanged);
     connect(m_timeline, &PageShared::TimelineBar::frameChanged, this,
             &SelectPage::onTimelineFrameChanged);
-    auto *shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+R")), this);
+    // 开始跟踪的快捷键走登记表（MatteboxShortcuts::sequence("track")，
+    // 默认 Ctrl+R），不硬编码；“开始跟踪”按钮在时间轴行最右。
+    auto *shortcut = new QShortcut(
+        MatteboxShortcuts::sequence(QStringLiteral("track")), this);
     connect(shortcut, &QShortcut::activated, this, &SelectPage::onTrackClicked);
     loadParams();
     loadPoints();
@@ -213,7 +257,7 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
             this, &SelectPage::saveParams);
     connect(m_pointY, QOverload<int>::of(&QSpinBox::valueChanged),
             this, &SelectPage::saveParams);
-    connect(m_threshold, QOverload<int>::of(&QSpinBox::valueChanged),
+    connect(m_threshold, &QSlider::valueChanged,
             this, &SelectPage::saveParams);
     connect(m_fillHole, &QCheckBox::toggled, this, &SelectPage::saveParams);
     connect(m_nonOverlap, &QCheckBox::toggled, this, &SelectPage::saveParams);
@@ -422,6 +466,55 @@ void SelectPage::onAddPointClicked() {
     onPointClicked(QPoint(m_pointX->value(), m_pointY->value()), true);
 }
 
+void SelectPage::onDeletePointClicked() {
+    // 删选中点：只删列表里选中的那一个。点列表前面是前景点、后面是
+    // 背景点，按行号分到两串里；没选中时状态栏明说，不静默。
+    const int row = m_pointsList->currentRow();
+    if (row < 0) {
+        m_statusLabel->setText(tr("先在点列表里选中一个点再删"));
+        return;
+    }
+    if (row < m_fgPoints.size()) {
+        m_fgPoints.removeAt(row);
+    } else {
+        m_bgPoints.removeAt(row - m_fgPoints.size());
+    }
+    delete m_pointsList->takeItem(row);
+    m_preview->setPoints(m_fgPoints, m_bgPoints);
+    savePoints();
+}
+
+void SelectPage::onExportLogClicked() {
+    PageShared::exportLogFor(QStringLiteral("select"), this, m_statusLabel);
+}
+
+void SelectPage::onToolChanged(const QString &id) {
+    // 竖工具栏切模式：点选 = 原来的打点，框选 = 图上拖框，
+    // 手形 = 平移，放大镜 = 点一下放大一档。
+    if (id == QStringLiteral("point")) {
+        m_preview->setToolMode(PageShared::CompareViewer::ToolSelect);
+    } else if (id == QStringLiteral("marquee")) {
+        m_preview->setToolMode(PageShared::CompareViewer::ToolMarquee);
+    } else if (id == QStringLiteral("hand")) {
+        m_preview->setToolMode(PageShared::CompareViewer::ToolHand);
+    } else if (id == QStringLiteral("zoom")) {
+        m_preview->setToolMode(PageShared::CompareViewer::ToolZoom);
+    }
+}
+
+void SelectPage::onMarqueeSelected(const QRect &rect) {
+    // 图上拖框选完了：把矩形填进框选的 4 个数字框（原图像素），
+    // 再按它跑跟踪；数字框改了也存，下次打开还在。
+    m_boxX1->setValue(rect.left());
+    m_boxY1->setValue(rect.top());
+    m_boxX2->setValue(rect.right());
+    m_boxY2->setValue(rect.bottom());
+    saveParams();
+    m_statusLabel->setText(tr("已框选 (%1, %2) - (%3, %4)，点“开始跟踪”")
+                               .arg(rect.left()).arg(rect.top())
+                               .arg(rect.right()).arg(rect.bottom()));
+}
+
 void SelectPage::onClearPointsClicked() {
     m_fgPoints.clear();
     m_bgPoints.clear();
@@ -559,7 +652,11 @@ void SelectPage::onResetClicked() {
 }
 
 void SelectPage::setBusy(bool busy) {
-    m_trackButton->setEnabled(!busy);
+    // 开始跟踪在时间轴行最右（绿色主按钮），跑起来禁用它；停止是它
+    // 旁边的“取消”，走 MatteTaskBar 的停止协议。
+    m_timeline->setPrimaryEnabled(!busy);
+    m_timeline->setPrimaryState(busy ? PageShared::TimelineBar::PrimaryRunning
+                                     : PageShared::TimelineBar::PrimaryIdle);
     m_statusLabel->setText(busy ? tr("正在跟踪全片…") : tr("就绪"));
 }
 
@@ -578,13 +675,11 @@ void SelectPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
             const QJsonArray models = payload.value(QStringLiteral("models")).toArray();
             const QString saved = PageShared::settingsValue("mattebox/sam/model",
                                                 "sam2.1_hiera_base_plus").toString();
-            // CC 2026-12-10 确认：下拉只列已下载的模型。一个都没装时
-            // 显示提示行（不是模型条目），“开始跟踪”也禁用，别让用户
-            // 选个“（未下载）”的条目再报错。
-            const int installedCount = PageShared::fillInstalledModels(
-                m_modelCombo, models, QStringLiteral("sam2"), saved);
-            m_modelHint->setVisible(installedCount == 0);
-            m_trackButton->setEnabled(installedCount > 0);
+            // 公用模型下拉：只列已下载的；一个都没装时显示提示行，
+            // “开始跟踪”也禁用（时间轴主按钮）。
+            const int installedCount = PageShared::applyInstalledModels(
+                m_modelCombo, models, QStringLiteral("sam2"), saved, m_modelHint);
+            m_timeline->setPrimaryEnabled(installedCount > 0);
         }
         return;
     }

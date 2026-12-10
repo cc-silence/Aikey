@@ -1,6 +1,12 @@
 // 精修页实现：ViTMatte 修 alpha。
 
 #include "mattebox_page_refine.h"
+#include "mattebox_page_utils.h"
+#include "mattebox_param_card.h"
+#include "mattebox_model_select.h"
+#include "mattebox_page_shell.h"
+#include "mattebox_task_bar.h"
+#include "mattebox_tool_bar.h"
 
 #include "../../runtime/mattebox_bridge_client.h"
 #include "../../runtime/mattebox_error_log.h"
@@ -9,13 +15,14 @@
 #include "../controls/task_progress.h"
 #include "../controls/number_input.h"
 #include "../controls/option_select.h"
+#include "../controls/scale_slider.h"
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QLabel>
-#include <QScrollArea>
+#include <QPainter>
 #include <QShowEvent>
 #include <QtMath>
 #include <QVBoxLayout>
@@ -24,61 +31,30 @@
 RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                        QWidget *parent)
     : QWidget(parent), m_bridge(bridge), m_project(project) {
-    // 控件先建好，布局在文件后面（mainLayout 那块）再排。
+    // 控件先建好，布局在文件后面（makePageShell 那块）再排。
     m_frameSpin = new NumberInput(this);
     m_frameSpin->setRange(0, 1000000);
     m_frameSpin->setToolTip(tr("关键帧：第几帧有问题就修第几帧，不要全片跑。"));
     m_modelCombo = new OptionSelect(this);
     m_modelCombo->setToolTip(tr("模型：默认 ViTMatte 大版，头发丝更细。"));
-    // 第 4 轮：模板没有小数 NumberInput，阈值用 NumberInput ×100：
-    // 框里填的是阈值×100（50 表示 0.50），存取 / 发给桥时 /100 换算
-    // （选 NumberInput 不选 TextInput + 数字校验的理由同粗选页）。
-    m_threshold = new NumberInput(this);
-    m_threshold->setRange(0, 100);
-    m_threshold->setSingleStep(5);
-    m_threshold->setToolTip(tr("切分阈值（threshold）：粗 mask 在哪切开。默认 0.5；粗 mask 太胖调高。范围 0-1。框里填的是阈值×100：50 表示 0.50。"));
-    m_coreErode = new NumberInput(this);
-    m_coreErode->setRange(0, 64);
-    m_coreErode->setToolTip(tr("核心腐蚀（core_erode）：白区往里缩的像素。默认 10；头发在粗 mask 里面就调大。范围 0-64。"));
-    m_outerDilate = new NumberInput(this);
-    m_outerDilate->setRange(0, 64);
-    m_outerDilate->setToolTip(tr("外扩（outer_dilate）：灰带往外扩的像素。默认 10；头发松调到 32。范围 0-64。"));
+    // 连续值全部用公用滑条行（makeSliderRow），在下面各卡里建：
+    // 阈值（0-100，显示 v/100.0）、核心腐蚀/外扩（0-64px）、
+    // 去溢色强度（0-100）、羽化/模糊（0-5px）、收缩/扩张（-5 到 +5px）。
+    // 不再用 NumberInput 各写一行（阈值 ×100 那套换算两页各写一份是重复代码）。
     m_despill = new CheckBox(tr("去溢色"), this);  // 第 4 轮：同上，英文名 despill 放悬浮提示里，行才塞得下。
     m_despill->setToolTip(tr("去溢色（despill）：绿边/蓝边明显才开。默认关。"));
-    m_despillStrength = new NumberInput(this);
-    m_despillStrength->setRange(0, 100);
-    m_despillStrength->setToolTip(tr("去溢色强度：0-100，默认 50。"));
-    m_feather = new NumberInput(this);
-    m_feather->setRange(0, 5);
-    m_feather->setToolTip(tr("羽化：边缘柔和几个像素。默认 0。范围 0-5。"));
-    m_blurRadius = new NumberInput(this);
-    m_blurRadius->setRange(0, 5);
-    m_blurRadius->setToolTip(tr("模糊半径：边缘模糊几个像素。默认 0。范围 0-5。"));
-    m_shrinkExpand = new NumberInput(this);
-    m_shrinkExpand->setRange(-5, 5);
-    m_shrinkExpand->setToolTip(tr("收缩/扩张：负数往里缩，正数往外扩。默认 0。范围 -5 到 +5。"));
 
     // 状态 label 要先建：任务栏（停止 + 导出日志）要往它上面写字。
     m_statusLabel = new QLabel(tr("就绪：只修有问题的关键帧"), this);
-    auto *toolbar = new QHBoxLayout();
-    m_refineButton = PageShared::makeButton(nullptr, tr("对这帧精修"),
-                                 tr("用 ViTMatte 精修选中的关键帧。"), true, this);
-    m_undoButton = PageShared::makeButton(nullptr, tr("撤销"),
-                               tr("把这帧的 alpha 还原成精修之前。"), false, this);
-    m_resetButton = PageShared::makeButton(nullptr, tr("重置这帧"),
-                                tr("恢复默认参数，删除这帧的精修结果。"), true, this);
-    // B1：以前没有“应用到导出”——精修出的 alpha 只在 refined/ 里，
-    // 导出页读的是抠像出的 alpha，精修白做还不提示。
-    m_applyButton = PageShared::makeButton(nullptr, tr("应用到导出"),
-                                tr("把已精修的帧合并进导出用的 alpha 序列：精修过的帧用精修版，没修过的仍用原版。"),
-                                true, this);
-    toolbar->addWidget(m_refineButton);
-    toolbar->addWidget(m_undoButton);
-    toolbar->addWidget(m_resetButton);
-    toolbar->addWidget(m_applyButton);
-    toolbar->addWidget(new MatteTaskBar(m_bridge, QStringLiteral("refine"),
-                                        m_statusLabel, this));
-    toolbar->addStretch();
+    // 第 3 轮：左上那行横向工具栏（对这帧精修 / 撤销 / 重置 / 应用到导出 /
+    // 停止 / 导出日志）整个拿掉，抠像页 v5 也是这么做的。开始按钮在
+    // 时间轴行最右（绿色“▶ 对这帧精修”），停止是它旁边的“取消”，
+    // 导出日志在查看器顶栏最右；MatteTaskBar 只留逻辑（不占布局、
+    // 不显示），“取消”调它的 requestStop() 走同一条停止协议。
+    // 撤销 / 重置 / 应用到导出在竖工具栏里。
+    m_taskBar = new MatteTaskBar(m_bridge, QStringLiteral("refine"),
+                                 m_statusLabel, this);
+    m_taskBar->setVisible(false);
 
     // B-L3：精修进度条。ViTMatte runner 只发开始/结束两个进度点
     // （0% 和 100%），中间是不定进度，别干等。
@@ -86,21 +62,91 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_progress->setProgress(0, 100);
 
     // 界面重设计：中间大画面（默认 A/B 擦除，A 原片、B alpha）+ 底部时间轴，右边卡片。
-    auto *mainLayout = new QHBoxLayout(this);
-    mainLayout->setContentsMargins(8, 8, 8, 8);
-    mainLayout->setSpacing(8);
+    // 骨架是公用的 makePageShell（中间 + 右边 280px 参数区），别各写一份。
+    PageShared::PageShell shell = PageShared::makePageShell(this);
     auto *centre = new QVBoxLayout();
-    centre->setSpacing(6);
-    centre->addLayout(toolbar);
+    centre->setSpacing(8);
     m_viewer = new PageShared::CompareViewer(this);
+    // 竖工具栏（参考图：紧贴查看器右侧）：边缘画笔 / trimap / 橡皮
+    // 画进遮罩（精修时叠到 trimap 上），手形 / 放大镜是查看工具；
+    // 取色笔 / 细节修复本版未接通，置灰 + 写清原因，不做假按钮。
+    // 对这帧精修 / 撤销 / 重置这帧 / 应用到导出是一次性动作。
+    m_viewer->setTools({
+        {QStringLiteral("brush"), QStringLiteral("brush"),
+         tr("边缘画笔"), tr("在边缘上画：画过的地方算一定前景，精修时优先按画的算。"),
+         QStringLiteral("B"), true, true},
+        {QStringLiteral("trimap"), QStringLiteral("trimap"),
+         tr("trimap"), tr("在边缘上画未知带（灰）：只让 ViTMatte 重算画过的那条带。"),
+         QString(), true, true},
+        {QStringLiteral("eraser"), QStringLiteral("eraser"),
+         tr("橡皮"), tr("擦掉画过的笔画，恢复成没画过。"),
+         QStringLiteral("E"), true, true},
+        {QStringLiteral("eyedropper"), QStringLiteral("eyedropper"),
+         tr("取色笔"), tr("取色后自动定去溢色颜色是 Phase 2，本版未接通。"),
+         QStringLiteral("I"), false, true},
+        {QStringLiteral("hand"), QStringLiteral("hand"),
+         tr("手形"), tr("拖动平移画面（只在固定缩放时有效）。"),
+         QString(), true, true},
+        {QStringLiteral("zoom"), QStringLiteral("zoom"),
+         tr("放大镜"), tr("左键放大一档，右键缩小一档。"),
+         QString(), true, true},
+        {QStringLiteral("heal"), QStringLiteral("heal"),
+         tr("细节修复"), tr("细节修复（破洞/缺块补画）是 Phase 2，本版未接通。"),
+         QStringLiteral("J"), false, true},
+        {QStringLiteral("refine"), QStringLiteral("play"),
+         tr("对这帧精修"), tr("用 ViTMatte 精修选中的关键帧。"),
+         QString(), true, false},
+        {QStringLiteral("undo"), QStringLiteral("back"),
+         tr("撤销"), tr("把这帧的 alpha 还原成精修之前。"),
+         QStringLiteral("Ctrl+Z"), true, false},
+        {QStringLiteral("reset"), QStringLiteral("refresh"),
+         tr("重置这帧"), tr("恢复默认参数，删除这帧的精修结果。"),
+         QString(), true, false},
+        {QStringLiteral("apply"), QStringLiteral("export"),
+         tr("应用到导出"), tr("把已精修的帧合并进导出用的 alpha 序列：精修过的帧用精修版，没修过的仍用原版。"),
+         QString(), true, false},
+    });
+    connect(m_viewer, &PageShared::CompareViewer::toolActivated, this,
+            [this](const QString &id) {
+                if (id == QStringLiteral("refine")) {
+                    onRefineClicked();
+                } else if (id == QStringLiteral("undo")) {
+                    onUndoClicked();
+                } else if (id == QStringLiteral("reset")) {
+                    onResetClicked();
+                } else if (id == QStringLiteral("apply")) {
+                    onApplyRefinedClicked();
+                }
+            });
+    connect(m_viewer, &PageShared::CompareViewer::currentToolChanged, this,
+            &RefinePage::onToolChanged);
+    connect(m_viewer, &PageShared::CompareViewer::trimapChanged, this,
+            &RefinePage::onTrimapChanged);
+    connect(m_viewer, &PageShared::CompareViewer::eyedropperPicked, this,
+            &RefinePage::onEyedropperPicked);
+    m_viewer->setPreviewSwitchVisible(true);  // 预览切换：原片 / 前景 / Alpha / 合成
+    m_viewer->setExportLogVisible(true);      // 导出日志在顶栏最右
+    connect(m_viewer, &PageShared::CompareViewer::exportLogClicked, this,
+            &RefinePage::onExportLogClicked);
+    connect(m_viewer, &PageShared::CompareViewer::fileDropped, this,
+            [this](const QStringList &paths) { emit importFileRequested(paths); });
     centre->addWidget(m_viewer, 1);
     m_timeline = new PageShared::TimelineBar(this);
+    m_timeline->setPrimaryLabels(tr("▶ 对这帧精修"),
+        tr("用 ViTMatte 精修选中的关键帧。"),
+        tr("❚❚ 暂停"), tr("暂停精修：runner 先停住不动，点“继续”接着跑，不用重头来。"),
+        tr("▶ 继续"), tr("继续精修：从暂停的地方接着跑。"),
+        tr("✕ 取消"), tr("取消精修：停掉当前任务，导航解开，能切页。"));
+    m_timeline->setPrimaryState(PageShared::TimelineBar::PrimaryIdle);
+    connect(m_timeline, &PageShared::TimelineBar::primaryStartClicked, this,
+            &RefinePage::onRefineClicked);
+    connect(m_timeline, &PageShared::TimelineBar::primaryCancelClicked, this,
+            [this] { if (m_taskBar) { m_taskBar->requestStop(); } });
     centre->addWidget(m_timeline);
     centre->addWidget(m_progress);
     centre->addWidget(m_statusLabel);
+    shell.centre->setLayout(centre);
 
-    auto *right = new QVBoxLayout();
-    right->setSpacing(8);
     QVBoxLayout *modelCard = nullptr;
     auto *modelCardBox = PageShared::makeParamCard(tr("模型"), this, &modelCard);
     modelCard->addLayout(PageShared::labeledRow(tr("模型"), m_modelCombo,
@@ -110,13 +156,13 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     connect(hintButton, &ActionButton::clicked, this,
             [this] { emit openModelManagerRequested(); });
     modelCard->addWidget(m_modelHint);
-    right->addWidget(modelCardBox);
+    shell.rightContent->addWidget(modelCardBox);
 
     QVBoxLayout *frameCard = nullptr;
     auto *frameCardBox = PageShared::makeParamCard(tr("关键帧"), this, &frameCard);
     frameCard->addLayout(PageShared::labeledRow(tr("关键帧"), m_frameSpin,
                                   tr("关键帧：第几帧有问题就修第几帧，不要全片跑。")));
-    right->addWidget(frameCardBox);
+    shell.rightContent->addWidget(frameCardBox);
 
     QVBoxLayout *trimapCard = nullptr;
     auto *trimapCardBox = PageShared::makeParamCard(tr("三分图（trimap）"), this, &trimapCard);
@@ -124,44 +170,67 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     // ×100）”“核心腐蚀（core_erode）”，280px 的卡里标签加数字框
     // 塞不下，数字框被顶到卡外看不见。英文参数名都在下面每行的
     // 悬浮提示里（和模型下拉同一个做法），信息没丢。
-    trimapCard->addLayout(PageShared::labeledRow(tr("切分阈值（×100）"), m_threshold,
-                                  tr("切分阈值（threshold）：粗 mask 在哪切开。默认 0.5；粗 mask 太胖调高。范围 0-1。")));
-    trimapCard->addLayout(PageShared::labeledRow(tr("核心腐蚀"), m_coreErode,
-                                  tr("核心腐蚀（core_erode）：白区往里缩的像素。默认 10；头发在粗 mask 里面就调大。范围 0-64。")));
-    trimapCard->addLayout(PageShared::labeledRow(tr("外扩"), m_outerDilate,
-                                  tr("外扩（outer_dilate）：灰带往外扩的像素。默认 10；头发松调到 32。范围 0-64。")));
-    right->addWidget(trimapCardBox);
+    // 现在是滑条行：上面一行是标签 + 当前值，下面是细滑条，
+    // 没有最小/最大值小字（v5 样子）。
+    auto thresholdRow = PageShared::makeSliderRow(
+        tr("切分阈值"), 0, 100, 5, 50, QString(),
+        tr("切分阈值（threshold）：粗 mask 在哪切开。默认 0.5；粗 mask 太胖调高。范围 0-1。"),
+        &m_threshold, nullptr,
+        [](int v) { return QString::number(v / 100.0, 'f', 2); });
+    trimapCard->addLayout(thresholdRow);
+    auto coreErodeRow = PageShared::makeSliderRow(
+        tr("核心腐蚀"), 0, 64, 1, 10, tr("px"),
+        tr("核心腐蚀（core_erode）：白区往里缩的像素。默认 10；头发在粗 mask 里面就调大。范围 0-64。"),
+        &m_coreErode);
+    trimapCard->addLayout(coreErodeRow);
+    auto outerDilateRow = PageShared::makeSliderRow(
+        tr("外扩"), 0, 64, 1, 10, tr("px"),
+        tr("外扩（outer_dilate）：灰带往外扩的像素。默认 10；头发松调到 32。范围 0-64。"),
+        &m_outerDilate);
+    trimapCard->addLayout(outerDilateRow);
+    // 画笔粗细：边缘画笔 / trimap / 橡皮共用一支笔，粗细在这里调。
+    auto brushRow = PageShared::makeSliderRow(
+        tr("画笔粗细"), 1, 100, 1, 24, tr("px"),
+        tr("画笔粗细：边缘画笔 / trimap / 橡皮的笔头半径（原图像素）。默认 24。"),
+        &m_brushSlider);
+    trimapCard->addLayout(brushRow);
+    if (m_brushSlider) {
+        connect(m_brushSlider, &QSlider::valueChanged, this, [this](int value) {
+            m_viewer->setBrushRadius(value);
+            PageShared::setSettingsValue("mattebox/refine/brush_radius", value);
+        });
+    }
+    shell.rightContent->addWidget(trimapCardBox);
 
     QVBoxLayout *despillCard = nullptr;
     auto *despillCardBox = PageShared::makeParamCard(tr("去溢色"), this, &despillCard);
-    auto *despillRow = new QHBoxLayout();
-    despillRow->addWidget(m_despill);
-    despillRow->addWidget(m_despillStrength);
-    despillRow->addStretch();
-    despillCard->addLayout(despillRow);
-    right->addWidget(despillCardBox);
+    despillCard->addWidget(m_despill);
+    auto despillStrengthRow = PageShared::makeSliderRow(
+        tr("去溢色强度"), 0, 100, 5, 50, QString(),
+        tr("去溢色强度：0-100，默认 50。"),
+        &m_despillStrength);
+    despillCard->addLayout(despillStrengthRow);
+    shell.rightContent->addWidget(despillCardBox);
 
     QVBoxLayout *edgeCard = nullptr;
     auto *edgeCardBox = PageShared::makeParamCard(tr("边缘"), this, &edgeCard);
-    edgeCard->addLayout(PageShared::labeledRow(tr("羽化（px）"), m_feather,
-                                  tr("羽化：边缘柔和几个像素。默认 0。范围 0-5。")));
-    edgeCard->addLayout(PageShared::labeledRow(tr("模糊半径（px）"), m_blurRadius,
-                                  tr("模糊半径：边缘模糊几个像素。默认 0。范围 0-5。")));
-    edgeCard->addLayout(PageShared::labeledRow(tr("收缩/扩张（px）"), m_shrinkExpand,
-                                  tr("收缩/扩张：负数往里缩，正数往外扩。默认 0。范围 -5 到 +5。")));
-    right->addWidget(edgeCardBox);
-    right->addStretch();
-
-    auto *rightScroll = new QScrollArea(this);
-    rightScroll->setFrameShape(QFrame::NoFrame);
-    rightScroll->setWidgetResizable(true);
-    rightScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    auto *rightBody = new QWidget(this);
-    rightBody->setLayout(right);
-    rightScroll->setWidget(rightBody);
-    rightScroll->setFixedWidth(280);
-    mainLayout->addLayout(centre, 3);
-    mainLayout->addWidget(rightScroll);
+    auto featherRow = PageShared::makeSliderRow(
+        tr("羽化"), 0, 5, 1, 0, tr("px"),
+        tr("羽化：边缘柔和几个像素。默认 0。范围 0-5。"),
+        &m_feather);
+    edgeCard->addLayout(featherRow);
+    auto blurRow = PageShared::makeSliderRow(
+        tr("模糊半径"), 0, 5, 1, 0, tr("px"),
+        tr("模糊半径：边缘模糊几个像素。默认 0。范围 0-5。"),
+        &m_blurRadius);
+    edgeCard->addLayout(blurRow);
+    auto shrinkRow = PageShared::makeSliderRow(
+        tr("收缩/扩张"), -5, 5, 1, 0, tr("px"),
+        tr("收缩/扩张：负数往里缩，正数往外扩。默认 0。范围 -5 到 +5。"),
+        &m_shrinkExpand);
+    edgeCard->addLayout(shrinkRow);
+    shell.rightContent->addWidget(edgeCardBox);
+    shell.rightContent->addStretch();
 
     connect(m_bridge, &MatteboxBridgeClient::bridgeEvent, this,
             &RefinePage::onBridgeEvent);
@@ -169,33 +238,76 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
             &RefinePage::onViewChanged);
     connect(m_timeline, &PageShared::TimelineBar::frameChanged, this,
             &RefinePage::onTimelineFrameChanged);
-    connect(m_refineButton, &ActionButton::clicked, this, &RefinePage::onRefineClicked);
-    connect(m_undoButton, &ActionButton::clicked, this, &RefinePage::onUndoClicked);
-    connect(m_resetButton, &ActionButton::clicked, this, &RefinePage::onResetClicked);
-    connect(m_applyButton, &ActionButton::clicked, this, &RefinePage::onApplyRefinedClicked);
     connect(m_bridge, &MatteboxBridgeClient::requestFinished, this,
             &RefinePage::onBridgeRequestFinished);
     loadParams();
     // 参数改了就存：页面切换会销毁本页。
-    connect(m_threshold, QOverload<int>::of(&QSpinBox::valueChanged),
-            this, &RefinePage::saveParams);
-    for (NumberInput *spin : {m_frameSpin, m_coreErode, m_outerDilate,
-                           m_despillStrength, m_feather, m_blurRadius,
-                           m_shrinkExpand}) {
-        connect(spin, QOverload<int>::of(&QSpinBox::valueChanged),
-                this, &RefinePage::saveParams);
+    // 滑条是 ScaleSlider（QSlider 的子类），信号是 QSlider::valueChanged；
+    // 关键帧还是 NumberInput，走 QSpinBox::valueChanged。
+    for (ScaleSlider *slider : {m_threshold, m_coreErode, m_outerDilate,
+                                m_despillStrength, m_feather, m_blurRadius,
+                                m_shrinkExpand}) {
+        connect(slider, &QSlider::valueChanged, this, &RefinePage::saveParams);
     }
+    connect(m_frameSpin, QOverload<int>::of(&QSpinBox::valueChanged),
+            this, &RefinePage::saveParams);
     connect(m_despill, &QCheckBox::toggled, this, &RefinePage::saveParams);
     connect(m_modelCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &RefinePage::saveParams);
     // 切页回来重建页面时，撤销按钮按共享 project 里的备份恢复：
     // 备份路径记在 project 里就是为了不断这个。
-    m_undoButton->setEnabled(!m_project->undoAlphaPath.isEmpty() &&
-                             QFile::exists(m_project->undoAlphaPath));
+    m_viewer->setToolEnabled(QStringLiteral("undo"),
+                             !m_project->undoAlphaPath.isEmpty() &&
+                                 QFile::exists(m_project->undoAlphaPath));
     m_timeline->setFrames(m_project->frames, m_project->frameDir, m_project->fps);
     m_timeline->setFrame(m_frameSpin->value());
     updateViewerForFrame();
     refreshModels();
+}
+
+void RefinePage::onToolChanged(const QString &id) {
+    // 竖工具栏切模式：边缘画笔 / trimap / 橡皮画进遮罩，手形 / 放大镜
+    // 是查看工具。取色笔 / 细节修复本版未接通，工具栏里是置灰的，
+    // 点不到这里；万一点到了也只提示，不装样子。
+    if (id == QStringLiteral("brush")) {
+        m_viewer->setToolMode(PageShared::CompareViewer::ToolBrush);
+    } else if (id == QStringLiteral("trimap")) {
+        m_viewer->setToolMode(PageShared::CompareViewer::ToolTrimap);
+    } else if (id == QStringLiteral("eraser")) {
+        m_viewer->setToolMode(PageShared::CompareViewer::ToolEraser);
+    } else if (id == QStringLiteral("hand")) {
+        m_viewer->setToolMode(PageShared::CompareViewer::ToolHand);
+    } else if (id == QStringLiteral("zoom")) {
+        m_viewer->setToolMode(PageShared::CompareViewer::ToolZoom);
+    } else if (id == QStringLiteral("eyedropper") || id == QStringLiteral("heal")) {
+        m_statusLabel->setText(tr("这个工具是 Phase 2，本版还没接通。"));
+    }
+}
+
+void RefinePage::onTrimapChanged() {
+    // 画笔一笔松开：把遮罩存盘（trimap_overlay_%04d.png），精修时
+    // runner 叠到 trimap 上；切到这帧时 updateViewerForFrame 会读回来。
+    if (m_project->outDir.isEmpty()) {
+        return;
+    }
+    const QString path = PageShared::trimapOverlayPath(m_project->outDir,
+                                                       m_frameSpin->value());
+    if (!PageShared::saveTrimapOverlay(m_viewer->trimapOverlay(), path)) {
+        m_statusLabel->setText(tr("遮罩存不下来：%1").arg(path));
+    }
+}
+
+void RefinePage::onEyedropperPicked(const QColor &color, const QPoint &pos) {
+    // 取色笔本版未接通（去溢色只认强度，不认颜色）：只把取到的颜色
+    // 显示在状态栏，不发去溢色参数，不装样子。
+    m_statusLabel->setText(tr("取到的颜色：R%1 G%2 B%3（位置 %4, %5），"
+                              "本版去溢色只认强度，颜色还没用上。")
+                               .arg(color.red()).arg(color.green())
+                               .arg(color.blue()).arg(pos.x()).arg(pos.y()));
+}
+
+void RefinePage::onExportLogClicked() {
+    PageShared::exportLogFor(QStringLiteral("refine"), this, m_statusLabel);
 }
 
 void RefinePage::onViewChanged(int index) {
@@ -225,9 +337,18 @@ void RefinePage::updateViewerForFrame() {
         source = QPixmap(m_project->firstFramePath);
     }
     if (!source.isNull()) {
-        m_viewer->setSourceImage(source.scaled(960, 540, Qt::KeepAspectRatio,
-                                               Qt::SmoothTransformation));
+        // 不再预缩到 960x540：查看器自己按窗口等比缩放，预缩会让
+        // 画笔坐标和原图像素对不上（画布按原图尺寸换算）。
+        m_viewer->setSourceImage(source);
         m_viewer->setImageSize(source.size());
+    }
+    // 画过的遮罩（trimap_overlay_%04d.png）：切到这帧时读回来显示，
+    // 画笔接着画；没画过就是空图，不显示。
+    if (!m_project->outDir.isEmpty()) {
+        const QString overlayPath = PageShared::trimapOverlayPath(
+            m_project->outDir, frame);
+        const QImage overlay = PageShared::loadTrimapOverlay(overlayPath);
+        m_viewer->setTrimapOverlay(overlay);
     }
     // B：那帧的 alpha。精修版（refined/alpha_XXXX.png）优先，没有就用
     // 抠像出的 alpha；都没有时 B 留空，查看器显示“还没有结果”。
@@ -258,7 +379,21 @@ void RefinePage::updateViewerForFrame() {
     } else if (view == 2) {
         m_viewer->setResultImage(alpha, tr("Alpha"));
     } else {
-        m_viewer->setResultImage(patternPixmap(m_project->fgPattern), tr("合成"));
+        // 合成：前景贴回原片上，真合成一张图。以前这里和“前景”分支
+        // 一模一样（同一张前景图换了个角标），是假图。
+        QPixmap fg = patternPixmap(m_project->fgPattern);
+        if (!fg.isNull() && !source.isNull()) {
+            QPixmap composite(source.size());
+            composite.fill(Qt::transparent);
+            QPainter painter(&composite);
+            painter.drawPixmap(0, 0, source);
+            painter.drawPixmap(0, 0, fg.scaled(source.size(), Qt::IgnoreAspectRatio,
+                                               Qt::SmoothTransformation));
+            painter.end();
+            m_viewer->setResultImage(composite, tr("合成"));
+        } else {
+            m_viewer->setResultImage(fg, tr("合成"));
+        }
     }
 }
 
@@ -272,6 +407,10 @@ void RefinePage::loadParams() {
     m_feather->setValue(PageShared::settingsValue("mattebox/refine/feather", 0).toInt());
     m_blurRadius->setValue(PageShared::settingsValue("mattebox/refine/blur_radius", 0).toInt());
     m_shrinkExpand->setValue(PageShared::settingsValue("mattebox/refine/shrink_expand", 0).toInt());
+    if (m_brushSlider) {
+        m_brushSlider->setValue(
+            PageShared::settingsValue("mattebox/refine/brush_radius", 24).toInt());
+    }
 }
 
 void RefinePage::saveParams() {
@@ -401,6 +540,14 @@ void RefinePage::onRefineClicked() {
     params[QStringLiteral("feather")] = m_feather->value();
     params[QStringLiteral("blur_radius")] = m_blurRadius->value();
     params[QStringLiteral("shrink_expand")] = m_shrinkExpand->value();
+    // 画笔画过的遮罩：有就发给 runner，叠到 trimap 上；没画过就不发。
+    if (!m_project->outDir.isEmpty()) {
+        const QString overlayPath = PageShared::trimapOverlayPath(
+            m_project->outDir, frame);
+        if (QFile::exists(overlayPath)) {
+            params[QStringLiteral("trimap_overlay")] = overlayPath;
+        }
+    }
     m_pendingAction = QStringLiteral("refine");
     m_pendingRequest = m_bridge->sendRequest(QStringLiteral("vitmatteRefine"), params,
                                              600000);
@@ -437,7 +584,7 @@ void RefinePage::onUndoClicked() {
         m_statusLabel->setText(tr("撤销失败：还原文件时出错"));
         return;
     }
-    m_undoButton->setEnabled(false);
+    m_viewer->setToolEnabled(QStringLiteral("undo"), false);
     m_statusLabel->setText(tr("已撤销这帧的精修"));
 }
 
@@ -466,7 +613,7 @@ void RefinePage::onResetClicked() {
             m_project->undoAlphaPath.clear();
         }
     }
-    m_undoButton->setEnabled(false);
+    m_viewer->setToolEnabled(QStringLiteral("undo"), false);
     m_threshold->setValue(50);  // ×100：50 表示 0.50
     m_coreErode->setValue(10);
     m_outerDilate->setValue(10);
@@ -512,13 +659,17 @@ void RefinePage::onApplyRefinedClicked() {
 }
 
 void RefinePage::setBusy(bool busy) {
-    m_refineButton->setEnabled(!busy);
-    // B-M7：任务进行中撤销/重置/应用到导出也禁用，别让它们和跑着的
-    // 任务抢同一个 alpha 文件。
-    m_undoButton->setEnabled(!busy && !m_project->undoAlphaPath.isEmpty() &&
-                             QFile::exists(m_project->undoAlphaPath));
-    m_resetButton->setEnabled(!busy);
-    m_applyButton->setEnabled(!busy);
+    // 对这帧精修在时间轴行最右（绿色主按钮），跑起来禁用它；
+    // 撤销/重置/应用到导出在竖工具栏里，一起禁用，别让它们和跑着的
+    // 任务抢同一个 alpha 文件。停止是主按钮旁边的“取消”。
+    m_timeline->setPrimaryEnabled(!busy);
+    m_timeline->setPrimaryState(busy ? PageShared::TimelineBar::PrimaryRunning
+                                     : PageShared::TimelineBar::PrimaryIdle);
+    m_viewer->setToolEnabled(QStringLiteral("undo"),
+                             !busy && !m_project->undoAlphaPath.isEmpty() &&
+                                 QFile::exists(m_project->undoAlphaPath));
+    m_viewer->setToolEnabled(QStringLiteral("reset"), !busy);
+    m_viewer->setToolEnabled(QStringLiteral("apply"), !busy);
     if (busy) {
         // B-L3：开始精修时进度条置不定进度，跑完在 onBridgeRequestFinished 里置 100。
         m_progress->setPendingText(tr("处理中…"));
@@ -565,10 +716,9 @@ void RefinePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
                                                  "vitmatte_base").toString();
             // CC 2026-12-10 确认：下拉只列已下载的模型。一个都没装时
             // 显示提示行（不是模型条目），“对这帧精修”也禁用。
-            const int installedCount = PageShared::fillInstalledModels(
-                m_modelCombo, models, QStringLiteral("vitmatte"), saved);
-            m_modelHint->setVisible(installedCount == 0);
-            m_refineButton->setEnabled(installedCount > 0);
+            const int installedCount = PageShared::applyInstalledModels(
+                m_modelCombo, models, QStringLiteral("vitmatte"), saved, m_modelHint);
+            m_timeline->setPrimaryEnabled(installedCount > 0);
         }
         return;
     }
@@ -624,8 +774,9 @@ void RefinePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
     m_project->lastAlphaPath = payload.value(QStringLiteral("alpha")).toString();
     // 撤销只在精修前备过份时才可用：备份是 onRefineClicked 里拷的旧 alpha，
     // 这里不要再把新 alpha 拷成 .bak（以前就是这么干的，撤销等于没撤）。
-    m_undoButton->setEnabled(!m_project->undoAlphaPath.isEmpty() &&
-                             QFile::exists(m_project->undoAlphaPath));
+    m_viewer->setToolEnabled(QStringLiteral("undo"),
+                             !m_project->undoAlphaPath.isEmpty() &&
+                                 QFile::exists(m_project->undoAlphaPath));
     QString done = tr("精修完成：%1，未知带宽 %2px。\n修完点“应用到导出”，导出才会用精修版。")
                        .arg(m_project->lastAlphaPath)
                        .arg(payload.value(QStringLiteral("trimap_band")).toInt());

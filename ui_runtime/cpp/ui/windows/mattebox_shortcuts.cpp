@@ -5,7 +5,7 @@
 #include <QCoreApplication>
 #include <QObject>
 
-#include "../pages/mattebox_page_shared.h"
+#include "../pages/mattebox_page_utils.h"
 
 #include <QHeaderView>
 #include <QKeySequenceEdit>
@@ -102,6 +102,8 @@ QList<Action> actions() {
          QCoreApplication::translate("MatteboxShortcuts", "MatteBox 没有 Fusion 工具面板")},
         {QStringLiteral("render"), QCoreApplication::translate("MatteboxShortcuts", "渲染（开始抠像）"), QCoreApplication::translate("MatteboxShortcuts", "视图"),
          QStringLiteral("F12"), QString(), true, QString()},
+        {QStringLiteral("track"), QCoreApplication::translate("MatteboxShortcuts", "开始跟踪（粗选页）"), QCoreApplication::translate("MatteboxShortcuts", "视图"),
+         QStringLiteral("Ctrl+R"), QString(), true, QString()},
         {QStringLiteral("add_tool"), QCoreApplication::translate("MatteboxShortcuts", "加工具（MatteBox 自定义）"), QCoreApplication::translate("MatteboxShortcuts", "视图"),
          QStringLiteral("Shift+Space"), QString(), false,
          QCoreApplication::translate("MatteboxShortcuts", "MatteBox 自定义默认，非 Fusion 9 原生；MatteBox 没有工具箱，未接通")},

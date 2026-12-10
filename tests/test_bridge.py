@@ -281,7 +281,9 @@ class TestBridge(unittest.TestCase):
                 ({**base, "prefix": "../escape"}, "EXPORT_BAD_PREFIX"),
                 ({**base, "prefix": "a/b"}, "EXPORT_BAD_PREFIX"),
                 ({**base, "out_dir": ""}, "EXPORT_NO_OUT_DIR"),
-                ({**base, "format": "mp4_preview"}, "EXPORT_UNKNOWN_FORMAT"),
+                ({**base, "format": "mov"}, "EXPORT_UNKNOWN_FORMAT"),
+                # MP4 预览是合法的独立格式（SPEC §2.5）：不再算未知格式，
+                # 见 test_export.py 的 test_mp4_preview_format_accepted。
                 ({**base, "format": "exr_sequence", "exr_bit_depth": "8f"},
                  "PARAM_INVALID"),
             ]

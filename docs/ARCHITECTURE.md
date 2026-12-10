@@ -24,7 +24,11 @@ ui_runtime/              C++ 界面
   cpp/main.cpp           入口：找 Python、起桥、开主窗口
   cpp/ui/windows/        MatteBoxMainWindow（导航 + 页面 + 模型管理）
   cpp/ui/pages/          5 个抠像页，一页两个文件（.h + .cpp），
-                         加共享件 mattebox_page_shared.*
+                         加共享件 mattebox_page_utils / mattebox_param_card /
+                         mattebox_model_select / mattebox_compare_viewer /
+                         mattebox_timeline_bar / mattebox_tool_bar /
+                         mattebox_page_shell（2026-12-10 拆分后，旧的
+                         mattebox_page_shared.* 已删）
   cpp/runtime/           MatteBoxBridgeClient（唯一的桥 owner）
   cpp/ui/controls/       SideNavigation（6 页 + 设置按钮）
 docs/  tests/  dev/
@@ -38,7 +42,8 @@ docs/  tests/  dev/
 workaround，不是修法。桥的回归测试（`tests/test_bridge.py` 里的
 `test_no_bridge_file_over_1000_lines`）钉死了：桥里任何文件超
 1000 行测试就失败；模板上限是 1500 行，这里收得更紧。
-MatteBox 自己的文件现在最大 525 行（精修页），全部在 800 行以内。
+MatteBox 自己的文件现在最大 961 行（查看器 mattebox_compare_viewer.cpp），
+全部在 1000 行以内，模板上限 1500 行。
 
 ### Python 桥（bridge/，NDJSON 协议 + 全部业务状态）
 
@@ -71,15 +76,23 @@ MatteBox 自己的文件现在最大 525 行（精修页），全部在 800 行�
 | 文件 | 行数 | 只干什么事 |
 |---|---|---|
 | `ui/pages/mattebox_pages.h` | 54 | 薄 umbrella：一次性 include 五个页头，旧代码不用改 include |
-| `ui/pages/mattebox_page_shared.h/.cpp` | 131 / 171 | 5 个页共用的：MatteBoxProject、PreviewLabel、PageShared 助手（makeButton / settingsValue / labeledRow / bridgeErrorText / sendWithRetry，只留一份） |
-| `ui/pages/mattebox_page_import.h/.cpp` | 44 / 279 | 导入页：选视频、抽帧 |
-| `ui/pages/mattebox_page_select.h/.cpp` | 64 / 520 | 粗选页：第一帧打点，SAM2 跟踪出 mask |
-| `ui/pages/mattebox_page_matte.h/.cpp` | 59 / 453 | 抠像页：MatAnyone2 出前景 + alpha |
-| `ui/pages/mattebox_page_refine.h/.cpp` | 59 / 528 | 精修页：ViTMatte 修 alpha，去溢色、撤销 |
-| `ui/pages/mattebox_page_export.h/.cpp` | 56 / 399 | 导出页：PNG/EXR 序列、ProRes、MP4 预览 |
+| `ui/pages/mattebox_project.h` | 46 | 工程数据：MatteBoxProject（视频/帧/范围/模型/输出目录），只放数据，不放界面 |
+| `ui/pages/mattebox_page_utils.h/.cpp` | 45 / 135 | 5 个页共用的纯助手：sendWithRetry / makeButton / settingsValue / labeledRow / bridgeErrorText / exportLogFor / trimap 遮罩存取（只留一份） |
+| `ui/pages/mattebox_param_card.h/.cpp` | 53 / 121 | 参数卡片：makeParamCard / makeSliderRow（上面一行标签+数值、下面细滑条）/ makeFullWidthRow / switchRow |
+| `ui/pages/mattebox_model_select.h/.cpp` | 31 / 86 | 模型下拉：fillInstalledModels / makeModelHint / applyInstalledModels（只列已下载的模型） |
+| `ui/pages/mattebox_preview_label.h/.cpp` | 42 / 79 | 旧版预览标签（没有页在用，只留给 dev/tests 的资源预算证据，别删） |
+| `ui/pages/mattebox_compare_viewer.h/.cpp` | 130 / 961 | 大画面查看器：A/B 擦除、预览切换、缩放、竖工具栏挂载点、画布工具模式（点选/画笔/trimap/橡皮/套索/框选/取色/手形/放大镜） |
+| `ui/pages/mattebox_timeline_bar.h/.cpp` | 122 / 535 | Fusion 式时间轴：左标尺+范围，右播放控制，入/出点，时间轴行最右的绿色主按钮（开始/暂停/继续/取消，标签按页配） |
+| `ui/pages/mattebox_tool_bar.h/.cpp` | 62 / 138 | 竖工具栏（公用组件）：窄竖条一列图标，选中蓝高亮；各页只传工具列表（图标+名称+快捷键+操作），组件按列表渲染 |
+| `ui/pages/mattebox_page_shell.h/.cpp` | 36 / 41 | 页面骨架：中间区域 + 右边 280px 参数区，5 个页共用同一套外框 |
+| `ui/pages/mattebox_page_import.h/.cpp` | 84 / 610 | 导入页：选视频、图片序列、序列识别、入/出点、代理模式 |
+| `ui/pages/mattebox_page_select.h/.cpp` | 93 / 706 | 粗选页：第一帧打点，SAM2 跟踪出 mask |
+| `ui/pages/mattebox_page_matte.h/.cpp` | 110 / 822 | 抠像页：MatAnyone2 出前景 + alpha，竖工具栏 8 个工具（画笔默认选中） |
+| `ui/pages/mattebox_page_refine.h/.cpp` | 89 / 790 | 精修页：ViTMatte 修 alpha，去溢色、撤销 |
+| `ui/pages/mattebox_page_export.h/.cpp` | 88 / 595 | 导出页：PNG/EXR 序列、ProRes、MP4 预览，导出只导时间轴入/出点那段 |
 | `ui/pages/mattebox_task_bar.h/.cpp` | 46 / 120 | 每页工具栏：停止 + 导出日志两个按钮 |
-| `ui/windows/mattebox_main_window.h/.cpp` | 55 / 362 | 主窗口壳：导航、建页、持有桥、锁导航（第 27 轮模型管理已拆出） |
-| `ui/windows/mattebox_model_manager.h/.cpp` | 12 / 261 | 模型管理窗口：列表、下载、进度、停止下载、导出日志 |
+| `ui/windows/mattebox_main_window.h/.cpp` | 60 / 519 | 主窗口壳：导航、建页、持有桥、锁导航（第 27 轮模型管理已拆出） |
+| `ui/windows/mattebox_model_manager.h/.cpp` | 12 / 468 | 模型管理窗口：列表、大小列、下载、进度、停止下载、重开恢复进行中的下载、导出日志 |
 | `runtime/mattebox_bridge_client.h/.cpp` | 139 / 383 | 桥的唯一 owner：起桥进程、发请求、接回包/事件、超时、重启（一次崩溃一次，活过 10 秒计数归零） |
 | `runtime/mattebox_error_log.h/.cpp` | 53 / 208 | 界面侧错误日志读写（桥侧对应 bridge/error_log.py） |
 | `ui/controls/side_navigation.cpp` | 306 | MatteBox 这份拷贝的导航：缺模块置灰（改的是这份拷贝，不动上游模板，Win_box 不受影响） |

@@ -1,6 +1,12 @@
 // 导入页实现：选视频、抽帧。
 
 #include "mattebox_page_import.h"
+#include "mattebox_page_utils.h"
+#include "mattebox_param_card.h"
+#include "mattebox_page_shell.h"
+#include "mattebox_task_bar.h"
+#include "mattebox_tool_bar.h"
+#include <QJsonArray>
 
 #include "../../runtime/mattebox_bridge_client.h"
 #include "../../runtime/mattebox_error_log.h"
@@ -8,6 +14,8 @@
 #include "../controls/action_button.h"
 #include "../controls/number_input.h"
 #include "../controls/option_select.h"
+#include "../windows/mattebox_shortcuts.h"
+#include <QDesktopServices>
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -19,7 +27,7 @@
 #include <QKeySequence>
 #include <QMimeData>
 #include <QList>
-#include <QScrollArea>
+#include <QRegularExpression>
 #include <QShortcut>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -29,31 +37,62 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                        QWidget *parent)
     : QWidget(parent), m_bridge(bridge), m_project(project) {
     setAcceptDrops(true);
-    // 控件先建好，布局在文件后面（mainLayout 那块）再排。
     // 状态 label 要先建：任务栏（停止 + 导出日志）要往它上面写字。
     m_statusLabel = new QLabel(tr("就绪"), this);
-    auto *toolbar = new QHBoxLayout();
-    m_chooseButton = PageShared::makeButton(
-        nullptr, tr("选择视频（Ctrl+O）"),
-        tr("打开文件对话框选 MP4 / MOV / AVI。也可以直接把视频拖进来。"),
-        true, this);
-    toolbar->addWidget(m_chooseButton);
-    // 第 3 轮：图片序列导入——选一个放着 PNG/JPG 帧的文件夹，
-    // 按文件名排序当素材，时间轴按帧数走。
-    m_sequenceButton = PageShared::makeButton(
-        nullptr, tr("导入图片序列"),
-        tr("选一个图片序列文件夹（PNG / JPG / EXR 帧，按文件名排序）。"
-           "也可以直接把文件夹拖进来。"),
-        true, this);
-    toolbar->addWidget(m_sequenceButton);
-    toolbar->addWidget(new MatteTaskBar(m_bridge, QStringLiteral("import"),
-                                        m_statusLabel, this));
-    toolbar->addStretch();
+    // 第 3 轮：左上那行横向工具栏（选择视频 / 导入图片序列 / 停止 /
+    // 导出日志）整个拿掉，抠像页 v5 也是这么做的。开始按钮在时间轴行
+    // 最右（绿色“▶ 选择视频”），停止是它旁边的“取消”，导出日志在
+    // 查看器顶栏最右；MatteTaskBar 只留逻辑（不占布局、不显示），
+    // “取消”调它的 requestStop() 走同一条停止协议。
+    m_taskBar = new MatteTaskBar(m_bridge, QStringLiteral("import"),
+                                 m_statusLabel, this);
+    m_taskBar->setVisible(false);
+
     m_preview = new PageShared::CompareViewer(this);
     m_preview->setToolTip(tr("第一帧预览。粗选页在这里打点。"));
+    // 导入页只看原片：单窗口，B 永远是空的，A/B 擦除的竖线没意义。
+    m_preview->setMode(PageShared::CompareViewer::Single);
+    m_preview->setExportLogVisible(true);  // 导出日志在顶栏最右
+    // 竖工具栏（参考图：紧贴查看器右侧）：导入页的 5 个动作，
+    // 都是点一下就做的动作，不保持选中。
+    m_preview->setTools({
+        {QStringLiteral("import-video"), QStringLiteral("import"),
+         tr("选择视频"), tr("打开文件对话框选 MP4 / MOV / AVI / MKV。"),
+         QStringLiteral("Ctrl+O"), true, false},
+        {QStringLiteral("import-sequence"), QStringLiteral("frames"),
+         tr("导入图片序列"), tr("选一个图片序列文件夹（PNG / JPG / EXR 帧，按文件名排序）。"
+                                "也可以直接把文件夹拖进来。"),
+         QString(), true, false},
+        {QStringLiteral("detect-sequence"), QStringLiteral("file"),
+         tr("序列识别"), tr("检查已选文件夹里的序列帧：共几帧、首尾帧号、有没有缺帧。"),
+         QString(), true, false},
+        {QStringLiteral("open-folder"), QStringLiteral("folder"),
+         tr("打开素材文件夹"), tr("在文件管理器里打开当前素材所在的文件夹。"),
+         QString(), true, false},
+        {QStringLiteral("clear-material"), QStringLiteral("trash"),
+         tr("清除已导入素材"), tr("清掉当前导入的视频，回到没导入的状态；"
+                                  "磁盘上的视频文件不动。"),
+         QString(), true, false},
+    });
+    connect(m_preview, &PageShared::CompareViewer::toolActivated, this,
+            [this](const QString &id) {
+                if (id == QStringLiteral("import-video")) {
+                    onChooseClicked();
+                } else if (id == QStringLiteral("import-sequence")) {
+                    onChooseSequenceClicked();
+                } else if (id == QStringLiteral("detect-sequence")) {
+                    onDetectSequenceClicked();
+                } else if (id == QStringLiteral("open-folder")) {
+                    onOpenMaterialFolderClicked();
+                } else if (id == QStringLiteral("clear-material")) {
+                    onClearMaterialClicked();
+                }
+            });
+    connect(m_preview, &PageShared::CompareViewer::exportLogClicked, this,
+            &ImportPage::onExportLogClicked);
     // 导入信息只占一行小字 + 一个按钮：以前的大信息框（MarkdownView）
     // 大半是空白，浪费画面，拿掉了。失败原因也写进这一行，不另开框。
-    m_importLine = new QLabel(tr("还没有导入视频：把视频拖进来，或点左上“选择视频”。"), this);
+    m_importLine = new QLabel(tr("还没有导入视频：把视频拖进来，或点时间轴最右“▶ 选择视频”。"), this);
     m_importLine->setWordWrap(true);
     m_goSelectButton = PageShared::makeButton(
         nullptr, tr("去粗选页打点"),
@@ -63,65 +102,69 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_proxyCombo->setToolTip(tr("代理模式：4K 先用 1/2 或 1/4 预览，导出再用原片。"));
     m_startFrame = new NumberInput(this);
     m_startFrame->setRange(0, 1000000);
-    m_startFrame->setToolTip(tr("开始帧：只处理从这帧开始的范围。"));
+    m_startFrame->setToolTip(tr("开始帧：导入时只截从这帧开始的原片范围。导入后锁住，改了请重新导入。"));
     m_endFrame = new NumberInput(this);
     m_endFrame->setRange(-1, 1000000);
     m_endFrame->setSpecialValueText(tr("到结尾"));
     m_endFrame->setValue(-1);
-    m_endFrame->setToolTip(tr("结束帧：只处理到这帧为止。-1（到结尾）= 整段都处理。超过 10 秒先切段。"));
+    m_endFrame->setToolTip(tr("结束帧：导入时只截到这帧为止的原片范围。-1（到结尾）= 整段都处理。超过 10 秒先切段。导入后锁住，改了请重新导入。"));
     // 界面重设计：中间大画面 + 底部时间轴，右边卡片放导入参数，信息行在画面下面。
-    auto *mainLayout = new QHBoxLayout(this);
-    mainLayout->setContentsMargins(8, 8, 8, 8);
-    mainLayout->setSpacing(8);
+    // 骨架是公用的 makePageShell（中间 + 右边 280px 参数区），别各写一份。
+    PageShared::PageShell shell = PageShared::makePageShell(this);
     auto *centre = new QVBoxLayout();
-    centre->setSpacing(6);
-    centre->addLayout(toolbar);
+    centre->setSpacing(8);
     centre->addWidget(m_preview, 1);
     m_timeline = new PageShared::TimelineBar(this);
+    // 导入页的主按钮是绿色“▶ 选择视频”（打开文件对话框）；
+    // 跑起来没有“暂停/继续”，只有导入进行中能点的“✕ 取消”。
+    m_timeline->setPrimaryLabels(tr("▶ 选择视频"),
+        tr("选择视频文件导入。也可以直接把视频拖到大画面上。"),
+        QString(), QString(), QString(), QString(),
+        tr("✕ 取消"), tr("取消导入：停掉正在解帧的任务。"));
+    m_timeline->setPrimaryState(PageShared::TimelineBar::PrimaryIdle);
+    connect(m_timeline, &PageShared::TimelineBar::primaryStartClicked, this,
+            &ImportPage::onChooseClicked);
+    connect(m_timeline, &PageShared::TimelineBar::primaryCancelClicked, this,
+            [this] { if (m_taskBar) { m_taskBar->requestStop(); } });
+    connect(m_timeline, &PageShared::TimelineBar::rangeChanged, this,
+            &ImportPage::onTimelineRangeChanged);
     centre->addWidget(m_timeline);
     auto *importRow = new QHBoxLayout();
     importRow->addWidget(m_importLine, 1);
     importRow->addWidget(m_goSelectButton);
     centre->addLayout(importRow);
     centre->addWidget(m_statusLabel);
+    shell.centre->setLayout(centre);
 
-    auto *right = new QVBoxLayout();
-    right->setSpacing(8);
     QVBoxLayout *videoCard = nullptr;
     auto *videoCardBox = PageShared::makeParamCard(tr("视频"), this, &videoCard);
-    auto *videoTip = new QLabel(tr("把视频拖进来，或点上面“选择视频”。\n"
-                                   "支持 MP4 / MOV / AVI / MKV。"), this);
+    auto *videoTip = new QLabel(tr("把视频拖进来，或点时间轴最右“▶ 选择视频”。\n"
+                                   "支持 MP4 / MOV / AVI / MKV 视频，"
+                                   "也支持 PNG / JPG / EXR 图片序列。"), this);
     videoTip->setWordWrap(true);  // 不换行会被卡片裁掉（只剩“选”字）
     videoCard->addWidget(videoTip);
-    right->addWidget(videoCardBox);
+    m_videoInfo = new QLabel(this);
+    m_videoInfo->setWordWrap(true);
+    videoCard->addWidget(m_videoInfo);
+    m_sequenceInfo = new QLabel(this);
+    m_sequenceInfo->setWordWrap(true);
+    videoCard->addWidget(m_sequenceInfo);
+    shell.rightContent->addWidget(videoCardBox);
     QVBoxLayout *proxyCard = nullptr;
-    auto *proxyCardBox = PageShared::makeParamCard(tr("代理与范围"), this, &proxyCard);
+    auto *proxyCardBox = PageShared::makeParamCard(tr("代理与截取范围"), this, &proxyCard);
     proxyCard->addLayout(PageShared::labeledRow(tr("代理模式"), m_proxyCombo,
                                  tr("代理模式：4K 先用 1/2 或 1/4 预览，导出再用原片。")));
     // 帧范围拆成两行（开始帧 / 结束帧），一行放两个大数字框在 280
     // 像素卡片里会溢出到卡片外面（截图里“到结尾”被窗口边裁掉）。
+    // 注意：这里是导入时截的原片范围，不是时间轴的处理范围——
+    // 时间轴入/出点是截取段里的处理范围，记在工程 rangeIn/rangeOut，
+    // 两处是不同坐标系，别混成一个。
     proxyCard->addLayout(PageShared::labeledRow(tr("开始帧"), m_startFrame,
-                                 tr("开始帧：只处理从这帧开始的范围。")));
+                                 tr("开始帧：导入时只截从这帧开始的原片范围。导入后锁住，改了请重新导入。")));
     proxyCard->addLayout(PageShared::labeledRow(tr("结束帧"), m_endFrame,
-                                 tr("结束帧：只处理到这帧为止。-1（到结尾）= 整段都处理。超过 10 秒先切段。")));
-    right->addWidget(proxyCardBox);
-    right->addStretch();
-
-    auto *rightScroll = new QScrollArea(this);
-    rightScroll->setFrameShape(QFrame::NoFrame);
-    rightScroll->setWidgetResizable(true);
-    rightScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    auto *rightBody = new QWidget(this);
-    rightBody->setLayout(right);
-    rightScroll->setWidget(rightBody);
-    rightScroll->setFixedWidth(280);
-    mainLayout->addLayout(centre, 3);
-    mainLayout->addWidget(rightScroll);
-
-    connect(m_chooseButton, &ActionButton::clicked, this,
-            &ImportPage::onChooseClicked);
-    connect(m_sequenceButton, &ActionButton::clicked, this,
-            &ImportPage::onChooseSequenceClicked);
+                                 tr("结束帧：导入时只截到这帧为止的原片范围。-1（到结尾）= 整段都处理。超过 10 秒先切段。导入后锁住，改了请重新导入。")));
+    shell.rightContent->addWidget(proxyCardBox);
+    shell.rightContent->addStretch();
     // 别的页的大画面上拖进来的文件：主窗口先收下、切到导入页，
     // 这里取走就导，别留着下次重进又导一遍。
     if (m_project && !m_project->pendingDropPaths.isEmpty()) {
@@ -151,7 +194,8 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
             &ImportPage::handleDroppedPaths);
     connect(m_bridge, &MatteboxBridgeClient::requestFinished, this,
             &ImportPage::onBridgeRequestFinished);
-    auto *shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+O")), this);
+    auto *shortcut = new QShortcut(
+        MatteboxShortcuts::sequence(QStringLiteral("open")), this);
     connect(shortcut, &QShortcut::activated, this, &ImportPage::onChooseClicked);
     // 页面切换会销毁本页：代理和帧范围改了就存，下次打开还是上次的值。
     loadParams();
@@ -279,6 +323,117 @@ void ImportPage::onChooseClicked() {
     }
 }
 
+void ImportPage::onTimelineRangeChanged(int inFrame, int outFrame) {
+    // 时间轴入/出点 = 处理范围（截取段里的帧号），记进工程各页共用。
+    // 卡片里的开始帧/结束帧是导入时截的原片范围，不动它。
+    if (m_project) {
+        m_project->rangeIn = inFrame;
+        m_project->rangeOut = outFrame;
+    }
+}
+
+void ImportPage::onDetectSequenceClicked() {
+    // 序列识别：只检查、不导入——看文件夹里到底有几帧、首尾帧号、
+    // 中间缺了哪几帧，缺帧的序列导出来会跳帧，先告诉用户。
+    const QString dir = QFileDialog::getExistingDirectory(
+        this, tr("选择要检查的图片序列文件夹"),
+        QString(), QFileDialog::ShowDirsOnly);
+    if (dir.isEmpty()) {
+        return;
+    }
+    static const QStringList kImageSuffixes = {QStringLiteral("png"),
+        QStringLiteral("jpg"), QStringLiteral("jpeg"), QStringLiteral("exr")};
+    QDir folder(dir);
+    QStringList files;
+    for (const QString &suffix : kImageSuffixes) {
+        files.append(folder.entryList(
+            {QStringLiteral("*.") + suffix}, QDir::Files, QDir::Name));
+    }
+    if (files.isEmpty()) {
+        m_sequenceInfo->setText(tr("序列识别：这个文件夹里没有 PNG / JPG / EXR 帧。"));
+        return;
+    }
+    QList<int> numbers;
+    QRegularExpression numberRe(QStringLiteral("(\\d+)"));
+    for (const QString &file : files) {
+        QRegularExpressionMatch match = numberRe.match(file);
+        if (match.hasMatch()) {
+            numbers.append(match.captured(1).toInt());
+        }
+    }
+    std::sort(numbers.begin(), numbers.end());
+    QStringList missing;
+    for (int i = 1; i < numbers.size(); ++i) {
+        for (int n = numbers[i - 1] + 1; n < numbers[i]; ++n) {
+            missing.append(QString::number(n));
+        }
+    }
+    QString text = tr("序列识别：共 %1 帧，帧号 %2 ~ %3")
+                       .arg(files.size())
+                       .arg(numbers.first())
+                       .arg(numbers.last());
+    if (!missing.isEmpty()) {
+        text += tr("，缺帧：%1（导出来会跳帧）").arg(missing.join(QStringLiteral("、")));
+    }
+    m_sequenceInfo->setText(text);
+}
+
+void ImportPage::onOpenMaterialFolderClicked() {
+    if (m_project && !m_project->videoPath.isEmpty()) {
+        QDesktopServices::openUrl(
+            QUrl::fromLocalFile(QFileInfo(m_project->videoPath).absolutePath()));
+    } else {
+        m_statusLabel->setText(tr("还没导入视频，没有素材文件夹可打开。"));
+    }
+}
+
+void ImportPage::onClearMaterialClicked() {
+    if (!m_project || m_project->videoPath.isEmpty()) {
+        m_statusLabel->setText(tr("还没导入视频，不用清除。"));
+        return;
+    }
+    m_project->videoPath.clear();
+    m_project->firstFramePath.clear();
+    m_project->frameDir.clear();
+    m_project->maskPath.clear();
+    m_project->fgPattern.clear();
+    m_project->alphaPattern.clear();
+    m_project->lastAlphaPath.clear();
+    m_project->undoAlphaPath.clear();
+    m_project->frames = 0;
+    m_project->rangeIn = 0;
+    m_project->rangeOut = -1;
+    m_preview->setPreviewPixmap(QPixmap());
+    m_preview->setImageSize(QSize());
+    m_timeline->setFrames(0, QString(), m_project->fps);
+    m_importLine->setText(tr("还没有导入视频：把视频拖进来，或点时间轴最右“▶ 选择视频”。"));
+    m_videoInfo->clear();
+    m_sequenceInfo->clear();
+    m_goSelectButton->setEnabled(false);
+    setImportOptionsEnabled(true);  // 代理/截取范围重新可改
+    m_statusLabel->setText(tr("已清除导入的视频，可以重新导入。"));
+}
+
+void ImportPage::onExportLogClicked() {
+    PageShared::exportLogFor(QStringLiteral("import"), this, m_statusLabel);
+}
+
+void ImportPage::setImportOptionsEnabled(bool enabled) {
+    // 导入后锁住：代理/截取范围是导入前设置，导入完改了不会重解，
+    // 只会让工程里记的值和实际解出来的帧对不上。改了请重新导入。
+    const QString tip = enabled ? QString()
+        : tr("导入后锁住：这是导入前设置，改了请重新导入。");
+    m_proxyCombo->setEnabled(enabled);
+    m_proxyCombo->setToolTip(enabled
+        ? tr("代理模式：4K 先用 1/2 或 1/4 预览，导出再用原片。") : tip);
+    m_startFrame->setEnabled(enabled);
+    m_endFrame->setEnabled(enabled);
+    if (!enabled) {
+        m_startFrame->setToolTip(tip);
+        m_endFrame->setToolTip(tip);
+    }
+}
+
 void ImportPage::onChooseSequenceClicked() {
     const QString dir = QFileDialog::getExistingDirectory(
         this, tr("选择图片序列文件夹"),
@@ -323,8 +478,6 @@ void ImportPage::importVideo(const QString &path, const QStringList &sequenceFil
 }
 
 void ImportPage::setBusy(bool busy) {
-    m_chooseButton->setEnabled(!busy);
-    m_sequenceButton->setEnabled(!busy);
     // R13-1：导入进行中把范围/代理也锁住——导入完 project 里记的
     // startFrame/endFrame 是发请求时那两个旋钮的值，导入途中改了
     // 旋钮，记下来的值就和实际解出来的帧对不上，粗选/精修页的帧号
@@ -332,6 +485,7 @@ void ImportPage::setBusy(bool busy) {
     m_proxyCombo->setEnabled(!busy);
     m_startFrame->setEnabled(!busy);
     m_endFrame->setEnabled(!busy);
+    m_timeline->setPrimaryEnabled(!busy);
     m_statusLabel->setText(busy ? tr("正在读视频信息…") : tr("就绪"));
 }
 
@@ -419,11 +573,26 @@ void ImportPage::showImportedVideo() {
         }
     }
     m_timeline->setFrames(m_project->frames, m_project->frameDir, m_project->fps);
-    // 导入信息只占一行：文件名 · 分辨率 · 帧率 · 帧数 · 时长；
-    // 有提示（如超长建议切段）也缀在这一行后面。
+    // 处理范围默认整段：时间轴入/出点 = 段头/段尾，记进工程各页共用。
+    m_project->rangeIn = 0;
+    m_project->rangeOut = qMax(0, m_project->frames - 1);
+    m_timeline->setRange(m_project->rangeIn, m_project->rangeOut);
+    // 导入后把代理/截取范围锁住：改了不会重解，只会让记的值和实际帧对不上。
+    setImportOptionsEnabled(false);
     const QString durationText = m_project->duration > 0
         ? QString::number(m_project->duration, 'f', 1) + QStringLiteral("秒")
         : QStringLiteral("时长未知");
+    // 视频卡：编码 / 时长 / 文件大小 / 路径（切页重建时靠这些恢复显示）。
+    const QFileInfo info(m_project->videoPath);
+    const double sizeMb = info.size() / 1048576.0;
+    m_videoInfo->setText(tr("编码 %1 · 时长 %2 · 大小 %3 MB\n路径：%4")
+                             .arg(m_project->codec.isEmpty() ? tr("未知")
+                                                             : m_project->codec)
+                             .arg(durationText)
+                             .arg(QString::number(sizeMb, 'f', 1))
+                             .arg(m_project->videoPath));
+    // 导入信息只占一行：文件名 · 分辨率 · 帧率 · 帧数 · 时长；
+    // 有提示（如超长建议切段）也缀在这一行后面。
     QString line = tr("已导入 %1 · %2x%3 · %4fps · %5帧 · %6")
                        .arg(QFileInfo(m_project->videoPath).fileName())
                        .arg(m_project->width)

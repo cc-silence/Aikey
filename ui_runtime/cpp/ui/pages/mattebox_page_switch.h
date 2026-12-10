@@ -1,7 +1,7 @@
 #pragma once
 
 // 开关（44x24 药丸）：开是蓝色、关是灰色；置灰时整体变暗、点不动。
-// 从 mattebox_page_shared.h/.cpp 里拆出来——shared.cpp 超 1000 行了，
+// 从旧的 mattebox_page_shared.h/.cpp 里拆出来——shared.cpp 超 1000 行了，
 // 开关是独立小控件，单放一个文件（CC 2026-12-10：行数超了先拆文件）。
 
 #include <QWidget>

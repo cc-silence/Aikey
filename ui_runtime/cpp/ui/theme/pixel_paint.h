@@ -40,6 +40,12 @@ void roundedSurfaceBrush(QPainter &,const QRectF &,qreal radius,const QBrush &fi
                          const QColor &outline=Qt::transparent,
                          BoundsMode mode=BoundsMode::Contained);
 void separator(QPainter &,QPointF start,QPointF end,const QColor &);
+// 直线（1px 发丝线之外的实线，如擦除竖线、时间轴入/出点线、播放头）：
+// 横/竖线按物理像素填矩形，不用画笔配方；斜线才在内部用画笔兜底。
+// 页面不准自己写 QPen/drawLine，统一走这里。
+void line(QPainter &,QPointF start,QPointF end,const QColor &,qreal width=1);
+// 虚线路径（套索预览线）：画笔配方只留在这里，页面只传路径和颜色。
+void dashedPath(QPainter &,const QPainterPath &,const QColor &,qreal width=1);
 void edgeFade(QPainter &,const QRectF &,bool down,const std::function<void(QPainter &,const QRectF &)> &background,bool stronger=false);
 void edgeFade(QPainter &,const QRectF &,Qt::Orientation,bool increasing,const std::function<void(QPainter &,const QRectF &)> &,bool stronger=false);
 QRectF circleSurface(QPainter &,const QRectF &,const QColor &fill,const QColor &outline);

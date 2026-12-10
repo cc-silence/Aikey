@@ -76,7 +76,7 @@ def main():
         os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     except OSError as e:
         fail("建不出输出目录：%s\n%s" % (os.path.dirname(out), e))
-    from trimap import make_trimap, trimap_band_width
+    from trimap import apply_overlay, make_trimap, trimap_band_width
     try:
         import numpy as np
         from PIL import Image
@@ -89,6 +89,13 @@ def main():
     mask_arr = np.asarray(Image.open(mask).convert("L"))
     trimap = make_trimap(mask_arr, threshold=threshold,
                          core_erode=core_erode, outer_dilate=outer_dilate)
+    # 画笔画过的遮罩（trimap_overlay_%04d.png，白=前景、黑=背景、
+    # 灰=未知带、透明=没画过）：有就叠到 trimap 上，画笔的判断优先于
+    # 自动腐蚀/膨胀；没有（没画过）就按原样走。
+    overlay_path = payload.get("trimap_overlay", "")
+    if overlay_path and os.path.isfile(overlay_path):
+        overlay_arr = np.asarray(Image.open(overlay_path).convert("RGBA"))
+        trimap = apply_overlay(trimap, overlay_arr)
     processor, model = _load_model(model_path)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model.to(device)

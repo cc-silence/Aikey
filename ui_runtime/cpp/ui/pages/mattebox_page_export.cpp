@@ -1,6 +1,10 @@
 // 导出页实现：PNG/EXR 序列、ProRes、MP4 预览。
 
 #include "mattebox_page_export.h"
+#include "mattebox_page_utils.h"
+#include "mattebox_param_card.h"
+#include "mattebox_page_shell.h"
+#include "mattebox_task_bar.h"
 
 #include "../../runtime/mattebox_bridge_client.h"
 #include "../../runtime/mattebox_error_log.h"
@@ -12,6 +16,7 @@
 #include "../controls/number_input.h"
 #include "../controls/option_select.h"
 #include "../controls/scale_slider.h"
+#include "../controls/task_progress.h"
 #include "../controls/text_input.h"
 #include <QDesktopServices>
 #include <QDir>
@@ -20,7 +25,6 @@
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QLabel>
-#include <QScrollArea>
 #include <QtMath>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -43,7 +47,10 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_formatCombo->addItem(tr("ProRes 4444 MOV"), QStringLiteral("prores4444"));
     m_formatCombo->setItemData(2, tr("ProRes 4444 MOV（带 alpha，Resolve / AE 直接拖）"),
                                Qt::ToolTipRole);
-    m_formatCombo->setToolTip(tr("导出格式：PNG 序列最通用，EXR 给 Nuke，ProRes 4444 给 Resolve / AE。"));
+    m_formatCombo->addItem(tr("MP4 预览"), QStringLiteral("mp4_preview"));
+    m_formatCombo->setItemData(3, tr("MP4 预览（黑底合成，只看效果，不当正式输出）"),
+                               Qt::ToolTipRole);
+    m_formatCombo->setToolTip(tr("导出格式：PNG 序列最通用，EXR 给 Nuke，ProRes 4444 给 Resolve / AE，MP4 预览只看效果。"));
     m_bitDepthCombo = new OptionSelect(this);
     m_bitDepthCombo->addItem(tr("16f（半浮点）"), QStringLiteral("16f"));
     m_bitDepthCombo->setItemData(0, tr("16f（半浮点，生产主力，文件小一半）"),
@@ -54,12 +61,9 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_bitDepthCombo->setToolTip(tr("位深：16f 是生产主力；32f 只有真需要全精度时才用。"));
     m_compressionCombo = new OptionSelect(this);
     m_compressionCombo->setToolTip(tr("EXR 压缩：默认 ZIP（无损，最常用）。有颗粒用 PIZ；要小文件看效果用 DWAA。"));
-    // 第 4 轮：DWAA 质量滑条是模板 ScaleSlider（Palette 细滑条），不是原生 QSlider。
-    m_dwaQuality = new ScaleSlider(nullptr, ScaleSlider::Purpose::Palette);
-    m_dwaQuality->setRange(0, 100);
-    m_dwaQuality->setValue(45);
-    m_dwaQuality->setToolTip(tr("DWAA/DWAB 质量：0-100，默认 45；数字越小画质越好、文件越大。"));
-    m_dwaLabel = new QLabel(tr("DWAA 质量：45"), this);
+    // DWAA 质量滑条是公用滑条行（makeSliderRow）：上面一行标签 + 当前值，
+    // 下面是细滑条，没有最小/最大值小字（v5 样子）；以前是手写 QLabel +
+    // ScaleSlider 拼的，两处各写一份。
     m_outDirEdit = new TextInput(this);
     m_outDirEdit->setToolTip(tr("输出目录：不填就按镜头名自动建子文件夹（<输出目录>/<视频文件名>/）。"));
     m_prefixEdit = new TextInput(this);
@@ -80,69 +84,96 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_previewCheck->setToolTip(tr("合成预览视频：只看效果，不当正式输出。"));
     m_outputView = new MarkdownView(this);
     m_outputView->setMarkdownText(tr("还没导出。先跑完抠像，再选格式导出。\n\nNuke 建议用 PNG / EXR 序列，别用 MOV；Resolve / AE 可以直接拖 ProRes 4444。"));
+    // 导出结果说明平时隐藏：以前一直显示在时间轴下面挤查看器；
+    // 导出完（成功/失败）才显示，开始新导出时再藏起来。
+    m_outputView->setVisible(false);
     m_statusLabel = new QLabel(tr("就绪"), this);
 
-    auto *toolbar = new QHBoxLayout();
-    m_exportButton = PageShared::makeButton(nullptr, tr("开始导出"),
-                                 tr("按上面选的格式导出前景 + alpha。"), true, this);
-    m_openFolderButton = PageShared::makeButton(nullptr, tr("打开输出文件夹"),
-                                     tr("在文件管理器里打开输出目录。"), true, this);
-    toolbar->addWidget(m_exportButton);
-    toolbar->addWidget(m_openFolderButton);
-    toolbar->addWidget(new MatteTaskBar(m_bridge, QStringLiteral("export"),
-                                        m_statusLabel, this));
-    toolbar->addStretch();
+    // 第 3 轮：左上那行横向工具栏（开始导出 / 打开输出文件夹 / 停止 /
+    // 导出日志）整个拿掉，抠像页 v5 也是这么做的。开始按钮在时间轴行
+    // 最右（绿色“▶ 开始导出”），停止是它旁边的“取消”，导出日志在
+    // 查看器顶栏最右；MatteTaskBar 只留逻辑（不占布局、不显示），
+    // “取消”调它的 requestStop() 走同一条停止协议。打开输出文件夹
+    // 在右边“输出”卡里。导出页没有画笔工具，不挂竖工具栏。
+    m_taskBar = new MatteTaskBar(m_bridge, QStringLiteral("export"),
+                                 m_statusLabel, this);
+    m_taskBar->setVisible(false);
+    m_progress = new TaskProgress(this);
+    m_progress->setProgress(0, 100);
 
     // 界面重设计：中间大画面（默认 A/B 擦除，A 原片、B 前景/Alpha）+ 底部时间轴，右边卡片。
-    auto *mainLayout = new QHBoxLayout(this);
-    mainLayout->setContentsMargins(8, 8, 8, 8);
-    mainLayout->setSpacing(8);
+    // 骨架是公用的 makePageShell（中间 + 右边 280px 参数区），别各写一份。
+    PageShared::PageShell shell = PageShared::makePageShell(this);
     auto *centre = new QVBoxLayout();
-    centre->setSpacing(6);
-    centre->addLayout(toolbar);
+    centre->setSpacing(8);
     m_viewer = new PageShared::CompareViewer(this);
+    m_viewer->setPreviewSwitchVisible(true);  // 预览切换：原片 / 前景 / Alpha / 合成，看 B
+    m_viewer->setExportLogVisible(true);      // 导出日志在顶栏最右
+    connect(m_viewer, &PageShared::CompareViewer::exportLogClicked, this,
+            &ExportPage::onExportLogClicked);
+    connect(m_viewer, &PageShared::CompareViewer::fileDropped, this,
+            [this](const QStringList &paths) { emit importFileRequested(paths); });
     centre->addWidget(m_viewer, 1);
     m_timeline = new PageShared::TimelineBar(this);
+    m_timeline->setPrimaryLabels(tr("▶ 开始导出"),
+        tr("按上面选的格式导出前景 + alpha（只导时间轴入/出点那段）。"),
+        tr("❚❚ 暂停"), tr("暂停导出：写出进程先停住，点“继续”接着导，不用重头来。"),
+        tr("▶ 继续"), tr("继续导出：从暂停的地方接着导。"),
+        tr("✕ 取消"), tr("取消导出：停掉当前任务，导航解开，能切页。半截文件不完整，别当正式结果用。"));
+    m_timeline->setPrimaryState(PageShared::TimelineBar::PrimaryIdle);
+    connect(m_timeline, &PageShared::TimelineBar::primaryStartClicked, this,
+            &ExportPage::onExportClicked);
+    connect(m_timeline, &PageShared::TimelineBar::primaryCancelClicked, this,
+            [this] { if (m_taskBar) { m_taskBar->requestStop(); } });
+    connect(m_timeline, &PageShared::TimelineBar::rangeChanged, this,
+            &ExportPage::onTimelineRangeChanged);
     centre->addWidget(m_timeline);
+    centre->addWidget(m_progress);
     centre->addWidget(m_outputView);
     centre->addWidget(m_statusLabel);
+    // 骨架的中间区域是 shell.centre 这个 widget：布局要挂到它上面，
+    // 不能只 new 一个没爹的 QVBoxLayout——那样查看器/时间轴都浮在
+    // 左上角一个小角落里（导出页截图里整个中间是黑的，就是这个错；
+    // 导入/粗选/精修三页都有这一行，只有导出页漏了）。
+    shell.centre->setLayout(centre);
 
-    auto *right = new QVBoxLayout();
-    right->setSpacing(8);
     QVBoxLayout *formatCard = nullptr;
     auto *formatCardBox = PageShared::makeParamCard(tr("格式"), this, &formatCard);
-    formatCard->addLayout(PageShared::labeledRow(tr("导出格式"), m_formatCombo,
-                                  tr("导出格式：PNG 序列最通用，EXR 给 Nuke，ProRes 4444 给 Resolve / AE。")));
-    formatCard->addLayout(PageShared::labeledRow(tr("EXR 位深"), m_bitDepthCombo,
-                                  tr("位深：16f 是生产主力；32f 只有真需要全精度时才用。")));
-    formatCard->addLayout(PageShared::labeledRow(tr("EXR 压缩"), m_compressionCombo,
-                                  tr("EXR 压缩：默认 ZIP（无损，最常用）。有颗粒用 PIZ；要小文件看效果用 DWAA。")));
-    auto *dwaRow = new QHBoxLayout();
-    dwaRow->addWidget(m_dwaLabel);
-    dwaRow->addWidget(m_dwaQuality, 1);
+    // 下拉占整行宽（标签在上面、框在下面），别和标签挤一行——
+    // 以前“导出格式”那行框只有 150 像素，长名字被截断。
+    PageShared::makeFullWidthRow(formatCard, tr("导出格式"), m_formatCombo,
+        tr("导出格式：PNG 序列最通用，EXR 给 Nuke，ProRes 4444 给 Resolve / AE，MP4 预览只看效果。"));
+    PageShared::makeFullWidthRow(formatCard, tr("EXR 位深"), m_bitDepthCombo,
+        tr("位深：16f 是生产主力；32f 只有真需要全精度时才用。"));
+    PageShared::makeFullWidthRow(formatCard, tr("EXR 压缩"), m_compressionCombo,
+        tr("EXR 压缩：默认 ZIP（无损，最常用）。有颗粒用 PIZ；要小文件看效果用 DWAA。"));
+    auto *dwaRow = PageShared::makeSliderRow(
+        tr("DWAA 质量"), 0, 100, 5, 45, QString(),
+        tr("DWAA/DWAB 质量：0-100，默认 45；数字越小画质越好、文件越大。只在 DWAA/DWAB 压缩时有用。"),
+        &m_dwaQuality, &m_dwaValueLabel);
     formatCard->addLayout(dwaRow);
-    right->addWidget(formatCardBox);
+    shell.rightContent->addWidget(formatCardBox);
 
     QVBoxLayout *outCard = nullptr;
     auto *outCardBox = PageShared::makeParamCard(tr("输出"), this, &outCard);
-    // 目录框允许缩到 60 像素宽；“选择…”按钮单独放一行：原来一行里
-    // 标签 + 目录框 + 按钮的最小宽度加起来超了 280 像素卡片，按钮
-    // 被挤到卡片外面看不见。
-    m_outDirEdit->setMinimumWidth(60);
-    auto *dirRow = new QHBoxLayout();
-    dirRow->addWidget(new QLabel(tr("输出目录")));
-    dirRow->addWidget(m_outDirEdit, 1);
-    outCard->addLayout(dirRow);
+    // 输出目录占整行宽（标签在上面、框在下面），“选择…”和“打开输出文件夹”
+    // 各放一行按钮：原来一行里标签 + 目录框 + 按钮的最小宽度加起来
+    // 超了 280 像素卡片，按钮被挤到卡片外面看不见。
+    PageShared::makeFullWidthRow(outCard, tr("输出目录"), m_outDirEdit,
+        tr("输出目录：不填就按镜头名自动建子文件夹（<输出目录>/<视频文件名>/）。"));
     auto *chooseDirButton = PageShared::makeButton(nullptr, tr("选择…"), tr("选输出目录。"), true, this);
     auto *dirBtnRow = new QHBoxLayout();
     dirBtnRow->addWidget(chooseDirButton);
+    auto *openFolderButton = PageShared::makeButton(nullptr, tr("打开输出文件夹"),
+                                     tr("在文件管理器里打开输出目录。"), true, this);
+    dirBtnRow->addWidget(openFolderButton);
     dirBtnRow->addStretch();
     outCard->addLayout(dirBtnRow);
     outCard->addLayout(PageShared::labeledRow(tr("文件名前缀"), m_prefixEdit,
                                   tr("文件名前缀：如 clip_fg_0000.png。")));
     outCard->addLayout(PageShared::labeledRow(tr("帧率"), m_fpsSpin,
                                   tr("帧率：跟原片走；没读到原片帧率时默认 25。")));
-    right->addWidget(outCardBox);
+    shell.rightContent->addWidget(outCardBox);
 
     QVBoxLayout *contentCard = nullptr;
     auto *contentCardBox = PageShared::makeParamCard(tr("导出内容"), this, &contentCard);
@@ -151,35 +182,25 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     contentCard->addWidget(m_fgCheck);
     contentCard->addWidget(m_alphaCheck);
     contentCard->addWidget(m_previewCheck);
-    right->addWidget(contentCardBox);
-    right->addStretch();
-
-    auto *rightScroll = new QScrollArea(this);
-    rightScroll->setFrameShape(QFrame::NoFrame);
-    rightScroll->setWidgetResizable(true);
-    rightScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    auto *rightBody = new QWidget(this);
-    rightBody->setLayout(right);
-    rightScroll->setWidget(rightBody);
-    rightScroll->setFixedWidth(280);
-    mainLayout->addLayout(centre, 3);
-    mainLayout->addWidget(rightScroll);
+    shell.rightContent->addWidget(contentCardBox);
+    shell.rightContent->addStretch();
 
     connect(m_formatCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &ExportPage::onFormatChanged);
     connect(m_compressionCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &ExportPage::onCompressionChanged);
     connect(m_dwaQuality, &QSlider::valueChanged, this, [this](int v) {
-        m_dwaLabel->setText(tr("DWAA 质量：%1").arg(v));
+        // 滑条行右上角的当前值是公用行自己画的，这里只存设置。
         PageShared::setSettingsValue("mattebox/export/dwa_quality", v);
     });
     connect(chooseDirButton, &ActionButton::clicked, this,
             &ExportPage::onChooseDirClicked);
-    connect(m_exportButton, &ActionButton::clicked, this, &ExportPage::onExportClicked);
-    connect(m_openFolderButton, &ActionButton::clicked, this,
+    connect(openFolderButton, &ActionButton::clicked, this,
             &ExportPage::onOpenFolderClicked);
     connect(m_bridge, &MatteboxBridgeClient::requestFinished, this,
             &ExportPage::onBridgeRequestFinished);
+    connect(m_bridge, &MatteboxBridgeClient::bridgeEvent, this,
+            &ExportPage::onBridgeEvent);
     connect(m_viewer, &PageShared::CompareViewer::viewChanged, this,
             &ExportPage::onViewChanged);
     connect(m_timeline, &PageShared::TimelineBar::frameChanged, this,
@@ -205,6 +226,34 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     onFormatChanged(m_formatCombo->currentIndex());
     m_timeline->setFrames(m_project->frames, m_project->frameDir, m_project->fps);
     updateResultPreview();
+}
+
+void ExportPage::onBridgeEvent(const QString &name, const QJsonObject &data) {
+    // 导出跑起来时桥发的 taskProgress 事件：百分比来了进度条就从
+    // 不定进度切到百分比；没来就一直不定进度，别干等。
+    if (name != QStringLiteral("taskProgress")) {
+        return;
+    }
+    if (m_pendingRequest == -1 || m_pendingAction != QStringLiteral("export")) {
+        return;
+    }
+    const double percent = data.value(QStringLiteral("percent")).toDouble(-1);
+    if (percent >= 0) {
+        m_progress->setProgress(qBound(0, static_cast<int>(percent), 100), 100);
+    }
+}
+
+void ExportPage::onExportLogClicked() {
+    PageShared::exportLogFor(QStringLiteral("export"), this, m_statusLabel);
+}
+
+void ExportPage::onTimelineRangeChanged(int inFrame, int outFrame) {
+    // 时间轴入/出点 = 处理范围（截取段里的帧号），记进工程各页共用；
+    // 导出只导这段。
+    if (m_project) {
+        m_project->rangeIn = inFrame;
+        m_project->rangeOut = outFrame;
+    }
 }
 
 void ExportPage::onViewChanged(int index) {
@@ -361,15 +410,13 @@ void ExportPage::onCompressionChanged(int index) {
     const QString compression = m_compressionCombo->currentData().toString();
     const bool isDwa = compression == QStringLiteral("DWAA") ||
                        compression == QStringLiteral("DWAB");
-    m_dwaQuality->setEnabled(isDwa && m_formatCombo->currentData().toString() ==
-                                          QStringLiteral("exr_sequence"));
-    if (isDwa) {
-        m_dwaLabel->setText(tr("DWAA 质量：%1（有损，数字越小画质越好）")
-                                .arg(m_dwaQuality->value()));
-    } else {
-        // C-m5：切到非 DWAA 压缩后标签还留着上次的“（有损，…）”后缀——
-        // 现在复位回“DWAA 质量：45”。
-        m_dwaLabel->setText(tr("DWAA 质量：%1").arg(m_dwaQuality->value()));
+    // DWAA/DWAB 才用质量滑条；别的压缩滑条置灰，值留着不动。
+    // “有损”写在滑条的 tooltip 里，不改行标签（行标签是公用滑条行的）。
+    const bool enabled = isDwa && m_formatCombo->currentData().toString() ==
+                                      QStringLiteral("exr_sequence");
+    m_dwaQuality->setEnabled(enabled);
+    if (m_dwaValueLabel) {
+        m_dwaValueLabel->setEnabled(enabled);
     }
 }
 
@@ -420,6 +467,10 @@ void ExportPage::onExportClicked() {
     params[QStringLiteral("export_fg")] = m_fgCheck->isChecked();
     params[QStringLiteral("export_alpha")] = m_alphaCheck->isChecked();
     params[QStringLiteral("preview_mp4")] = m_previewCheck->isChecked();
+    // 只导时间轴入/出点那段（段内帧号，工程 rangeIn/rangeOut 各页共用）；
+    // 默认整段时 in=0、out=段尾，桥按整段导。
+    params[QStringLiteral("in_frame")] = m_project->rangeIn;
+    params[QStringLiteral("out_frame")] = m_project->rangeOut;
     m_pendingAction = QStringLiteral("export");
     m_pendingRequest = m_bridge->sendRequest(QStringLiteral("export"), params, 600000);
     if (m_pendingRequest != -1) {
@@ -441,8 +492,21 @@ void ExportPage::onOpenFolderClicked() {
 }
 
 void ExportPage::setBusy(bool busy) {
-    m_exportButton->setEnabled(!busy);
-    m_statusLabel->setText(busy ? tr("正在导出…") : tr("就绪"));
+    // 开始导出在时间轴行最右（绿色主按钮），跑起来禁用它；停止是它
+    // 旁边的“取消”，走 MatteTaskBar 的停止协议。跑起来进度条置不定进度。
+    m_timeline->setPrimaryEnabled(!busy);
+    m_timeline->setPrimaryState(busy ? PageShared::TimelineBar::PrimaryRunning
+                                     : PageShared::TimelineBar::PrimaryIdle);
+    if (busy) {
+        m_progress->setPendingText(tr("处理中…"));
+        m_progress->setProgress(0, 0);
+        m_outputView->setVisible(false);  // 开始新导出，旧结果先藏起来
+        m_statusLabel->setText(tr("正在导出…"));
+    } else {
+        m_progress->setPendingText(QString());
+        m_progress->setProgress(0, 100);
+        m_statusLabel->setText(tr("就绪"));
+    }
 }
 
 void ExportPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &payload) {
@@ -456,10 +520,10 @@ void ExportPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
             MatteBoxErrorLog::recordError(QStringLiteral("export"),
                                          tr("读 EXR 压缩列表"), payload);
         }
+        const QString saved = PageShared::settingsValue("mattebox/export/exr_compression",
+                                             "ZIP").toString();
         if (ok) {
             const QJsonArray list = payload.value(QStringLiteral("compressions")).toArray();
-            const QString saved = PageShared::settingsValue("mattebox/export/exr_compression",
-                                                 "ZIP").toString();
             for (const QJsonValue &v : list) {
                 const QJsonObject c = v.toObject();
                 // 第 4 轮：框里只写压缩名（ZIP / PIZ / DWAA……），完整
@@ -480,10 +544,20 @@ void ExportPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
             }
             onCompressionChanged(m_compressionCombo->currentIndex());
         } else {
-            const int index = m_compressionCombo->count();
-            m_compressionCombo->addItem(tr("ZIP"), QStringLiteral("ZIP"));
-            m_compressionCombo->setItemData(index, tr("ZIP（无损，最常用）"),
-                                            Qt::ToolTipRole);
+            // 桥没回压缩列表（桥没起来/超时）：以前只剩一个 ZIP，
+            // 别的压缩全没了。现在按 SPEC 里的 10 种全列出来（和桥的
+            // EXR_COMPRESSIONS 一致），导出时桥再校验一次。
+            static const char *kFallback[] = {"ZIP", "ZIPS", "PIZ", "RLE",
+                "PXR24", "DWAA", "DWAB", "B44", "B44A", "None"};
+            for (const char *id : kFallback) {
+                const QString qid = QString::fromLatin1(id);
+                const int index = m_compressionCombo->count();
+                m_compressionCombo->addItem(qid, qid);
+                if (qid == saved) {
+                    m_compressionCombo->setCurrentIndex(index);
+                }
+            }
+            onCompressionChanged(m_compressionCombo->currentIndex());
         }
         return;
     }
@@ -493,12 +567,14 @@ void ExportPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
             // 用户点的停止：不算失败。ProRes/MP4 的半截文件已删，
             // PNG/EXR 的半截序列留在输出目录，消息里写清了“不完整”。
             m_outputView->setMarkdownText(PageShared::bridgeErrorText(payload));
+            m_outputView->setVisible(true);
             m_statusLabel->setText(tr("已停止：导出没跑完，半成品不完整"));
             return;
         }
         MatteBoxErrorLog::recordError(QStringLiteral("export"),
                                       tr("开始导出"), payload);
         m_outputView->setMarkdownText(PageShared::bridgeErrorText(payload));
+        m_outputView->setVisible(true);
         m_statusLabel->setText(tr("导出失败"));
         return;
     }
@@ -517,5 +593,7 @@ void ExportPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
     }
     out += tr("Resolve 里：把 MOV/序列放到 V2，背景放 V1。\nNuke 里：Read 前景序列 + Read alpha 序列 → Shuffle → Merge over 背景。");
     m_outputView->setMarkdownText(out);
+    m_outputView->setVisible(true);
+    m_progress->setProgress(100, 100);
     m_statusLabel->setText(tr("导出完成"));
 }

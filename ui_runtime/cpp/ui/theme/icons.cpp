@@ -94,7 +94,9 @@ QStringList Icons::names(){
     result.append(file.chopped(4));
   result.append({"check","chevron","chevron-up","chevron-down","chevron-left","sort","menu","cut","rename","back","forward","up","refresh","account",
                  "folder-artwork","file-artwork","archive-artwork","archive","star-filled","paste","lock","unlock",
-                 "server","import","export","terminal","play","stop","deployment","save"});
+                 "server","import","export","terminal","play","stop","deployment","save",
+                 // MatteBox 竖工具栏的工具图标（见 Icons::paint 里的同名分支）。
+                 "brush","trimap","eraser","lasso","marquee","eyedropper","hand","zoom","heal","frames","point"});
   result.removeDuplicates();result.sort();
   const QStringList grouped{
     "folder","folder-artwork","file","file-artwork","archive-artwork",
@@ -217,6 +219,77 @@ void Icons::paint(QPainter &p, const QRectF &rect, const QString &name,
     path.moveTo(-11,12);
     path.cubicTo(-11,-2,11,-2,11,12);
     p.drawPath(path);
+  } else if (name == "brush" || name == "trimap" || name == "eraser" ||
+             name == "lasso" || name == "marquee" || name == "eyedropper" ||
+             name == "hand" || name == "zoom" || name == "heal" ||
+             name == "frames" || name == "point") {
+    // MatteBox 竖工具栏的 10 个工具图标（模板自己的矢量图标系统，
+    // 和 save/play/import 那些分支同一个画法：20x20 画布、1.2 细线，
+    // 不用手画 PNG、不挪用别的图标冒充）。
+    p.setPen(QPen(color,1.2,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+    if (name == "brush") {
+      // 画笔：斜着的笔，笔毛粗、笔杆细，笔尖朝左下。
+      p.setPen(QPen(color,3,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+      p.drawLine(QPointF(-7,7),QPointF(-1,1));
+      p.setPen(QPen(color,1.2,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+      p.drawLine(QPointF(-1,1),QPointF(7,-7));
+    } else if (name == "trimap") {
+      // trimap 网格：3x3 格，左上那格涂满（一定前景），其余是线。
+      for (const qreal v : {-8., -8./3., 8./3., 8.}) {
+        p.drawLine(QPointF(v,-8),QPointF(v,8));
+        p.drawLine(QPointF(-8,v),QPointF(8,v));
+      }
+      p.setBrush(color);
+      p.setPen(Qt::NoPen);
+      p.drawRect(QRectF(-8,-8,16./3.,16./3.));
+    } else if (name == "eraser") {
+      // 橡皮：斜着的长方形 + 中间一道线。
+      QPolygonF body{QPointF(-6,4),QPointF(0,-6),QPointF(8,2),QPointF(2,8)};
+      p.drawPolygon(body);
+      p.drawLine(QPointF(-3,1),QPointF(5,-3));
+    } else if (name == "lasso") {
+      // 套索：一个圈 + 拖出来的绳尾 + 绳结。
+      p.drawEllipse(QRectF(-8,-7,11,11));
+      p.drawLine(QPointF(-2,4),QPointF(7,8));
+      p.drawEllipse(QPointF(7,8),.9,.9);
+    } else if (name == "marquee") {
+      // 框选：虚线长方形。
+      p.setPen(QPen(color,1.2,Qt::DashLine,Qt::RoundCap,Qt::RoundJoin));
+      p.drawRect(QRectF(-7,-6,14,12));
+    } else if (name == "eyedropper") {
+      // 取色笔：斜着的滴管，右上是胶头圆，左下笔尖滴一滴。
+      p.drawEllipse(QRectF(3,-8,5,5));
+      p.drawLine(QPointF(3,-3),QPointF(-5,5));
+      p.drawLine(QPointF(-5,5),QPointF(-7,7));
+      p.drawEllipse(QPointF(-7,8),.9,.9);
+    } else if (name == "hand") {
+      // 手形：手掌 + 三根手指。
+      p.drawRoundedRect(QRectF(-6,-1,12,9),2,2);
+      p.drawLine(QPointF(-3.5,-1),QPointF(-3.5,-7));
+      p.drawLine(QPointF(0,-1),QPointF(0,-8));
+      p.drawLine(QPointF(3.5,-1),QPointF(3.5,-7));
+    } else if (name == "zoom") {
+      // 放大镜：圆 + 手柄。
+      p.drawEllipse(QRectF(-8,-8,12,12));
+      p.drawLine(QPointF(1,1),QPointF(8,8));
+    } else if (name == "heal") {
+      // 细节修复：圆圈 + 里面的十字（修补）。
+      p.drawEllipse(QRectF(-7,-7,14,14));
+      p.drawLine(QPointF(-3,0),QPointF(3,0));
+      p.drawLine(QPointF(0,-3),QPointF(0,3));
+    } else if (name == "frames") {
+      // 图片序列：前后错开的两帧。
+      p.drawRoundedRect(QRectF(-8,-6,11,11),1,1);
+      p.drawRoundedRect(QRectF(-3,-1,11,11),1,1);
+    } else if (name == "point") {
+      // 点选：准星——圆圈 + 上下左右四根短刻度，中间一点。
+      p.drawEllipse(QRectF(-6,-6,12,12));
+      p.drawLine(QPointF(0,-9),QPointF(0,-6));
+      p.drawLine(QPointF(0,6),QPointF(0,9));
+      p.drawLine(QPointF(-9,0),QPointF(-6,0));
+      p.drawLine(QPointF(6,0),QPointF(9,0));
+      p.drawEllipse(QPointF(0,0),.9,.9);
+    }
   } else {
     if(name=="star")p.translate(0,-.8);
     QString id=(name=="restore"||name=="pin"||name=="pin-filled"||name=="settings")?name:QString("more");

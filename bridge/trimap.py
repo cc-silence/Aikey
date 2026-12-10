@@ -91,6 +91,42 @@ def make_trimap(mask, threshold=0.5, core_erode=10, outer_dilate=10):
     return trimap
 
 
+def apply_overlay(trimap, overlay):
+    """把画笔遮罩叠到 trimap 上（C++ 画布画完一笔、存盘后调）。
+
+    overlay：和 trimap 同尺寸的 uint8 数组或 ARGB32 图像数组
+    （白 = 一定前景，黑 = 一定背景，灰 = 未知带，透明 = 没画过，
+    保持 trimap 原值）。返回新 trimap，不改输入。
+    透明像素按 alpha 通道判断；没有 alpha 通道时全当不透明。
+    """
+    out = trimap.copy()
+    if overlay is None:
+        return out
+    arr = np.asarray(overlay)
+    if arr.ndim == 3 and arr.shape[2] == 4:
+        # ARGB32（Pillow 读 PNG 的常见格式）：alpha=0 的像素没画过。
+        alpha = arr[:, :, 3]
+        grey = arr[:, :, 0].astype(np.int32)  # 白/黑/灰只看亮度
+        painted = alpha > 0
+    elif arr.ndim == 3:
+        grey = arr[:, :, 0].astype(np.int32)
+        painted = np.ones(arr.shape[:2], dtype=bool)
+    else:
+        grey = arr.astype(np.int32)
+        painted = np.ones(arr.shape, dtype=bool)
+    if painted.shape != out.shape:
+        # 尺寸对不上（帧尺寸变了）：不硬套，返回原 trimap。
+        return out
+    # 白（>=200）= 前景，黑（<55）= 背景，中间 = 未知带。
+    fg = painted & (grey >= 200)
+    bg = painted & (grey < 55)
+    unknown = painted & (grey >= 55) & (grey < 200)
+    out[fg] = 255
+    out[bg] = 0
+    out[unknown] = 128
+    return out
+
+
 def trimap_band_width(core_erode, outer_dilate):
     """未知带宽度（像素），界面提示用。
     B17：以前直接返回 core_erode + outer_dilate，夸大近 2 倍——

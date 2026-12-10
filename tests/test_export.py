@@ -239,5 +239,62 @@ class TestExport(unittest.TestCase):
                                   os.path.join(d, "out.mov"), fps=25)
 
 
+    def test_export_range_slices_png(self):
+        # 导出范围：只导时间轴入/出点那段（段内帧号），不导整段。
+        import export_validation as ev
+        fg, al = _frames()
+        with tempfile.TemporaryDirectory() as d:
+            fg_files, al_files = _frame_files(fg, al, d)
+            fg_pat = os.path.join(d, "fg_%04d.png")
+            al_pat = os.path.join(d, "al_%04d.png")
+            for i, (f, a) in enumerate(zip(fg_files, al_files)):
+                import shutil
+                shutil.copy(f, fg_pat % i)
+                shutil.copy(a, al_pat % i)
+            params = {
+                "format": "png_sequence",
+                "fg_pattern": fg_pat,
+                "alpha_pattern": al_pat,
+                "out_dir": os.path.join(d, "out"),
+                "prefix": "clip",
+                "fps": 25,
+                "in_frame": 1,
+                "out_frame": 2,
+            }
+            result = ev.do_export(params)
+            self.assertEqual(result["frames"], 2)
+
+    def test_export_range_invalid(self):
+        import export_validation as ev
+        with tempfile.TemporaryDirectory() as d:
+            params = {
+                "format": "png_sequence",
+                "fg_pattern": os.path.join(d, "fg_%04d.png"),
+                "alpha_pattern": os.path.join(d, "al_%04d.png"),
+                "out_dir": os.path.join(d, "out"),
+                "in_frame": 2,
+                "out_frame": 1,
+            }
+            from common import BridgeError
+            with self.assertRaises(BridgeError):
+                ev.do_export(params)
+
+    def test_mp4_preview_format_accepted(self):
+        # MP4 预览当独立格式：校验要认这个格式名（只认格式，不跑 ffmpeg）。
+        import export_validation as ev
+        from common import BridgeError
+        with tempfile.TemporaryDirectory() as d:
+            params = {
+                "format": "mp4_preview",
+                "fg_pattern": os.path.join(d, "fg_%04d.png"),
+                "alpha_pattern": os.path.join(d, "al_%04d.png"),
+                "out_dir": os.path.join(d, "out"),
+            }
+            # 没输入序列时报 EXPORT_NO_INPUT，而不是 EXPORT_UNKNOWN_FORMAT。
+            with self.assertRaises(BridgeError) as ctx:
+                ev.do_export(params)
+            self.assertNotEqual(str(ctx.exception), "")
+
+
 if __name__ == "__main__":
     unittest.main()

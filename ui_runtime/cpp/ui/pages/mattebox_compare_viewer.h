@@ -1,0 +1,130 @@
+#pragma once
+
+// 中间的大画面：默认 A/B 擦除（Nuke 那种：单窗口，左边 A 原片、
+// 右边 B 结果，中间一条竖线，拖竖线左右擦着对比）。
+// 从 mattebox_page_shared.h/.cpp 里拆出来单独成文件。
+// 竖工具栏也挂在这里：CompareViewer 右边挂一条 MatteBoxToolBar，
+// 各页只传自己的工具列表进来（见 mattebox_tool_bar.h）。
+
+#include "mattebox_tool_bar.h"
+#include <QPixmap>
+#include <QString>
+#include <QWidget>
+
+class QAction;
+class ActionButton;
+class QDragEnterEvent;
+class QDropEvent;
+class QResizeEvent;
+class SegmentedControl;
+
+namespace PageShared {
+
+class Switch;
+
+class CompareViewer final : public QWidget {
+    Q_OBJECT
+public:
+    // 0 单窗口：只看 B（没结果时看 A）；1 双窗口：左右两个 Viewer；
+    // 2 A/B对比：单窗口擦除，竖线在中间；3 擦除：单窗口擦除，
+    // 鼠标在图上按住拖动也能推竖线（A/B对比只拖竖线手柄）。
+    enum Mode { Single = 0, Dual = 1, WipeCompare = 2, WipeErase = 3 };
+    // 通道显示（Fusion R/G/B/A/C）：0 全彩，1 只看红，2 只看绿，
+    // 3 只看蓝，4 只看 Alpha（灰度）。只改显示，不改数据。
+    enum Channel { ChannelFull = 0, ChannelRed, ChannelGreen, ChannelBlue,
+                   ChannelAlpha };
+    // 画布工具模式（竖工具栏切出来的）：点选 = 原来的打点；画笔 /
+    // trimap / 橡皮画进 trimap 遮罩；套索 / 框选框出区域；取色笔取
+    // 原片颜色；手形拖动平移（只在固定缩放时有效）；放大镜点一下放大一档。
+    enum ToolMode { ToolSelect = 0, ToolBrush, ToolTrimap, ToolEraser,
+                    ToolLasso, ToolMarquee, ToolEyedropper, ToolHand,
+                    ToolZoom };
+    explicit CompareViewer(QWidget *parent = nullptr);
+    void setSourceImage(const QPixmap &pix);  // A：原片
+    void setResultImage(const QPixmap &pix, const QString &label);  // B：结果
+    void setPreviewPixmap(const QPixmap &pix);  // 同 setSourceImage（粗选/导入页旧用法）
+    void setImageSize(const QSize &size);       // 打点换算用的原图尺寸
+    void setPoints(const QList<QPoint> &fg, const QList<QPoint> &bg);
+    void setClickable(bool clickable);
+    void setMode(int mode);
+    int mode() const { return m_mode; }
+    void setViewMode(int index);  // 0 原片 / 1 前景 / 2 Alpha / 3 合成
+    int viewMode() const { return m_view; }
+    // 预览切换条（顶栏中间，原片/前景/Alpha/合成）：默认隐藏，
+    // 只有抠像页开它；右边的“预览”卡已经拿掉了，预览只在这一处。
+    void setPreviewSwitchVisible(bool visible);
+    void setChannel(int channel);  // 见 Channel；改完重画，不改原图
+    int channel() const { return m_channel; }
+    // 导出日志按钮（顶栏最右，缩放组后面）：默认隐藏，只有抠像页开它；
+    // 别的页导出日志还在各自工具栏里。点它发 exportLogClicked。
+    void setExportLogVisible(bool visible);
+    void setFrameText(const QString &text);
+    // 缩放：0 = 适应；否则 25 / 50 / 100 / 200。
+    void setZoomPercent(int percent);
+    int zoomPercent() const;  // 当前档位（0 = 适应）
+    int effectiveZoomPercent() const;  // 适应时按实际比例算出的百分比
+    // 竖工具栏：挂在画布右边（见 .cpp 里 bodyRow），各页只传自己的
+    // 工具列表；空列表 = 这页不要工具栏。点工具只发信号，业务由各页接。
+    void setTools(const QList<MatteBoxToolItem> &tools);
+    QString currentTool() const;
+    void setCurrentTool(const QString &id);
+    // 禁用/启用竖工具栏里的某一项（任务进行中禁用动作类工具）。
+    void setToolEnabled(const QString &id, bool enabled);
+    // 画布工具模式 + 画笔：页里收到 currentToolChanged 后按工具 id
+    // 调 setToolMode；trimap 遮罩是页里按帧存取的（见 page_utils 的
+    // trimapOverlayPath / saveTrimapOverlay / loadTrimapOverlay）。
+    void setToolMode(int mode);
+    int toolMode() const { return m_toolMode; }
+    void setBrushRadius(int px);
+    int brushRadius() const { return m_brushRadius; }
+    void setTrimapOverlay(const QImage &img);
+    QImage trimapOverlay() const;
+signals:
+    void viewChanged(int index);
+    void modeChanged(int mode);
+    void pointClicked(const QPoint &pos, bool foreground);
+    void exportLogClicked();
+    // 视频/图片序列拖到大画面上：文件路径列表（本地文件）。
+    // 主窗口接住：不在导入页就先切到导入页，再由导入页导入。
+    void fileDropped(const QStringList &paths);
+    // 竖工具栏的点选 / 切换（各页按 id 接自己的动作）。
+    void toolActivated(const QString &id);
+    void currentToolChanged(const QString &id);
+    // 画笔/橡皮/trimap 画完一笔（松开鼠标）后发：页里把遮罩存盘。
+    void trimapChanged();
+    // 套索闭合 / 框选松开后发：多边形和矩形都是原图坐标。
+    void lassoSelected(const QPolygon &polygon);
+    void marqueeSelected(const QRect &rect);
+    // 取色笔点到的原片颜色 + 原图坐标。
+    void eyedropperPicked(const QColor &color, const QPoint &pos);
+
+protected:
+    void resizeEvent(QResizeEvent *event) override;
+    void dragEnterEvent(QDragEnterEvent *event) override;
+    void dropEvent(QDropEvent *event) override;
+
+private:
+    void updateZoomLabel();
+    // 通道过滤：只改显示用的那份图，原图存在 m_sourceOrig / m_resultOrig。
+    QPixmap applyChannel(const QPixmap &pix) const;
+    class Canvas;
+    Canvas *m_canvas = nullptr;
+    MatteBoxToolBar *m_toolBar = nullptr;  // 竖工具栏：画布右边，默认隐藏
+    SegmentedControl *m_modeSeg = nullptr;  // 模式切换条：页里代码切模式
+                                            // （如粗选页设单窗口）时也要同步它
+    SegmentedControl *m_viewSeg = nullptr;  // 预览切换条（顶栏中间）
+    // 第 4 轮：缩放组 / 导出日志是模板 ActionButton（QAction 驱动），
+    // 不再是手写 QSS 的 QPushButton。文字变化走 QAction::setText。
+    ActionButton *m_zoomLabelButton = nullptr;
+    QAction *m_zoomLabelAction = nullptr;
+    ActionButton *m_exportLogButton = nullptr;  // 顶栏“导出日志”
+    QPixmap m_sourceOrig;
+    QPixmap m_resultOrig;
+    QString m_resultLabel;
+    int m_channel = ChannelFull;
+    int m_mode = WipeCompare;  // 默认就是 A/B 擦除（CC 2026-12-10 确认）
+    int m_view = 0;
+    int m_toolMode = ToolSelect;
+    int m_brushRadius = 24;  // 画笔半径，原图像素
+};
+}  // namespace PageShared

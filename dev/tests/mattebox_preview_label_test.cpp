@@ -8,7 +8,7 @@
 // 也不留东西。
 #include <QPixmap>
 #include <QTest>
-#include "ui/pages/mattebox_page_shared.h"
+#include "ui/pages/mattebox_preview_label.h"
 
 class MatteboxPreviewLabelTests final : public QObject {
     Q_OBJECT

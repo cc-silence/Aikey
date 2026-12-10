@@ -1,0 +1,539 @@
+// 时间轴实现（刻度尺 + 时间轴条）。见 mattebox_timeline_bar.h。
+
+#include "mattebox_timeline_bar.h"
+
+#include "../controls/action_button.h"
+#include "../controls/number_input.h"
+#include "../theme/pixel_paint.h"
+#include "../theme/theme.h"
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QMouseEvent>
+#include <QPaintEvent>
+#include <QPainter>
+#include <QSignalBlocker>
+#include <QTimer>
+#include <QVBoxLayout>
+
+namespace PageShared {
+
+// ---- TimelineBar：Fusion 风格时间轴（第 3 轮重做）。
+// 上行：刻度尺（帧号 + 播放头 + 入/出范围，点一下定位，拖入/出点改范围）；
+// 下行左：入点 / 出点数字框 + 帧号 / 帧率 / 时间码；
+// 下行右：运输按钮（只有一套：跳到范围开头 / 上一帧 / 播放 / 下一帧 /
+// 跳到范围结尾 / 循环），再往右是绿色主按钮（开始抠像 / 暂停 / 继续 /
+// 取消）。缩略图条已删（CC：缩略图没用，这是抠像不是剪辑）。
+// 刻度尺是 .cpp 里的局部类，不走 moc：不用信号，用回调，
+// TimelineBar 在构造时把回调接上。
+class TimelineRuler final : public QWidget {
+public:
+    explicit TimelineRuler(QWidget *parent = nullptr) : QWidget(parent) {
+        setMinimumHeight(30);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        setMouseTracking(true);
+    }
+    void setValues(int total, int frame, int inFrame, int outFrame) {
+        m_total = qMax(0, total);
+        m_frame = frame;
+        m_in = inFrame;
+        m_out = outFrame;
+        update();
+    }
+    std::function<void(int)> onSeek;
+    std::function<void(int, int)> onRange;
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        painter.fillRect(rect(), QColor(26, 26, 30));
+        if (m_total <= 0) {
+            painter.setPen(QColor(140, 140, 140));
+            painter.drawText(rect(), Qt::AlignCenter, tr("没有帧"));
+            return;
+        }
+        const int w = width();
+        const int h = height();
+        auto frameToX = [this, w](int frame) {
+            if (m_total <= 1) {
+                return 0;
+            }
+            return qRound(frame * (w - 1.0) / (m_total - 1));
+        };
+        // 范围底色：入/出点之间浅蓝，之外暗灰。
+        const int inX = frameToX(qBound(0, m_in, m_total - 1));
+        const int outX = frameToX(qBound(0, m_out, m_total - 1));
+        painter.fillRect(QRect(inX, 0, outX - inX + 1, h),
+                         QColor(47, 125, 225, 60));
+        // 刻度：帧号每隔一段标一个，间距按宽度自适应（约 70 像素一个号）。
+        int step = 1;
+        for (const int cand : {1, 5, 10, 25, 50, 100, 250, 500}) {
+            if (m_total / cand * 70 <= w || cand == 500) {
+                step = cand;
+                break;
+            }
+        }
+        painter.setPen(QColor(150, 150, 150));
+        QFont font = painter.font();
+        font.setPixelSize(11);
+        painter.setFont(font);
+        for (int f = 0; f < m_total; f += step) {
+            const int x = frameToX(f);
+            // 标尺刻度、入/出点线、播放头都走 PixelPaint::line：
+            // 页面不准自己写 QPen/drawLine。
+            PixelPaint::line(painter, QPointF(x, h - 8), QPointF(x, h),
+                             QColor(150, 150, 150), 1);
+            painter.drawText(QRect(x + 3, 2, 60, 14), Qt::AlignLeft | Qt::AlignTop,
+                             QString::number(f));
+        }
+        // 入/出点手柄：两条竖线 + 小三角。
+        PixelPaint::line(painter, QPointF(inX, 0), QPointF(inX, h),
+                         QColor(47, 125, 225), 2);
+        PixelPaint::line(painter, QPointF(outX, 0), QPointF(outX, h),
+                         QColor(47, 125, 225), 2);
+        // 播放头：蓝色竖线 + 顶部帧号。
+        const int px = frameToX(qBound(0, m_frame, m_total - 1));
+        PixelPaint::line(painter, QPointF(px, 0), QPointF(px, h),
+                         QColor(80, 160, 255), 2);
+        painter.setPen(Qt::white);
+        painter.drawText(QRect(qBound(0, px - 24, w - 48), 2, 48, 14),
+                         Qt::AlignCenter, QString::number(m_frame));
+    }
+    void mousePressEvent(QMouseEvent *event) override {
+        if (m_total <= 1) {
+            return;
+        }
+        const int w = width();
+        auto xToFrame = [this, w](int x) {
+            return qBound(0, qRound(x * (m_total - 1.0) / qMax(1, w - 1)),
+                          m_total - 1);
+        };
+        auto frameToX = [this, w](int frame) {
+            return qRound(frame * (w - 1.0) / (m_total - 1));
+        };
+        const int x = event->pos().x();
+        if (qAbs(x - frameToX(m_in)) <= 6) {
+            m_drag = 1;  // 拖入点
+        } else if (qAbs(x - frameToX(m_out)) <= 6) {
+            m_drag = 2;  // 拖出点
+        } else {
+            m_drag = 3;  // 点播：定位播放头，按住拖继续定位
+            if (onSeek) {
+                onSeek(xToFrame(x));
+            }
+        }
+    }
+    void mouseMoveEvent(QMouseEvent *event) override {
+        if (m_total <= 1 || m_drag == 0) {
+            return;
+        }
+        const int w = width();
+        const int frame = qBound(
+            0, qRound(event->pos().x() * (m_total - 1.0) / qMax(1, w - 1)),
+            m_total - 1);
+        if (m_drag == 1) {
+            m_in = qMin(frame, m_out);
+            if (onRange) {
+                onRange(m_in, m_out);
+            }
+        } else if (m_drag == 2) {
+            m_out = qMax(frame, m_in);
+            if (onRange) {
+                onRange(m_in, m_out);
+            }
+        } else if (m_drag == 3) {
+            if (onSeek) {
+                onSeek(frame);
+            }
+        }
+        update();
+    }
+    void mouseReleaseEvent(QMouseEvent *) override { m_drag = 0; }
+
+private:
+    int m_total = 0;
+    int m_frame = 0;
+    int m_in = 0;
+    int m_out = 0;
+    int m_drag = 0;  // 0 没拖，1 拖入点，2 拖出点，3 点播拖动
+};
+
+TimelineBar::TimelineBar(QWidget *parent) : QWidget(parent) {
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(2);
+    // 上行：刻度尺。
+    auto *ruler = new TimelineRuler(this);
+    m_ruler = ruler;
+    ruler->onSeek = [this](int frame) { onRulerSeek(frame); };
+    ruler->onRange = [this](int inFrame, int outFrame) {
+        onRulerRangeChanged(inFrame, outFrame);
+    };
+    layout->addWidget(ruler);
+    // 下行：左只有入点 / 出点（第 4 轮：帧号 / 帧率 / 时间码 / 蓝色帧号
+    // pill 全删了，CC 说“都不要了”），右 = 运输 + 主按钮。
+    // 入/出点是模板 NumberInput（没有上下小箭头，键盘上下键 / 打字改值）。
+    auto *row = new QHBoxLayout();
+    row->setSpacing(10);
+    auto *inLabel = new QLabel(tr("入点"), this);
+    row->addWidget(inLabel);
+    m_inSpin = new NumberInput(this);
+    m_inSpin->setRange(0, 0);
+    // 第 4 轮：给入点/出点定个最小宽。NumberInput 里的 TextInput
+    // 文字有左右内边距，框太窄时 3 位帧号（比如 299）会被截成
+    // “2…”，0 帧时甚至只剩半个“0”。72dp 放 4 位数也够。
+    // 用 Theme::dp 而不是写死像素：Windows 上 125%/150% 缩放时
+    // 跟着模板的界面缩放走，框不会被系统缩放压扁。
+    m_inSpin->setMinimumWidth(Theme::dp(72));
+    m_inSpin->setToolTip(tr("渲染范围起点（入点）：播放、抠像都从这里开始。"));
+    connect(m_inSpin, QOverload<int>::of(&QSpinBox::valueChanged), this,
+            [this](int value) {
+                if (value != m_in) {
+                    setRange(value, m_out);
+                    emit rangeChanged(m_in, m_out);
+                }
+            });
+    row->addWidget(m_inSpin);
+    auto *outLabel = new QLabel(tr("出点"), this);
+    row->addWidget(outLabel);
+    m_outSpin = new NumberInput(this);
+    m_outSpin->setRange(0, 0);
+    m_outSpin->setMinimumWidth(Theme::dp(72));  // 同入点：第 4 轮防 299 被截断。
+    m_outSpin->setToolTip(tr("渲染范围终点（出点）：播放、抠像到这里停。"));
+    connect(m_outSpin, QOverload<int>::of(&QSpinBox::valueChanged), this,
+            [this](int value) {
+                if (value != m_out) {
+                    setRange(m_in, value);
+                    emit rangeChanged(m_in, m_out);
+                }
+            });
+    row->addWidget(m_outSpin);
+    row->addStretch();
+    // 运输按钮（只有一套，不重复）：跳到范围开头 / 上一帧 / 播放 /
+    // 下一帧 / 跳到范围结尾 / 循环。第 4 轮：全是模板 ActionButton，
+    // 不用手写 QSS 的 QToolButton。播放按钮是 Primary（蓝底），
+    // 不然它和“下一帧”都是一个 ▶，分不清哪个是播放。
+    auto makeAction = [this](const QString &text, const QString &tooltip,
+                             QAction **actionOut = nullptr) {
+        auto *action = new QAction(text, this);
+        action->setToolTip(tooltip);
+        if (actionOut) {
+            *actionOut = action;
+        }
+        return action;
+    };
+    auto *toStart = makeTransportButton(makeAction(tr("|◀"), tr("跳到范围开头（Ctrl+[ 也是）")));
+    connect(toStart, &ActionButton::clicked, this, &TimelineBar::onJumpToStart);
+    row->addWidget(toStart);
+    auto *prevButton = makeTransportButton(makeAction(tr("◀"), tr("上一帧（[ 或 ←）")));
+    connect(prevButton, &ActionButton::clicked, this, [this] { onStepFrame(-1); });
+    row->addWidget(prevButton);
+    m_playButton = makeTransportButton(
+        makeAction(tr("▶"), tr("播放 / 暂停（空格）"), &m_playAction),
+        ActionButton::Appearance::Primary);
+    connect(m_playButton, &ActionButton::clicked, this, &TimelineBar::onPlayToggled);
+    row->addWidget(m_playButton);
+    auto *nextButton = makeTransportButton(makeAction(tr("▶"), tr("下一帧（] 或 →）")));
+    connect(nextButton, &ActionButton::clicked, this, [this] { onStepFrame(1); });
+    row->addWidget(nextButton);
+    auto *toEnd = makeTransportButton(makeAction(tr("▶|"), tr("跳到范围结尾（Ctrl+] 也是）")));
+    connect(toEnd, &ActionButton::clicked, this, &TimelineBar::onJumpToEnd);
+    row->addWidget(toEnd);
+    m_loopButton = makeTransportButton(
+        makeAction(tr("↻"), tr("循环：在入/出点之间循环播放"), &m_loopAction));
+    m_loopAction->setCheckable(true);
+    connect(m_loopAction, &QAction::toggled, this, &TimelineBar::onLoopToggled);
+    row->addWidget(m_loopButton);
+    // 最右：主按钮（第 3 轮：从查看器顶栏搬到这里，时间轴行最右）。
+    // 没开始是绿色“▶ 开始抠像”；跑起来变成“❚❚ 暂停”+“✕ 取消”；
+    // 暂停后“▶ 继续”+“✕ 取消”。默认全藏着——只有抠像页开它。
+    // 第 4 轮：全是模板 ActionButton，颜色走模板 Appearance：
+    // 开始 / 继续是 Success（绿，CC 定好的主按钮色），暂停是
+    // Primary（蓝，第 3 轮的琥珀黄模板里没有），取消是 Danger（红）。
+    auto primaryButton = [this, &row](const QString &text, const QString &tooltip,
+                                      ActionButton::Appearance appearance,
+                                      QAction **actionOut = nullptr) {
+        auto *action = new QAction(text, this);
+        action->setToolTip(tooltip);
+        if (actionOut) {
+            *actionOut = action;
+        }
+        auto *button = new ActionButton(action, QString(), 0, this, appearance);
+        button->setVisible(false);
+        row->addWidget(button);
+        return button;
+    };
+    m_primaryStart = primaryButton(tr("▶ 开始抠像"),
+        tr("开始抠像：用第一帧 mask 跑 MatAnyone 2，全片出软 alpha。"),
+        ActionButton::Appearance::Success, &m_primaryStartAction);
+    connect(m_primaryStart, &ActionButton::clicked, this,
+            [this] { emit primaryStartClicked(); });
+    m_primaryPause = primaryButton(tr("❚❚ 暂停"),
+        tr("暂停抠像：runner 先停住不动，点“继续”接着跑，不用重头来。"),
+        ActionButton::Appearance::Primary, &m_primaryPauseAction);
+    connect(m_primaryPause, &ActionButton::clicked, this,
+            [this] { emit primaryPauseClicked(); });
+    m_primaryResume = primaryButton(tr("▶ 继续"),
+        tr("继续抠像：从暂停的地方接着跑。"),
+        ActionButton::Appearance::Success, &m_primaryResumeAction);
+    connect(m_primaryResume, &ActionButton::clicked, this,
+            [this] { emit primaryResumeClicked(); });
+    m_primaryCancel = primaryButton(tr("✕ 取消"),
+        tr("取消抠像：停掉当前任务，导航解开，能切页。之前写出的文件不完整，别当正式结果用。"),
+        ActionButton::Appearance::Danger, &m_primaryCancelAction);
+    connect(m_primaryCancel, &ActionButton::clicked, this,
+            [this] { emit primaryCancelClicked(); });
+    layout->addLayout(row);
+
+    m_timer = new QTimer(this);
+    connect(m_timer, &QTimer::timeout, this, &TimelineBar::onTick);
+    updateLabels();
+    updatePlayButtons();
+    updatePrimaryButtons();
+}
+
+ActionButton *TimelineBar::makeTransportButton(
+    QAction *action, ActionButton::Appearance appearance) {
+    // 第 4 轮：运输按钮是模板 ActionButton（Plain：平时透明底，
+    // 悬停才有底色；播放那颗单独传 Primary 蓝底）。勾选态（循环）
+    // 走 QAction::setCheckable，模板自己画选中态。
+    return new ActionButton(action, QString(), 0, this, appearance);
+}
+
+void TimelineBar::updateLabels() {
+    // 第 4 轮：帧号 / 帧率 / 时间码 / 蓝色帧号 pill 全删了（CC 说“都不要了”），
+    // 这里只同步刻度尺和入/出点数字框。帧号还在刻度尺顶上显示。
+    if (auto *ruler = static_cast<TimelineRuler *>(m_ruler)) {
+        ruler->setValues(m_total, m_frame, m_in, m_out);
+    }
+    if (m_inSpin) {
+        const QSignalBlocker blockIn(m_inSpin);
+        const QSignalBlocker blockOut(m_outSpin);
+        m_inSpin->setRange(0, qMax(0, m_total - 1));
+        m_outSpin->setRange(0, qMax(0, m_total - 1));
+        m_inSpin->setValue(m_in);
+        m_outSpin->setValue(m_out);
+    }
+}
+
+void TimelineBar::updatePlayButtons() {
+    const QString text = m_playing ? tr("❚❚") : tr("▶");
+    if (m_playAction) {
+        m_playAction->setText(text);
+    }
+}
+
+void TimelineBar::updatePrimaryButtons() {
+    const bool show = m_primaryState != PrimaryHidden;
+    if (m_primaryStart) {
+        m_primaryStart->setVisible(show && m_primaryState == PrimaryIdle);
+    }
+    if (m_primaryPause) {
+        m_primaryPause->setVisible(show && m_primaryState == PrimaryRunning);
+    }
+    if (m_primaryResume) {
+        m_primaryResume->setVisible(show && m_primaryState == PrimaryPaused);
+    }
+    if (m_primaryCancel) {
+        m_primaryCancel->setVisible(show && (m_primaryState == PrimaryRunning ||
+                                             m_primaryState == PrimaryPaused));
+    }
+}
+
+void TimelineBar::setPrimaryState(PrimaryState state) {
+    m_primaryState = state;
+    updatePrimaryButtons();
+}
+
+void TimelineBar::setPrimaryLabels(const QString &start, const QString &startTooltip,
+                                   const QString &pause, const QString &pauseTooltip,
+                                   const QString &resume, const QString &resumeTooltip,
+                                   const QString &cancel, const QString &cancelTooltip) {
+    // 文案走 QAction::setText / setToolTip（ActionButton 是 QAction 驱动的）。
+    // 空串 = 不改这一项。
+    auto apply = [](QAction *action, const QString &text, const QString &tip) {
+        if (!action) {
+            return;
+        }
+        if (!text.isEmpty()) {
+            action->setText(text);
+        }
+        if (!tip.isEmpty()) {
+            action->setToolTip(tip);
+        }
+    };
+    apply(m_primaryStartAction, start, startTooltip);
+    apply(m_primaryPauseAction, pause, pauseTooltip);
+    apply(m_primaryResumeAction, resume, resumeTooltip);
+    apply(m_primaryCancelAction, cancel, cancelTooltip);
+}
+
+void TimelineBar::setPrimaryEnabled(bool enabled) {
+    // 开始按钮的启用/禁用改 QAction（ActionButton 是 QAction 驱动的）。
+    // 没装模型时禁用，按钮是模板的禁用灰；装了模型就亮绿（Success）。
+    if (m_primaryStartAction) {
+        m_primaryStartAction->setEnabled(enabled);
+    }
+}
+
+bool TimelineBar::loop() const {
+    return m_loopAction && m_loopAction->isChecked();
+}
+
+void TimelineBar::setLoop(bool on) {
+    if (m_loopAction) {
+        m_loopAction->setChecked(on);
+    }
+}
+
+void TimelineBar::setRange(int inFrame, int outFrame) {
+    if (m_total <= 0) {
+        m_in = 0;
+        m_out = 0;
+        updateLabels();
+        return;
+    }
+    m_in = qBound(0, inFrame, m_total - 1);
+    m_out = qBound(m_in, outFrame, m_total - 1);
+    // 播放头在范围外就拉回入点，别让画面停在范围外。
+    if (m_frame < m_in || m_frame > m_out) {
+        m_frame = m_in;
+    }
+    updateLabels();
+}
+
+void TimelineBar::setFrames(int totalFrames, const QString &frameDir, double fps) {
+    Q_UNUSED(frameDir)  // 第 3 轮：缩略图条删了，帧文件夹不再用来取缩略图
+    m_total = qMax(0, totalFrames);
+    m_fps = fps > 0 ? fps : 25.0;
+    m_in = 0;
+    m_out = qMax(0, m_total - 1);
+    setFrame(qMin(m_frame, qMax(0, m_total - 1)));
+    updateLabels();
+}
+
+void TimelineBar::setFrame(int frame) {
+    m_frame = qBound(0, frame, qMax(0, m_total - 1));
+    updateLabels();
+}
+
+void TimelineBar::setPlaying(bool playing, int direction) {
+    if (m_total <= 1) {
+        return;  // 没帧可播，别假装在播
+    }
+    m_playing = playing;
+    m_direction = direction >= 0 ? 1 : -1;
+    updatePlayButtons();
+    if (m_playing) {
+        if (m_direction > 0 && m_frame >= m_out) {
+            setFrame(m_in);
+        } else if (m_direction < 0 && m_frame <= m_in) {
+            setFrame(m_out);
+        }
+        m_timer->start(qMax(16, static_cast<int>(1000.0 / m_fps)));
+    } else {
+        m_timer->stop();
+    }
+}
+
+void TimelineBar::onPlayToggled() {
+    if (m_playing) {
+        setPlaying(false, m_direction);
+    } else {
+        setPlaying(true, 1);
+    }
+}
+
+void TimelineBar::playPause() { onPlayToggled(); }
+void TimelineBar::playForward() {
+    if (m_playing && m_direction > 0) {
+        setPlaying(false, 1);  // 已经在正放，再按 L 停播（Fusion 习惯）
+    } else {
+        setPlaying(true, 1);
+    }
+}
+void TimelineBar::playReverse() {
+    if (m_playing && m_direction < 0) {
+        setPlaying(false, -1);
+    } else {
+        setPlaying(true, -1);
+    }
+}
+void TimelineBar::stopPlayback() { setPlaying(false, m_direction); }
+
+void TimelineBar::onStepFrame(int delta) {
+    stepFrame(delta);
+}
+
+void TimelineBar::stepFrame(int delta) {
+    if (m_total <= 0) {
+        return;
+    }
+    setFrame(m_frame + delta);
+    emit frameChanged(m_frame);
+}
+
+void TimelineBar::jumpFrames(int delta) { stepFrame(delta); }
+
+void TimelineBar::onJumpToStart() { jumpToRangeStart(); }
+void TimelineBar::onJumpToEnd() { jumpToRangeEnd(); }
+
+void TimelineBar::jumpToRangeStart() {
+    if (m_total <= 0) {
+        return;
+    }
+    setFrame(m_in);
+    emit frameChanged(m_frame);
+}
+
+void TimelineBar::jumpToRangeEnd() {
+    if (m_total <= 0) {
+        return;
+    }
+    setFrame(m_out);
+    emit frameChanged(m_frame);
+}
+
+void TimelineBar::onLoopToggled(bool on) {
+    Q_UNUSED(on)
+    // 循环只改开关状态，播放到出点时 onTick 里按它决定是回入点还是停。
+}
+
+void TimelineBar::onRulerSeek(int frame) {
+    setFrame(frame);
+    emit frameChanged(m_frame);
+}
+
+void TimelineBar::onRulerRangeChanged(int inFrame, int outFrame) {
+    setRange(inFrame, outFrame);
+    emit rangeChanged(m_in, m_out);
+}
+
+void TimelineBar::onTick() {
+    const int next = m_frame + m_direction;
+    if (m_direction > 0 && next > m_out) {
+        if (loop()) {
+            setFrame(m_in);
+            emit frameChanged(m_frame);
+            return;
+        }
+        setFrame(m_out);
+        emit frameChanged(m_frame);
+        setPlaying(false, 1);
+        return;
+    }
+    if (m_direction < 0 && next < m_in) {
+        if (loop()) {
+            setFrame(m_out);
+            emit frameChanged(m_frame);
+            return;
+        }
+        setFrame(m_in);
+        emit frameChanged(m_frame);
+        setPlaying(false, -1);
+        return;
+    }
+    setFrame(next);
+    emit frameChanged(m_frame);
+}
+
+}  // namespace PageShared

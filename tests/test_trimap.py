@@ -73,5 +73,28 @@ class TestTrimap(unittest.TestCase):
                 sys.modules["cv2"] = real
 
 
+    def test_apply_overlay(self):
+        # 画笔遮罩叠到 trimap 上：白=前景、黑=背景、灰=未知带、
+        # 透明（alpha=0）= 没画过，保持原值。
+        from trimap import apply_overlay
+        base = np.full((8, 8), 128, dtype=np.uint8)  # 全灰
+        overlay = np.zeros((8, 8, 4), dtype=np.uint8)
+        overlay[0:2, 0:2] = [255, 255, 255, 255]   # 白：前景
+        overlay[2:4, 0:2] = [0, 0, 0, 255]         # 黑：背景
+        overlay[4:6, 0:2] = [128, 128, 128, 255]   # 灰：未知带
+        overlay[6:8, 0:2] = [255, 255, 255, 0]     # 透明：没画过
+        out = apply_overlay(base, overlay)
+        self.assertEqual(int(out[0, 0]), 255)
+        self.assertEqual(int(out[2, 0]), 0)
+        self.assertEqual(int(out[4, 0]), 128)
+        self.assertEqual(int(out[6, 0]), 128)  # 透明像素保持原值
+        self.assertEqual(int(out[0, 4]), 128)  # 没画到的地方保持原值
+        # 输入不被改写。
+        self.assertEqual(int(base[0, 0]), 128)
+        # 尺寸对不上时原样返回，不报错。
+        bad = np.zeros((4, 4, 4), dtype=np.uint8)
+        self.assertTrue(np.array_equal(apply_overlay(base, bad), base))
+
+
 if __name__ == "__main__":
     unittest.main()

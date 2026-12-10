@@ -263,6 +263,32 @@ void PixelPaint::separator(QPainter &p,QPointF start,QPointF end,const QColor &c
     p.save();p.setRenderHint(QPainter::Antialiasing,false);
     p.fillRect(inverse.mapRect(physical),color);p.restore();
 }
+void PixelPaint::line(QPainter &p,QPointF start,QPointF end,const QColor &color,qreal width){
+    const auto transform=p.deviceTransform();bool invertible=false;
+    const auto inverse=transform.inverted(&invertible);if(!invertible)return;
+    const QPointF a=transform.map(start),b=transform.map(end);
+    const qreal scale=std::hypot(transform.m11(),transform.m12());
+    const qreal w=qMax<qreal>(1.,qRound(width*scale));
+    QRectF physical;
+    if(qFuzzyCompare(a.y()+1,b.y()+1))
+        physical=QRectF(qRound(qMin(a.x(),b.x())),qRound(a.y()-w/2),
+                        qRound(std::abs(b.x()-a.x())),w);
+    else if(qFuzzyCompare(a.x()+1,b.x()+1))
+        physical=QRectF(qRound(a.x()-w/2),qRound(qMin(a.y(),b.y())),
+                        w,qRound(std::abs(b.y()-a.y())));
+    else {
+        // 斜线：页面里没有斜线，这里只作兜底（画笔配方只留在这里）。
+        p.save();p.setPen(QPen(color,width));p.drawLine(start,end);p.restore();
+        return;
+    }
+    p.save();p.setRenderHint(QPainter::Antialiasing,false);
+    p.fillRect(inverse.mapRect(physical),color);p.restore();
+}
+void PixelPaint::dashedPath(QPainter &p,const QPainterPath &path,const QColor &color,qreal width){
+    p.save();p.setRenderHint(QPainter::Antialiasing);
+    p.setPen(QPen(color,width,Qt::DashLine));p.setBrush(Qt::NoBrush);
+    p.drawPath(path);p.restore();
+}
 void PixelPaint::artworkRing(QPainter &p,QPointF center,qreal radius,qreal width,const QColor &color){
     p.save();p.setRenderHint(QPainter::Antialiasing);p.setBrush(Qt::NoBrush);
     p.setPen(QPen(color,width));p.drawEllipse(center,radius,radius);p.restore();

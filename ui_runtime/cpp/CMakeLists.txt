@@ -366,7 +366,13 @@ add_library(frame_ui STATIC
   ui/windows/mattebox_model_manager.h ui/windows/mattebox_model_manager.cpp
   ui/windows/mattebox_shortcuts.h ui/windows/mattebox_shortcuts.cpp
   ui/pages/mattebox_pages.h
-  ui/pages/mattebox_page_shared.h ui/pages/mattebox_page_shared.cpp
+  ui/pages/mattebox_project.h
+  ui/pages/mattebox_page_utils.h ui/pages/mattebox_page_utils.cpp
+  ui/pages/mattebox_param_card.h ui/pages/mattebox_param_card.cpp
+  ui/pages/mattebox_model_select.h ui/pages/mattebox_model_select.cpp
+  ui/pages/mattebox_preview_label.h ui/pages/mattebox_preview_label.cpp
+  ui/pages/mattebox_compare_viewer.h ui/pages/mattebox_compare_viewer.cpp
+  ui/pages/mattebox_timeline_bar.h ui/pages/mattebox_timeline_bar.cpp
   ui/pages/mattebox_page_switch.h ui/pages/mattebox_page_switch.cpp
   ui/pages/mattebox_page_import.h ui/pages/mattebox_page_import.cpp
   ui/pages/mattebox_page_select.h ui/pages/mattebox_page_select.cpp
@@ -374,6 +380,8 @@ add_library(frame_ui STATIC
   ui/pages/mattebox_page_refine.h ui/pages/mattebox_page_refine.cpp
   ui/pages/mattebox_page_export.h ui/pages/mattebox_page_export.cpp
   ui/pages/mattebox_task_bar.h ui/pages/mattebox_task_bar.cpp
+  ui/pages/mattebox_tool_bar.h ui/pages/mattebox_tool_bar.cpp
+  ui/pages/mattebox_page_shell.h ui/pages/mattebox_page_shell.cpp
   runtime/mattebox_bridge_client.h runtime/mattebox_bridge_client.cpp
   runtime/mattebox_error_log.h runtime/mattebox_error_log.cpp
   ui/windows/child_window_host.h ui/windows/child_window_host.cpp
@@ -551,6 +559,10 @@ if(BUILD_TESTING)
   target_link_libraries(MatteboxPreviewLabelTests PRIVATE frame_ui Qt6::Test)
   set_target_properties(MatteboxPreviewLabelTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
   add_test(NAME mattebox_preview_label_resource COMMAND MatteboxPreviewLabelTests -o "${PROJECT_BINARY_DIR}/mattebox-preview-label-resource.txt,txt")
+  qt_add_executable(MatteboxViewerResourceTests ${PROJECT_SOURCE_DIR}/dev/tests/mattebox_viewer_resource_test.cpp)
+  target_link_libraries(MatteboxViewerResourceTests PRIVATE frame_ui Qt6::Test)
+  set_target_properties(MatteboxViewerResourceTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+  add_test(NAME mattebox_viewer_resource COMMAND MatteboxViewerResourceTests -o "${PROJECT_BINARY_DIR}/mattebox-viewer-resource.txt,txt")
   target_link_libraries(GpuCounterTests PRIVATE frame_ui Qt6::Test)
   set_target_properties(GpuCounterTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
   add_test(NAME gpu_counter_contract COMMAND GpuCounterTests -o "${PROJECT_BINARY_DIR}/gpu-counter-contract.txt,txt")

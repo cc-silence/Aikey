@@ -6,7 +6,17 @@
 // 工具栏那行（开始/停止/导出日志）整个拿掉：停止走时间轴的“取消”，
 // 导出日志走查看器顶栏。快捷键 Ctrl+R 开始抠像。
 
-#include "mattebox_page_shared.h"
+#include "mattebox_project.h"
+#include "mattebox_compare_viewer.h"
+#include "mattebox_timeline_bar.h"
+#include "mattebox_page_switch.h"
+#include "mattebox_task_bar.h"
+#include "../controls/action_button.h"
+#include "../controls/markdown_view.h"
+#include "../controls/option_select.h"
+#include "../controls/scale_slider.h"
+#include <QJsonArray>
+#include <QLabel>
 #include "../controls/task_progress.h"
 
 // 抠像页：MatAnyone 2 时间抠像。参数名见 docs/SPEC，默认值 5060 Ti 推荐。
@@ -42,6 +52,12 @@ private slots:
     void onTimelineFrameChanged(int frame);
     void onTimelineRangeChanged(int inFrame, int outFrame);
     void onExportLogClicked();
+    // 竖工具栏切模式：画笔 / trimap / 橡皮画进遮罩，手形 / 放大镜是
+    // 查看工具；套索 / 框选 / 取色笔在抠像页未接通，工具栏里是置灰的。
+    void onToolChanged(const QString &id);
+    // 画笔一笔松开：把遮罩存盘（trimap_overlay_%04d.png），精修页
+    // 读回来叠到 trimap 上。
+    void onTrimapChanged();
 
 private:
     void setBusy(bool busy);

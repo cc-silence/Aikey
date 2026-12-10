@@ -2234,7 +2234,111 @@
         }
       }
     },
-    "ui_runtime/cpp/ui/pages/mattebox_page_shared.h": {
+    "ui_runtime/cpp/ui/pages/mattebox_compare_viewer.h": {
+      "owner": "CompareViewer，owned by the visible MatteBox page；A 原片 + B 结果 + trimap 遮罩都归它",
+      "active_budget": {
+        "unit": "demand",
+        "bound": "每页一个查看器：最多两份预览 pixmap（A 原片 + B 结果，各最多 960x540x4 字节，约 2 MiB）加一份 trimap 遮罩（和原图同尺寸的 ARGB32）；前景/背景点列表只存坐标，不额外存图。"
+      },
+      "idle_budget": {
+        "unit": "demand",
+        "bound": "页面销毁后 0 份预览 pixmap；换帧/换视图时旧图被 setSourceImage/setResultImage/setTrimapOverlay 直接替换，不攒。"
+      },
+      "reuse": "setSourceImage/setResultImage/setTrimapOverlay 直接替换旧图；Qt 释放旧的那份。",
+      "invalidation": "换帧、换视图、换通道、重新导入都会调 setSourceImage/setResultImage 或 setTrimapOverlay 刷新；旧图随替换失效。",
+      "retirement": "图只活在查看器/画布成员里；页面销毁时查看器和图一起销毁，不进 QPixmapCache，不留全局缓存。",
+      "evidence": [
+        {
+          "file": "dev/tests/mattebox_viewer_resource_test.cpp",
+          "method": "compareViewerKeepsOnlyLatestSourceAndResult"
+        }
+      ],
+      "inventory": {
+        "raster": {
+          "sites": 2,
+          "sha256": "eaa88599bbf35b87a5bb228865ae4ba8ffd5026f560e5a85d2858579b6be4416"
+        }
+      }
+    },
+    "ui_runtime/cpp/ui/pages/mattebox_compare_viewer.cpp": {
+      "owner": "CompareViewer + Canvas，owned by the visible MatteBox page；画布只画查看器持有的那两份图",
+      "active_budget": {
+        "unit": "demand",
+        "bound": "每页一个查看器：最多两份预览 pixmap（A 原片 + B 结果，各最多 960x540x4 字节，约 2 MiB）加一份 trimap 遮罩（和原图同尺寸的 ARGB32）；前景/背景点列表只存坐标，不额外存图。"
+      },
+      "idle_budget": {
+        "unit": "demand",
+        "bound": "页面销毁后 0 份预览 pixmap；换帧/换视图时旧图被 setSourceImage/setResultImage/setTrimapOverlay 直接替换，不攒。"
+      },
+      "reuse": "setSourceImage/setResultImage/setTrimapOverlay 直接替换旧图；Qt 释放旧的那份。",
+      "invalidation": "换帧、换视图、换通道、重新导入都会调 setSourceImage/setResultImage 或 setTrimapOverlay 刷新；旧图随替换失效。",
+      "retirement": "图只活在查看器/画布成员里；页面销毁时查看器和图一起销毁，不进 QPixmapCache，不留全局缓存。",
+      "evidence": [
+        {
+          "file": "dev/tests/mattebox_viewer_resource_test.cpp",
+          "method": "compareViewerKeepsOnlyLatestSourceAndResult"
+        }
+      ],
+      "inventory": {
+        "raster": {
+          "sites": 5,
+          "sha256": "28b157578fd7e29b2793192921c36bf326acf1d02ce09472abcda62219a3fd45"
+        }
+      }
+    },
+    "ui_runtime/cpp/ui/pages/mattebox_page_matte.cpp": {
+      "owner": "MattePage：局部临时图，查看器持有的图归 CompareViewer",
+      "active_budget": {
+        "unit": "demand",
+        "bound": "页本身不持 pixmap 成员：QPixmap/QImage 只出现在 updateResultPreview/精修刷新这些局部函数里（每帧一份前景/alpha 临时图，各最多 960x540x4 字节，约 2 MiB），函数返回即释放；真正留着的图只在查看器里（见 CompareViewer 的预算）。"
+      },
+      "idle_budget": {
+        "unit": "demand",
+        "bound": "页面销毁后 0 份预览 pixmap；局部临时图随函数返回释放，不留。"
+      },
+      "reuse": "局部临时图每帧重建，不复用；查看器里的图由 setSourceImage/setResultImage 替换。",
+      "invalidation": "换帧、换视图、重新导入都会重建局部临时图并调查看器刷新；旧图随替换失效。",
+      "retirement": "局部临时图随函数返回释放；查看器里的图随页面销毁释放，不进 QPixmapCache。",
+      "evidence": [
+        {
+          "file": "dev/tests/mattebox_viewer_resource_test.cpp",
+          "method": "compareViewerKeepsOnlyLatestSourceAndResult"
+        }
+      ],
+      "inventory": {
+        "raster": {
+          "sites": 1,
+          "sha256": "ffc5d531f6c6d7ba6fc8e19a96a8f40d14515c11f925bb38ef302321adf86d2b"
+        }
+      }
+    },
+    "ui_runtime/cpp/ui/pages/mattebox_page_refine.cpp": {
+      "owner": "RefinePage：局部临时图，查看器持有的图归 CompareViewer",
+      "active_budget": {
+        "unit": "demand",
+        "bound": "页本身不持 pixmap 成员：QPixmap/QImage 只出现在 updateResultPreview/精修刷新这些局部函数里（每帧一份前景/alpha 临时图，各最多 960x540x4 字节，约 2 MiB），函数返回即释放；真正留着的图只在查看器里（见 CompareViewer 的预算）。"
+      },
+      "idle_budget": {
+        "unit": "demand",
+        "bound": "页面销毁后 0 份预览 pixmap；局部临时图随函数返回释放，不留。"
+      },
+      "reuse": "局部临时图每帧重建，不复用；查看器里的图由 setSourceImage/setResultImage 替换。",
+      "invalidation": "换帧、换视图、重新导入都会重建局部临时图并调查看器刷新；旧图随替换失效。",
+      "retirement": "局部临时图随函数返回释放；查看器里的图随页面销毁释放，不进 QPixmapCache。",
+      "evidence": [
+        {
+          "file": "dev/tests/mattebox_viewer_resource_test.cpp",
+          "method": "compareViewerKeepsOnlyLatestSourceAndResult"
+        }
+      ],
+      "inventory": {
+        "raster": {
+          "sites": 2,
+          "sha256": "5a906baeacd0c7882223eec24a556f306d79c8c11be665b5665a6a32e37a6804"
+        }
+      }
+    },
+    "ui_runtime/cpp/ui/pages/mattebox_preview_label.h": {
       "owner": "PreviewLabel（粗选页预览图），只持一份预览 pixmap",
       "active_budget": {
         "unit": "demand",
@@ -2257,32 +2361,6 @@
         "raster": {
           "sites": 1,
           "sha256": "4dc07126d395c801891376888c149fa5a214ce149d60d2e136a16697622df509"
-        }
-      }
-    },
-    "ui_runtime/cpp/ui/pages/mattebox_page_shared.cpp": {
-      "owner": "CompareViewer + TimelineBar, owned by the visible MatteBox page; PreviewLabel pixmap owned by the same shared module",
-      "active_budget": {
-        "unit": "demand",
-        "bound": "At most two preview pixmaps per visible viewer (source + result, each scaled to at most 960 x 540 x 4 bytes, about 2 MiB each) plus at most ten timeline thumbnails of 72 x 40 x 4 bytes; no retained full-resolution frame pixmap."
-      },
-      "idle_budget": {
-        "unit": "demand",
-        "bound": "No preview pixmap retained after the page is destroyed (pages are destroyed on navigation); at most one empty viewer and one empty timeline per page while no video is imported."
-      },
-      "reuse": "setSourceImage/setResultImage replace the previous pixmap; Qt frees the old one. Thumbnails are rebuilt only when setFrames is called.",
-      "invalidation": "New frame, new view mode, or new video replaces both pixmaps; page destruction drops the viewer and its pixmaps.",
-      "retirement": "Pixmaps live only in the viewer/canvas members and thumbnail labels; nothing is cached globally and nothing survives page destruction.",
-      "evidence": [
-        {
-          "file": "dev/tests/mattebox_preview_label_test.cpp",
-          "method": "previewLabelKeepsOnlyLatestPixmap"
-        }
-      ],
-      "inventory": {
-        "raster": {
-          "sites": 2,
-          "sha256": "dcd12ccb2f68c5033c05db5bbaad6e9bcfcdf231a9ef55375f3a23f68d7777d1"
         }
       }
     }

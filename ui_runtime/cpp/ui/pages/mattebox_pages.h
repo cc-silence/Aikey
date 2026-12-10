@@ -46,6 +46,10 @@ class QMouseEvent;
 
 // 薄 umbrella：5 个页各有自己的头文件（mattebox_page_*.h），
 // 这里只负责一次性 include，旧代码 #include "mattebox_pages.h" 不用改。
+// 共享件已按职责拆成单独文件（见 docs/ARCHITECTURE.md 文件分工表）：
+// mattebox_project.h / mattebox_page_utils.h / mattebox_param_card.h /
+// mattebox_model_select.h / mattebox_compare_viewer.h /
+// mattebox_timeline_bar.h / mattebox_tool_bar.h / mattebox_page_shell.h。
 #include "mattebox_page_import.h"
 #include "mattebox_page_select.h"
 #include "mattebox_page_matte.h"

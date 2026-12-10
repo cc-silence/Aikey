@@ -26,7 +26,8 @@ def _validate_export_params(params):
     """导出参数校验：不在这里拦，错误会变成含糊的 INTERNAL_ERROR，
     或者更糟——静默写出错误的结果。"""
     fmt = params.get("format", "png_sequence")
-    if fmt not in ("png_sequence", "exr_sequence", "prores4444"):
+    if fmt not in ("png_sequence", "exr_sequence", "prores4444",
+                  "mp4_preview"):
         raise BridgeError("EXPORT_UNKNOWN_FORMAT", "不支持的导出格式：%s" % fmt)
     out_dir = params.get("out_dir", "")
     if not out_dir:
@@ -125,12 +126,27 @@ def do_export(params):
             % ("EXR" if fmt == "exr_sequence" else "ProRes 4444",
                "EXR" if fmt == "exr_sequence" else "ProRes 4444"))
     os.makedirs(out_dir, exist_ok=True)
+    # 导出范围：只导时间轴入/出点那段（段内帧号，默认整段）。
+    # in_frame/out_frame 是导出页时间轴的范围，记在工程 rangeIn/rangeOut。
+    in_frame = params.get("in_frame", 0)
+    out_frame = params.get("out_frame", -1)
+    try:
+        in_frame = int(in_frame)
+        out_frame = int(out_frame)
+    except (TypeError, ValueError):
+        raise BridgeError("PARAM_INVALID",
+                          "导出范围 in_frame/out_frame 不是数字。")
+    if in_frame < 0 or out_frame < -1 or (out_frame >= 0 and out_frame < in_frame):
+        raise BridgeError("PARAM_INVALID",
+                          "导出范围不对：in_frame=%d out_frame=%d（out_frame=-1 表示到段尾）。"
+                          % (in_frame, out_frame))
     # 停止标志：导出在工作线程里跑，stopTask 置位后各写出函数逐帧查它。
     stop_event = current_stop_event()
     try:
         return _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
                                 bit_depth, compression, export_fg,
-                                export_alpha, stop_event)
+                                export_alpha, stop_event,
+                                in_frame=in_frame, out_frame=out_frame)
     except exporters.ExportStopped as e:
         # 半截序列留在原地，但回 TASK_STOPPED，别当完成。
         raise BridgeError(
@@ -142,23 +158,43 @@ def do_export(params):
 
 def _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
                      bit_depth, compression, export_fg, export_alpha,
-                     stop_event):
+                     stop_event, in_frame=0, out_frame=-1):
     fg_pattern = params.get("fg_pattern", "")
     alpha_pattern = params.get("alpha_pattern", "")
+    # 范围切片：文件列表按段内帧号切 [in_frame, out_frame]（-1 = 到段尾）；
+    # ProRes/MP4 是 ffmpeg 直接读 pattern，用 -start_number / -frames:v 截。
+    def _slice(files):
+        if not files:
+            return files
+        end = len(files) if out_frame < 0 else min(out_frame + 1, len(files))
+        return files[in_frame:end]
+
+    if fmt == "mp4_preview":
+        # MP4 预览当独立格式：只出预览视频，不当正式输出。
+        out_path = os.path.join(out_dir, prefix + "_preview.mp4")
+        fg_files = _slice(_expand_pattern(fg_pattern))
+        al_files = _slice(_expand_pattern(alpha_pattern))
+        _check_sequences(fg_files, al_files, fg_pattern, alpha_pattern)
+        exporters.export_mp4_preview(
+            fg_pattern, alpha_pattern, out_path, fps=fps,
+            stop_event=stop_event, in_frame=in_frame, out_frame=out_frame)
+        return {"files": [out_path], "frames": len(fg_files),
+                "out_path": out_path, "preview_mp4": out_path}
     if fmt == "prores4444":
         out_path = os.path.join(out_dir, prefix + "_prores4444.mov")
-        fg_files = _expand_pattern(fg_pattern)
-        al_files = _expand_pattern(alpha_pattern)
+        fg_files = _slice(_expand_pattern(fg_pattern))
+        al_files = _slice(_expand_pattern(alpha_pattern))
         # 以前 ProRes 只查“文件存在”，不查两路帧数一样：帧数不一样时
         # ffmpeg 的 alphamerge 会静默按短的那路截断/错位，出坏片。
         _check_sequences(fg_files, al_files, fg_pattern, alpha_pattern)
         exporters.export_prores4444(fg_pattern, alpha_pattern, out_path,
-                                    fps=fps, stop_event=stop_event)
+                                    fps=fps, stop_event=stop_event,
+                                    in_frame=in_frame, out_frame=out_frame)
         result = {"files": [out_path], "frames": len(fg_files),
                   "out_path": out_path}
     elif fmt == "png_sequence":
-        fg_files = _expand_pattern(fg_pattern)
-        al_files = _expand_pattern(alpha_pattern)
+        fg_files = _slice(_expand_pattern(fg_pattern))
+        al_files = _slice(_expand_pattern(alpha_pattern))
         # B20：只导一边时别查另一边——以前 _check_sequences 要求两路
         # 都在，alpha 损坏/尺寸不对也会让“只导前景”失败，违背单导承诺。
         if export_fg:
@@ -179,8 +215,8 @@ def _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
             files.extend([p for p in pair if p])
         result = {"files": files, "frames": len(written), "out_path": out_dir}
     else:  # exr_sequence
-        fg_files = _expand_pattern(fg_pattern)
-        al_files = _expand_pattern(alpha_pattern)
+        fg_files = _slice(_expand_pattern(fg_pattern))
+        al_files = _slice(_expand_pattern(alpha_pattern))
         _check_sequences(fg_files, al_files, fg_pattern, alpha_pattern)
         written = exporters.write_exr_sequence(
             fg_files, al_files, out_dir, prefix,
@@ -188,7 +224,10 @@ def _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
             stop_event=stop_event)
         result = {"files": written, "frames": len(written), "out_path": out_dir}
     # MP4 预览（导出页勾选时才出）：黑底合成，只看效果，不当正式输出。
+    # 格式本身就是 MP4 预览时不再重复出一份。
     preview_mp4 = params.get("preview_mp4", False)
+    if fmt == "mp4_preview":
+        return result
     if isinstance(preview_mp4, str):
         preview_mp4 = preview_mp4.lower() in ("1", "true", "yes")
     if preview_mp4:

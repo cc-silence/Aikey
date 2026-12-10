@@ -87,7 +87,9 @@
       "api": "EntrySlide",
       "category": 0,
       "use": "EntrySlide::start(",
-      "variants": ["entry-slide"]
+      "variants": [
+        "entry-slide"
+      ]
     },
     {
       "header": "activity_sweep.h",
@@ -156,7 +158,9 @@
       "api": "ColorPalettePopup",
       "category": 4,
       "use": "new ColorPalettePopup",
-      "variants": ["palette-with-presets"]
+      "variants": [
+        "palette-with-presets"
+      ]
     },
     {
       "header": "color_wheel.h",
@@ -176,7 +180,11 @@
       "api": "FileTable",
       "category": 7,
       "use": "new FileTable",
-      "variants": ["table-inline-add", "table-row-commands", "table-card-list"]
+      "variants": [
+        "table-inline-add",
+        "table-row-commands",
+        "table-card-list"
+      ]
     },
     {
       "header": "file_browser.h",
@@ -237,7 +245,15 @@
       "api": "SelectionSlide",
       "carrier": "SegmentedControl",
       "reason": "The segment and sidebar samples exercise one shared backing-store highlight animation and its lifetime.",
-      "reuse_review": {"reviewed": ["SideNavigation", "SegmentedControl", "EntrySlide"], "missing_capability": "Share selection geometry motion without taking page snapshots or moving interactive widgets.", "matrix": "Selection motion review"}
+      "reuse_review": {
+        "reviewed": [
+          "SideNavigation",
+          "SegmentedControl",
+          "EntrySlide"
+        ],
+        "missing_capability": "Share selection geometry motion without taking page snapshots or moving interactive widgets.",
+        "matrix": "Selection motion review"
+      }
     },
     {
       "header": "markdown_view.h",
@@ -278,7 +294,11 @@
       "api": "PageTitle",
       "category": 5,
       "use": "new PageTitle",
-      "variants": ["page-title", "brand-title", "section-title"]
+      "variants": [
+        "page-title",
+        "brand-title",
+        "section-title"
+      ]
     },
     {
       "header": "popup_surface.h",
@@ -358,21 +378,37 @@
       "api": "Surface",
       "category": 6,
       "use": "new Surface",
-      "variants": ["surface-default", "surface-interactive", "surface-perspective"]
+      "variants": [
+        "surface-default",
+        "surface-interactive",
+        "surface-perspective"
+      ]
     },
     {
       "header": "task_progress.h",
       "api": "TaskProgress",
       "category": 2,
       "use": "new TaskProgress",
-      "variants": ["progress-standard", "progress-thin"]
+      "variants": [
+        "progress-standard",
+        "progress-thin"
+      ]
     },
     {
       "header": "status_badge.h",
       "api": "StatusBadge",
       "category": 6,
       "use": "new StatusBadge",
-      "reuse_review": {"reviewed": ["ActionButton", "SelectableLabel", "Surface", "TaskProgress"], "missing_capability": "Passive semantic status pill with a dot and no command interaction.", "matrix": "Status component review"}
+      "reuse_review": {
+        "reviewed": [
+          "ActionButton",
+          "SelectableLabel",
+          "Surface",
+          "TaskProgress"
+        ],
+        "missing_capability": "Passive semantic status pill with a dot and no command interaction.",
+        "matrix": "Status component review"
+      }
     },
     {
       "header": "text_input.h",
@@ -402,7 +438,11 @@
       "category": 5,
       "use": "new ElidedLabel",
       "reuse_review": {
-        "reviewed": ["UpdateCard", "SelectableLabel", "TaskProgress"],
+        "reviewed": [
+          "UpdateCard",
+          "SelectableLabel",
+          "TaskProgress"
+        ],
         "missing_capability": "Promote the existing update detail renderer so changing passive text does not change archive or update layout geometry.",
         "matrix": "Live progress review:"
       }
@@ -494,18 +534,6 @@
       "api": "ImageView",
       "category": 5,
       "use": "new ImageView"
-    },
-    {
-      "header": "mattebox_error_log.h",
-      "api": "MatteBoxErrorLog",
-      "carrier": "MatteboxBridgeClient",
-      "reason": "Per-window error logs (logs/<window>.log, errors only) shared by the 5 MatteBox pages, the model manager and the template demo; the bridge writes the same files. MatteBox-only, not a template control."
-    },
-    {
-      "header": "mattebox_task_bar.h",
-      "api": "MatteTaskBar",
-      "carrier": "MatteBox pages",
-      "reason": "Stop + export-log buttons shared by the 5 MatteBox pages so the stop/export logic is written once instead of copied five times. MatteBox-only, not a template control."
     }
   ]
 }

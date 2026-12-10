@@ -1,6 +1,10 @@
 // 抠像页实现：MatAnyone2 时间抠像。
 
 #include "mattebox_page_matte.h"
+#include "mattebox_page_utils.h"
+#include "mattebox_param_card.h"
+#include "mattebox_model_select.h"
+#include "mattebox_page_shell.h"
 #include "mattebox_page_switch.h"
 #include "../windows/mattebox_shortcuts.h"
 
@@ -21,7 +25,6 @@
 #include <QLabel>
 #include "../controls/task_progress.h"
 #include <QKeySequence>
-#include <QScrollArea>
 #include <QShortcut>
 #include <QtMath>
 #include <QVBoxLayout>
@@ -108,24 +111,11 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     if (deflickerValue) {
         deflickerValue->setEnabled(false);
     }
-    // 开关行：中文标签左、开关右对齐（和参考图一致）。
-    auto switchRow = [](const QString &label, PageShared::Switch *sw,
-                        const QString &tooltip) {
-        auto *row = new QHBoxLayout();
-        row->setContentsMargins(0, 6, 0, 6);  // 第 3 轮：开关行上下留空，别贴着
-        row->setSpacing(8);
-        auto *text = new QLabel(label);
-        text->setToolTip(tooltip);
-        sw->setToolTip(tooltip);
-        row->addWidget(text);
-        row->addStretch();
-        row->addWidget(sw);
-        return row;
-    };
-    QHBoxLayout *longTermRow = switchRow(
+    // 开关行是公用的 switchRow（中文标签左、开关右对齐），别各写一份。
+    QHBoxLayout *longTermRow = PageShared::switchRow(
         tr("长期记忆"), m_longTerm,
         tr("长期记忆（long-term memory）：长镜头开，短镜头可关。默认开。Phase 2 接入，本版先置灰。"));
-    QHBoxLayout *temporalRow = switchRow(
+    QHBoxLayout *temporalRow = PageShared::switchRow(
         tr("时间平滑"), m_temporalSmooth,
         tr("时间平滑（temporal smooth）：平掉逐帧闪烁。默认开。"));
     // 控制门禁：进度条归 TaskProgress 管，页面不准自己建原生进度条。
@@ -138,13 +128,12 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_outputView->setVisible(false);
     m_statusLabel = new QLabel(tr("就绪"), this);
 
-    auto *mainLayout = new QHBoxLayout(this);
-    mainLayout->setContentsMargins(8, 8, 8, 8);
-    mainLayout->setSpacing(8);
-    auto *centre = new QVBoxLayout();
+    // 骨架是公用的 makePageShell（中间 + 右边 280px 参数区），别各写一份。
+    // centre 是骨架中间区域 widget 上的布局（查看器 + 时间轴放这里）。
+    PageShared::PageShell shell = PageShared::makePageShell(this);
+    auto *centre = new QVBoxLayout(shell.centre);
     centre->setSpacing(8);
-    auto *right = new QVBoxLayout();
-    right->setSpacing(8);  // 第 4 轮：卡和卡之间留 8（第 3 轮的 16 太松）
+    auto *right = shell.rightContent;
 
     // 第 3 轮：左上那行工具栏（开始抠像 / 停止 / 导出日志）整个拿掉。
     // 开始按钮在时间轴行最右（绿色大按钮），停止是它旁边的“取消”，
@@ -163,6 +152,43 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     // 第 4 轮：B 默认看 Alpha（参考图 B：Alpha 蒙版）。以前默认是原片，
     // B 和 A 显示同一张图，擦除线毫无意义，v3 截图里 B 角标“原片”就是这么来的。
     m_viewer->setViewMode(2);
+    // 竖工具栏（参考图：紧贴查看器右侧，从上到下画笔 / trimap 网格 /
+    // 橡皮 / 套索 / 框选 / 取色笔 / 手形 / 放大镜，画笔默认选中蓝高亮）。
+    // 画笔 / trimap / 橡皮画进遮罩（和精修页同一个 trimap_overlay_%04d.png，
+    // 切到精修页时读回来），手形 / 放大镜是查看工具；套索 / 框选 /
+    // 取色笔在抠像页没有对应的桥参数（抠像跑整段，不接选区；去溢色
+    // 取色在精修页），按“没接通的按钮置灰 + tooltip 写明原因”的规矩
+    // 置灰，不做点了没反应的假按钮。
+    m_viewer->setTools({
+        {QStringLiteral("brush"), QStringLiteral("brush"),
+         tr("画笔"), tr("在边缘上画确定前景（白）：只让 ViTMatte 重算画过的地方。"),
+         QString(), true, true},
+        {QStringLiteral("trimap"), QStringLiteral("trimap"),
+         tr("trimap"), tr("在边缘上画未知带（灰）：只让 ViTMatte 重算画过的那条带。"),
+         QString(), true, true},
+        {QStringLiteral("eraser"), QStringLiteral("eraser"),
+         tr("橡皮"), tr("擦掉画过的笔迹（恢复成未画过）。"),
+         QString(), true, true},
+        {QStringLiteral("lasso"), QStringLiteral("lasso"),
+         tr("套索"), tr("套索选区是 Phase 2，本版抠像页未接通（抠像跑整段，不接选区）。"),
+         QString(), false, true},
+        {QStringLiteral("marquee"), QStringLiteral("marquee"),
+         tr("框选"), tr("框选是 Phase 2，本版抠像页未接通（抠像跑整段，不接选区；框选在粗选页）。"),
+         QString(), false, true},
+        {QStringLiteral("eyedropper"), QStringLiteral("eyedropper"),
+         tr("取色笔"), tr("去溢色取色是 Phase 2，本版未接通（取色在精修页）。"),
+         QString(), false, true},
+        {QStringLiteral("hand"), QStringLiteral("hand"),
+         tr("手形"), tr("拖动平移画面（只在固定缩放时有效）。"),
+         QString(), true, true},
+        {QStringLiteral("zoom"), QStringLiteral("zoom"),
+         tr("放大镜"), tr("左键放大一档，右键缩小一档。"),
+         QString(), true, true},
+    });
+    connect(m_viewer, &PageShared::CompareViewer::currentToolChanged, this,
+            &MattePage::onToolChanged);
+    connect(m_viewer, &PageShared::CompareViewer::trimapChanged, this,
+            &MattePage::onTrimapChanged);
     connect(m_viewer, &PageShared::CompareViewer::exportLogClicked, this,
             &MattePage::onExportLogClicked);
     connect(m_viewer, &PageShared::CompareViewer::fileDropped, this,
@@ -188,19 +214,12 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     // 第 3 轮：下拉框占整行宽（标签在上面、框在下面），别和标签挤一行——
     // 以前“预设”那行框只有 150 像素，“1080p 画质（默认推荐）”被截成
     // “1080p 画质（默…”，处理尺寸也一样。整行宽 240 像素，全名放得下。
-    auto fullWidthRow = [](QVBoxLayout *card, const QString &label,
-                           QWidget *control, const QString &tooltip) {
-        auto *text = new QLabel(label);
-        text->setToolTip(tooltip);
-        control->setToolTip(tooltip);
-        card->addWidget(text);
-        card->addWidget(control);
-    };
+    // 下拉行是公用的 makeFullWidthRow，别各写一份。
     QVBoxLayout *modelCard = nullptr;
     auto *modelCardBox = PageShared::makeParamCard(tr("模型"), this, &modelCard);
-    fullWidthRow(modelCard, tr("预设"), m_presetCombo,
+    PageShared::makeFullWidthRow(modelCard, tr("预设"), m_presetCombo,
                  tr("预设：一键套一组参数，套完还能再单项改。"));
-    fullWidthRow(modelCard, tr("模型"), m_modelCombo,
+    PageShared::makeFullWidthRow(modelCard, tr("模型"), m_modelCombo,
                  tr("模型：本版只能用 MatAnyone / MatAnyone 2（RVM 是 Phase 2 未接通）。"));
     // 没装模型时不列假条目，只显示这行提示（CC 2026-12-10 确认：
     // 下拉只列已下载的模型）。
@@ -216,7 +235,7 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     processCard->addLayout(warmupRow);
     processCard->addLayout(erodeRow);
     processCard->addLayout(dilateRow);
-    fullWidthRow(processCard, tr("处理尺寸"), m_maxSizeCombo,
+    PageShared::makeFullWidthRow(processCard, tr("处理尺寸"), m_maxSizeCombo,
                  tr("处理尺寸（max-size）：短边超过这个值就降采样。1080p 默认 1080，4K 代理 1280；显存不够降到 720。"));
     right->addWidget(processCardBox);
 
@@ -234,18 +253,6 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     // 第 3 轮：右边的“预览”卡拿掉了——预览切换搬到查看器顶栏中间，
     // 只留一处，不留两处。
     right->addStretch();
-
-    auto *rightScroll = new QScrollArea(this);
-    rightScroll->setFrameShape(QFrame::NoFrame);
-    rightScroll->setWidgetResizable(true);
-    rightScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    auto *rightBody = new QWidget(this);
-    rightBody->setLayout(right);
-    rightScroll->setWidget(rightBody);
-    rightScroll->setFixedWidth(280);
-
-    mainLayout->addLayout(centre, 3);
-    mainLayout->addWidget(rightScroll);
 
     connect(m_presetCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &MattePage::onPresetChanged);
@@ -404,6 +411,14 @@ void MattePage::updateResultPreview() {
         m_viewer->setSourceImage(source.scaled(960, 540, Qt::KeepAspectRatio,
                                                Qt::SmoothTransformation));
         m_viewer->setImageSize(source.size());
+    }
+    // 画过的遮罩（trimap_overlay_%04d.png）：切到这帧时读回来显示，
+    // 画笔接着画；没画过就是空图，不显示。
+    if (!m_project->outDir.isEmpty()) {
+        const QString overlayPath = PageShared::trimapOverlayPath(
+            m_project->outDir, frame);
+        const QImage overlay = PageShared::loadTrimapOverlay(overlayPath);
+        m_viewer->setTrimapOverlay(overlay);
     }
     // B 显示什么由视图切换定；没跑出结果时 B 留空，查看器显示“还没有结果”，不画假图。
     const int view = m_viewer->viewMode();
@@ -682,12 +697,40 @@ void MattePage::onTimelineRangeChanged(int inFrame, int outFrame) {
     m_statusLabel->setText(tr("渲染范围：第 %1 – %2 帧").arg(inFrame).arg(outFrame));
 }
 
-void MattePage::onExportLogClicked() {
-    const QString message = MatteBoxErrorLog::exportLog(QStringLiteral("matte"), this);
-    // 空字符串 = 用户在保存框里点了取消，状态不用改。
-    if (!message.isEmpty()) {
-        m_statusLabel->setText(message);
+void MattePage::onToolChanged(const QString &id) {
+    // 竖工具栏切模式：画笔 / trimap / 橡皮画进遮罩，手形 / 放大镜
+    // 是查看工具。套索 / 框选 / 取色笔在抠像页未接通，工具栏里是
+    // 置灰的，点不到这里；万一点到了也只提示，不装样子。
+    if (id == QStringLiteral("brush")) {
+        m_viewer->setToolMode(PageShared::CompareViewer::ToolBrush);
+    } else if (id == QStringLiteral("trimap")) {
+        m_viewer->setToolMode(PageShared::CompareViewer::ToolTrimap);
+    } else if (id == QStringLiteral("eraser")) {
+        m_viewer->setToolMode(PageShared::CompareViewer::ToolEraser);
+    } else if (id == QStringLiteral("hand")) {
+        m_viewer->setToolMode(PageShared::CompareViewer::ToolHand);
+    } else if (id == QStringLiteral("zoom")) {
+        m_viewer->setToolMode(PageShared::CompareViewer::ToolZoom);
+    } else {
+        m_statusLabel->setText(tr("这个工具是 Phase 2，本版抠像页还没接通。"));
     }
+}
+
+void MattePage::onTrimapChanged() {
+    // 画笔一笔松开：把遮罩存盘（trimap_overlay_%04d.png），精修时
+    // runner 叠到 trimap 上；切到这帧时 updateResultPreview 会读回来。
+    if (m_project->outDir.isEmpty()) {
+        return;
+    }
+    const int frame = m_timeline ? m_timeline->frame() : 0;
+    const QString path = PageShared::trimapOverlayPath(m_project->outDir, frame);
+    if (!PageShared::saveTrimapOverlay(m_viewer->trimapOverlay(), path)) {
+        m_statusLabel->setText(tr("遮罩存不下来：%1").arg(path));
+    }
+}
+
+void MattePage::onExportLogClicked() {
+    PageShared::exportLogFor(QStringLiteral("matte"), this, m_statusLabel);
 }
 
 void MattePage::setView(int index) {
@@ -730,14 +773,14 @@ void MattePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &payl
         }
         if (ok) {
             const QJsonArray models = payload.value(QStringLiteral("models")).toArray();
-            const QString saved = PageShared::settingsValue("mattebox/matte/model",
-                                                 "matanyone2").toString();
-            // CC 2026-12-10 确认：下拉只列已下载的模型（fillInstalledModels
-            // 会把没装的、跑不了的全过滤掉）。一个都没装时显示提示行，
-            // 而不是把“（未下载）”的条目列出来当可选。
-            const int installedCount = PageShared::fillInstalledModels(
-                m_modelCombo, models, QStringLiteral("matanyone2"), saved);
-            m_modelHint->setVisible(installedCount == 0);
+            // CC 2026-12-10 确认：下拉只列已下载的模型。applyInstalledModels
+            // 一次做完填下拉 + 提示行显隐（一个都没装时显示提示行，
+            // 而不是把“（未下载）”的条目列出来当可选）。
+            const int installedCount = PageShared::applyInstalledModels(
+                m_modelCombo, models, QStringLiteral("matanyone2"),
+                PageShared::settingsValue("mattebox/matte/model",
+                                          "matanyone2").toString(),
+                m_modelHint);
             m_timeline->setPrimaryEnabled(installedCount > 0);
             // 模型读回来了，接着问桥要预设（getDefaults）：预设不能在
             // 界面里硬编码，见 loadPresets。
