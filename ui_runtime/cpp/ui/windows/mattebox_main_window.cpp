@@ -33,6 +33,7 @@
 #include <QMessageBox>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QScreen>
 #include <QVBoxLayout>
 
 // 第 27 轮补：拆模型管理时留下的孤括号——原来这里开着一个
@@ -282,9 +283,13 @@ void MatteBoxMainWindow::showPage(int page) {
     }
     QWidget *content = nullptr;
     switch (page) {
-        case SideNavigation::ImportPage:
-            content = new ImportPage(m_bridge, m_project, m_viewport);
+        case SideNavigation::ImportPage: {
+            auto *importPage = new ImportPage(m_bridge, m_project, m_viewport);
+            connect(importPage, &ImportPage::goSelectPageRequested, this,
+                    [this] { navigateToPage(SideNavigation::SelectPage); });
+            content = importPage;
             break;
+        }
         case SideNavigation::SelectPage: {
             auto *selectPage = new SelectPage(m_bridge, m_project, m_viewport);
             connect(selectPage, &SelectPage::openModelManagerRequested, this,
@@ -396,6 +401,24 @@ void MatteBoxMainWindow::openModelManagerWindow() {
 
 void MatteBoxMainWindow::showSavedState() {
     FramelessWindow::showSavedState();
+    // 主窗口铺满屏：参考图是全屏深色界面，旧的 70% 宽小浮窗
+    // 在黑底上只占中间一块。已最大化就不再调一次。
+    if (!isMaximized()) {
+        showMaximized();
+    }
+    // 没窗口管理器的环境（Xvfb）里 setWindowState 只改标志位，
+    // 没人把窗口真正放大：直接按工作区几何摆满。Windows 下 DWM
+    // 已经把最大化窗口摆满了，这里是同一个矩形，不会动。
+    if (auto *screen = this->screen()) {
+        const QRect available = screen->availableGeometry();
+        if (geometry() != available) {
+            setGeometry(available);
+            // setGeometry 会把最大化标志清掉：再调一次最大化，
+            // 让模板按最大化算阴影边距（0），内容真正贴满工作区，
+            // 不留 38px 黑边。只改标志位，不再动几何。
+            showMaximized();
+        }
+    }
 }
 
 void MatteBoxMainWindow::closeEvent(QCloseEvent *event) {

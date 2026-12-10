@@ -10,7 +10,7 @@
 SegmentedControl::SegmentedControl(const QStringList &labels, QWidget *parent)
     : QWidget(parent), m_group(new QActionGroup(this)) {
   setObjectName("segmentedControl"); setProperty("scaleManaged", true);
-  auto *layout = new QHBoxLayout(this); layout->setSizeConstraint(QLayout::SetFixedSize);
+  auto *layout = new QHBoxLayout(this); layout->setSizeConstraint(QLayout::SetMinAndMaxSize);
   const auto metrics = [this,layout] {
     const int inset = Theme::dp(3);
     layout->setContentsMargins(inset,inset,inset,inset);

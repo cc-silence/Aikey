@@ -9,6 +9,7 @@
 // 快捷键 Ctrl+R 开始抠像。
 
 class MatteboxBridgeClient;
+class SegmentedControl;
 
 class MattePage final : public QWidget {
     Q_OBJECT
@@ -44,17 +45,22 @@ private:
     QJsonArray m_presets;  // B7：从桥的 getDefaults 读来的预设，别在界面
                            // 里另写一份硬编码，否则两边迟早漂移。
     QComboBox *m_modelCombo = nullptr;
-    QSpinBox *m_warmup = nullptr;
-    QSpinBox *m_erode = nullptr;
-    QSpinBox *m_dilate = nullptr;
+    // 参数行都是 PageShared 的公用滑条（makeSliderRow）：标签左、
+    // 滑条中间、数值右对齐；页里不自己拼滑条。
+    // 平滑强度是 0-100 的滑条，存取时 /100 换算成 0.00-1.00。
+    QSlider *m_warmup = nullptr;
+    QSlider *m_erode = nullptr;
+    QSlider *m_dilate = nullptr;
     QComboBox *m_maxSizeCombo = nullptr;
-    QSpinBox *m_memoryFrames = nullptr;
-    QCheckBox *m_longTerm = nullptr;
-    QSpinBox *m_anchorEvery = nullptr;
-    QCheckBox *m_temporalSmooth = nullptr;
-    QDoubleSpinBox *m_smoothStrength = nullptr;
-    QSpinBox *m_deflicker = nullptr;
-    QComboBox *m_previewCombo = nullptr;
+    QSlider *m_memoryFrames = nullptr;
+    PageShared::Switch *m_longTerm = nullptr;
+    QSlider *m_anchorEvery = nullptr;
+    PageShared::Switch *m_temporalSmooth = nullptr;
+    QSlider *m_smoothStrength = nullptr;
+    QSlider *m_deflicker = nullptr;
+    // 预览切换：SegmentedControl 原片 / 前景 / Alpha / 合成，
+    // 点哪个 B 就显示哪个（以前是置灰的下拉）。
+    SegmentedControl *m_previewSeg = nullptr;
     ActionButton *m_matteButton = nullptr;
     // 界面重设计：中间大画面（默认 A/B 擦除）+ 底部时间轴 + 右边卡片。
     PageShared::CompareViewer *m_viewer = nullptr;

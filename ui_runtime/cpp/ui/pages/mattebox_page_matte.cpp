@@ -1,15 +1,15 @@
 // 抠像页实现：MatAnyone2 时间抠像。
 
 #include "mattebox_page_matte.h"
+#include "mattebox_page_switch.h"
 
 #include "../../runtime/mattebox_bridge_client.h"
 #include "../../runtime/mattebox_error_log.h"
 #include "../controls/action_button.h"
 #include "../controls/markdown_view.h"
-#include <QCheckBox>
+#include "../controls/segmented_control.h"
 #include <QComboBox>
 #include <QDir>
-#include <QDoubleSpinBox>
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QJsonArray>
@@ -18,7 +18,7 @@
 #include <QKeySequence>
 #include <QScrollArea>
 #include <QShortcut>
-#include <QSpinBox>
+#include <QSlider>
 #include <QtMath>
 #include <QVBoxLayout>
 
@@ -36,15 +36,21 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     // B-L4：以前 tooltip 说“RVM 是商用安全备选”——RVM 是 Phase 2 未接通，
     // 本版只能用 MatAnyone / MatAnyone 2，别让用户以为 RVM 能当备选。
     m_modelCombo->setToolTip(tr("模型：本版只能用 MatAnyone / MatAnyone 2（RVM 是 Phase 2 未接通）。"));
-    m_warmup = new QSpinBox(this);
-    m_warmup->setRange(0, 30);
-    m_warmup->setToolTip(tr("预热帧数（warmup）：首帧重复跑的次数。默认 10；首帧不稳调大。范围 0-30。"));
-    m_erode = new QSpinBox(this);
-    m_erode->setRange(0, 30);
-    m_erode->setToolTip(tr("腐蚀（erode）：把 mask 往里缩的像素数。默认 10；头发在 mask 里面就调大。范围 0-30。"));
-    m_dilate = new QSpinBox(this);
-    m_dilate->setRange(0, 30);
-    m_dilate->setToolTip(tr("膨胀（dilate）：把 mask 往外扩的像素数。默认 10；边缘丢了就调大。范围 0-30。"));
+    // 参数行全部走 PageShared 的公用滑条（makeSliderRow）：中文标签左、
+    // 滑条中间、数值右对齐；页里不自己拼滑条。英文只放 tooltip 里。
+    // 注意：这里只建滑条、记行布局，值由后面的 loadParams() 从配置里恢复。
+    QHBoxLayout *warmupRow = PageShared::makeSliderRow(
+        tr("预热帧数"), 0, 30, 1, 10, QString(),
+        tr("预热帧数（warmup）：首帧重复跑的次数。默认 10；首帧不稳调大。范围 0-30。"),
+        &m_warmup);
+    QHBoxLayout *erodeRow = PageShared::makeSliderRow(
+        tr("腐蚀"), 0, 30, 1, 10, QStringLiteral("px"),
+        tr("腐蚀（erode）：把 mask 往里缩的像素数。默认 10；头发在 mask 里面就调大。范围 0-30。"),
+        &m_erode);
+    QHBoxLayout *dilateRow = PageShared::makeSliderRow(
+        tr("膨胀"), 0, 30, 1, 10, QStringLiteral("px"),
+        tr("膨胀（dilate）：把 mask 往外扩的像素数。默认 10；边缘丢了就调大。范围 0-30。"),
+        &m_dilate);
     m_maxSizeCombo = new QComboBox(this);
     m_maxSizeCombo->addItem(tr("1080（1080p 默认）"), 1080);
     m_maxSizeCombo->addItem(tr("720（快速）"), 720);
@@ -52,38 +58,70 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_maxSizeCombo->addItem(tr("1280（4K 代理）"), 1280);
     m_maxSizeCombo->addItem(tr("原片（不限）"), -1);
     m_maxSizeCombo->setToolTip(tr("处理尺寸（max-size）：短边超过这个值就降采样。1080p 默认 1080，4K 代理 1280；显存不够降到 720。"));
-    m_memoryFrames = new QSpinBox(this);
-    m_memoryFrames->setRange(1, 32);
-    m_memoryFrames->setToolTip(tr("短期记忆帧数（memory frames）：越多时间越稳、显存越大。默认 8。Phase 2 接入，本版先置灰。"));
+    QLabel *memoryValue = nullptr;
+    QHBoxLayout *memoryRow = PageShared::makeSliderRow(
+        tr("短期记忆帧数"), 1, 32, 1, 8, tr("帧"),
+        tr("短期记忆帧数（memory frames）：越多时间越稳、显存越大。默认 8。Phase 2 接入，本版先置灰。"),
+        &m_memoryFrames, &memoryValue);
     m_memoryFrames->setEnabled(false);
-    // 标签只留中文：带英文括号的长标签在 280 像素卡片里会被裁掉
-    // （截图里只剩“long-term mem”几个字），英文放 tooltip 里。
-    m_longTerm = new QCheckBox(tr("长期记忆"), this);
+    if (memoryValue) {
+        memoryValue->setEnabled(false);
+    }
+    // 两个开关也是公用的 PageShared::Switch（44x24 药丸，开蓝关灰）。
+    m_longTerm = new PageShared::Switch(this);
     m_longTerm->setToolTip(tr("长期记忆（long-term memory）：长镜头开，短镜头可关。默认开。Phase 2 接入，本版先置灰。"));
     m_longTerm->setEnabled(false);
-    m_anchorEvery = new QSpinBox(this);
-    m_anchorEvery->setRange(0, 240);
-    m_anchorEvery->setToolTip(tr("锚点间隔（帧）：长镜头每 N 帧加一个锚点帧，前后双向传。默认 48；0 表示只用第 0 帧。Phase 2 接入，本版先置灰。"));
+    QLabel *anchorValue = nullptr;
+    QHBoxLayout *anchorRow = PageShared::makeSliderRow(
+        tr("锚点间隔"), 0, 240, 1, 48, tr("帧"),
+        tr("锚点间隔（帧）：长镜头每 N 帧加一个锚点帧，前后双向传。默认 48；0 表示只用第 0 帧。Phase 2 接入，本版先置灰。"),
+        &m_anchorEvery, &anchorValue);
     m_anchorEvery->setEnabled(false);
-    m_temporalSmooth = new QCheckBox(tr("时间平滑"), this);
+    if (anchorValue) {
+        anchorValue->setEnabled(false);
+    }
+    m_temporalSmooth = new PageShared::Switch(this);
     m_temporalSmooth->setToolTip(tr("时间平滑（temporal smooth）：平掉逐帧闪烁。默认开。"));
-    m_smoothStrength = new QDoubleSpinBox(this);
-    m_smoothStrength->setRange(0.0, 1.0);
-    m_smoothStrength->setSingleStep(0.05);
-    m_smoothStrength->setToolTip(tr("平滑强度：0-1，默认 0.55；越大越稳，越大越糊。"));
-    m_deflicker = new QSpinBox(this);
-    m_deflicker->setRange(0, 2);
-    m_deflicker->setToolTip(tr("去闪烁半径：0 关，1 是 3 帧中值，2 是 5 帧。默认 1。Phase 2 接入，本版先置灰（时间平滑已接通，见下面）。"));
+    QHBoxLayout *smoothRow = PageShared::makeSliderRow(
+        tr("平滑强度"), 0, 100, 1, 55, QString(),
+        tr("平滑强度：0-1，默认 0.55；越大越稳，越大越糊。"),
+        &m_smoothStrength, nullptr,
+        [](int v) { return QString::number(v / 100.0, 'f', 2); });
+    QLabel *deflickerValue = nullptr;
+    QHBoxLayout *deflickerRow = PageShared::makeSliderRow(
+        tr("去闪烁半径"), 0, 2, 1, 1, QString(),
+        tr("去闪烁半径：0 关，1 是 3 帧中值，2 是 5 帧。默认 1。Phase 2 接入，本版先置灰（时间平滑已接通，见下面）。"),
+        &m_deflicker, &deflickerValue);
     m_deflicker->setEnabled(false);
-    m_previewCombo = new QComboBox(this);
-    m_previewCombo->addItems({tr("合成"), tr("前景"), tr("alpha（黑白）")});
-    m_previewCombo->setToolTip(tr("预览模式：合成 / 前景 / alpha。检查头发先看 alpha。Phase 2 接入：本版抠像页没有预览图，只有文字结果，先置灰。"));
-    m_previewCombo->setEnabled(false);
+    if (deflickerValue) {
+        deflickerValue->setEnabled(false);
+    }
+    // 开关行：中文标签左、开关右对齐（和参考图一致）。
+    auto switchRow = [](const QString &label, PageShared::Switch *sw,
+                        const QString &tooltip) {
+        auto *row = new QHBoxLayout();
+        auto *text = new QLabel(label);
+        text->setToolTip(tooltip);
+        sw->setToolTip(tooltip);
+        row->addWidget(text);
+        row->addStretch();
+        row->addWidget(sw);
+        return row;
+    };
+    QHBoxLayout *longTermRow = switchRow(
+        tr("长期记忆"), m_longTerm,
+        tr("长期记忆（long-term memory）：长镜头开，短镜头可关。默认开。Phase 2 接入，本版先置灰。"));
+    QHBoxLayout *temporalRow = switchRow(
+        tr("时间平滑"), m_temporalSmooth,
+        tr("时间平滑（temporal smooth）：平掉逐帧闪烁。默认开。"));
     // 控制门禁：进度条归 TaskProgress 管，页面不准自己建原生进度条。
     m_progress = new TaskProgress(this);
     m_progress->setProgress(0, 100);
+    // 输出区还留着成员（跑完/失败往里写字），但不再占布局：
+    // 以前的大灰框占了半屏，画面被压小；状态只走下面的一行状态栏。
     m_outputView = new MarkdownView(this);
     m_outputView->setMarkdownText(tr("还没跑抠像。先在粗选页跟踪出第一帧 mask，再点“开始抠像”。"));
+    m_outputView->setVisible(false);
     m_statusLabel = new QLabel(tr("就绪"), this);
 
     auto *mainLayout = new QHBoxLayout(this);
@@ -107,13 +145,12 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
 
     // 中间大画面：默认 A/B 擦除（左边 A 原片、右边 B 结果，拖竖线对比）。
     m_viewer = new PageShared::CompareViewer(this);
-    m_viewer->setToolTip(tr("大画面：左边 A 原片，右边 B 结果。上面切单窗口 / 双窗口 / A/B对比 / 擦除，"
-                            "再切原片 / 前景 / Alpha / 合成看 B 显示什么。"));
+    m_viewer->setToolTip(tr("大画面：左边 A 原片，右边 B 结果。上面切单窗口 / 双窗口 / A/B对比 / 擦除；"
+                            "B 显示什么在右边“预览”卡里切。"));
     centre->addWidget(m_viewer, 1);
     m_timeline = new PageShared::TimelineBar(this);
     centre->addWidget(m_timeline);
     centre->addWidget(m_progress);
-    centre->addWidget(m_outputView);
     centre->addWidget(m_statusLabel);
 
     // 右边参数面板（约 280 像素）：按功能分卡片，一张卡一件事。
@@ -134,36 +171,37 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
 
     QVBoxLayout *processCard = nullptr;
     auto *processCardBox = PageShared::makeParamCard(tr("处理"), this, &processCard);
-    processCard->addLayout(PageShared::labeledRow(tr("预热帧数（warmup）"), m_warmup,
-                                  tr("预热帧数（warmup）：首帧重复跑的次数。默认 10；首帧不稳调大。范围 0-30。")));
-    processCard->addLayout(PageShared::labeledRow(tr("腐蚀（erode）"), m_erode,
-                                  tr("腐蚀（erode）：把 mask 往里缩的像素数。默认 10；头发在 mask 里面就调大。范围 0-30。")));
-    processCard->addLayout(PageShared::labeledRow(tr("膨胀（dilate）"), m_dilate,
-                                  tr("膨胀（dilate）：把 mask 往外扩的像素数。默认 10；边缘丢了就调大。范围 0-30。")));
-    processCard->addLayout(PageShared::labeledRow(tr("处理尺寸（max-size）"), m_maxSizeCombo,
+    processCard->addLayout(warmupRow);
+    processCard->addLayout(erodeRow);
+    processCard->addLayout(dilateRow);
+    processCard->addLayout(PageShared::labeledRow(tr("处理尺寸"), m_maxSizeCombo,
                                   tr("处理尺寸（max-size）：短边超过这个值就降采样。1080p 默认 1080，4K 代理 1280；显存不够降到 720。")));
     right->addWidget(processCardBox);
 
     QVBoxLayout *timeCard = nullptr;
     auto *timeCardBox = PageShared::makeParamCard(tr("时间记忆"), this, &timeCard);
-    timeCard->addLayout(PageShared::labeledRow(tr("短期记忆帧数"), m_memoryFrames,
-                                  tr("短期记忆帧数（memory frames）：越多时间越稳、显存越大。默认 8。范围 1-32。")));
-    // 两个复选框各占一行：并排时两个长英文括号标签加起来超 280 像素，
-    // 后一个会被卡片裁掉（粗选页同款问题）。
-    timeCard->addWidget(m_longTerm);
-    timeCard->addWidget(m_temporalSmooth);
-    timeCard->addLayout(PageShared::labeledRow(tr("锚点间隔（帧）"), m_anchorEvery,
-                                  tr("锚点间隔（帧）：长镜头每 N 帧加一个锚点帧，前后双向传。默认 48；0 表示只用第 0 帧。")));
-    timeCard->addLayout(PageShared::labeledRow(tr("平滑强度"), m_smoothStrength,
-                                  tr("平滑强度：0-1，默认 0.55；越大越稳，越大越糊。")));
-    timeCard->addLayout(PageShared::labeledRow(tr("去闪烁半径"), m_deflicker,
-                                  tr("去闪烁半径：0 关，1 是 3 帧中值，2 是 5 帧。默认 1。")));
+    timeCard->addLayout(memoryRow);
+    // 两个开关各占一行，开关右对齐。
+    timeCard->addLayout(longTermRow);
+    timeCard->addLayout(temporalRow);
+    timeCard->addLayout(anchorRow);
+    timeCard->addLayout(smoothRow);
+    timeCard->addLayout(deflickerRow);
     right->addWidget(timeCardBox);
 
     QVBoxLayout *previewCard = nullptr;
     auto *previewCardBox = PageShared::makeParamCard(tr("预览"), this, &previewCard);
-    previewCard->addLayout(PageShared::labeledRow(tr("预览模式"), m_previewCombo,
-                                  tr("预览模式：合成 / 前景 / alpha。检查头发先看 alpha。")));
+    // 预览切换：SegmentedControl 原片 / 前景 / Alpha / 合成，
+    // 点哪个 B 就显示哪个（以前是置灰的下拉）。
+    m_previewSeg = new SegmentedControl(
+        {tr("原片"), tr("前景"), tr("Alpha"), tr("合成")}, this);
+    m_previewSeg->setToolTip(tr("B 显示什么：原片 / 前景 / Alpha / 合成。检查头发先看 Alpha。"));
+    m_previewSeg->setCurrentIndex(0);
+    connect(m_previewSeg, &SegmentedControl::activated, this, [this](int index) {
+        m_viewer->setViewMode(index);
+        onViewChanged(index);
+    });
+    previewCard->addWidget(m_previewSeg);
     right->addWidget(previewCardBox);
     right->addStretch();
 
@@ -207,15 +245,13 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     }
     // 参数改了就存：页面切换会销毁本页，以前只在点“开始抠像”时才存，
     // 改完参数直接切页就全丢了。
-    for (QSpinBox *spin : {m_warmup, m_erode, m_dilate, m_memoryFrames,
-                           m_anchorEvery, m_deflicker}) {
-        connect(spin, QOverload<int>::of(&QSpinBox::valueChanged),
+    for (QSlider *slider : {m_warmup, m_erode, m_dilate, m_memoryFrames,
+                            m_anchorEvery, m_deflicker, m_smoothStrength}) {
+        connect(slider, &QSlider::valueChanged,
                 this, &MattePage::saveParams);
     }
-    connect(m_longTerm, &QCheckBox::toggled, this, &MattePage::saveParams);
-    connect(m_temporalSmooth, &QCheckBox::toggled, this, &MattePage::saveParams);
-    connect(m_smoothStrength, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
-            this, &MattePage::saveParams);
+    connect(m_longTerm, &PageShared::Switch::toggled, this, &MattePage::saveParams);
+    connect(m_temporalSmooth, &PageShared::Switch::toggled, this, &MattePage::saveParams);
     connect(m_maxSizeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &MattePage::saveParams);
     connect(m_modelCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
@@ -284,7 +320,9 @@ void MattePage::loadParams() {
     m_longTerm->setChecked(PageShared::settingsValue("mattebox/matte/long_term", true).toBool());
     m_anchorEvery->setValue(PageShared::settingsValue("mattebox/matte/anchor_every", 48).toInt());
     m_temporalSmooth->setChecked(PageShared::settingsValue("mattebox/matte/temporal_smooth", true).toBool());
-    m_smoothStrength->setValue(PageShared::settingsValue("mattebox/matte/smooth_strength", 0.55).toDouble());
+    // 平滑强度存的是 0.00-1.00 的小数，滑条是 0-100 的整数，换算一下。
+    m_smoothStrength->setValue(qRound(
+        PageShared::settingsValue("mattebox/matte/smooth_strength", 0.55).toDouble() * 100));
     m_deflicker->setValue(PageShared::settingsValue("mattebox/matte/deflicker", 1).toInt());
     const int maxSize = PageShared::settingsValue("mattebox/matte/max_size", 1080).toInt();
     const int idx = m_maxSizeCombo->findData(maxSize);
@@ -299,7 +337,7 @@ void MattePage::saveParams() {
     PageShared::setSettingsValue("mattebox/matte/long_term", m_longTerm->isChecked());
     PageShared::setSettingsValue("mattebox/matte/anchor_every", m_anchorEvery->value());
     PageShared::setSettingsValue("mattebox/matte/temporal_smooth", m_temporalSmooth->isChecked());
-    PageShared::setSettingsValue("mattebox/matte/smooth_strength", m_smoothStrength->value());
+    PageShared::setSettingsValue("mattebox/matte/smooth_strength", m_smoothStrength->value() / 100.0);
     PageShared::setSettingsValue("mattebox/matte/deflicker", m_deflicker->value());
     PageShared::setSettingsValue("mattebox/matte/max_size", m_maxSizeCombo->currentData().toInt());
     // 模型下拉是异步从桥里读的：没读回来之前 currentData 是空的，
@@ -455,7 +493,7 @@ void MattePage::onMatteClicked() {
     // deflicker_radius 还没接进 runner（Phase 2），以前照发不误，
     // 界面看着能调、实际全忽略。现在不发了，控件也已置灰。
     params[QStringLiteral("temporal_smooth")] = m_temporalSmooth->isChecked();
-    params[QStringLiteral("temporal_smooth_strength")] = m_smoothStrength->value();
+    params[QStringLiteral("temporal_smooth_strength")] = m_smoothStrength->value() / 100.0;
     params[QStringLiteral("out_dir")] =
         QDir(m_project->outDir).filePath(QStringLiteral("matte"));
     m_pendingAction = QStringLiteral("matte");

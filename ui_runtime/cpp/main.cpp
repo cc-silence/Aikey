@@ -110,6 +110,15 @@ int main(int argc, char **argv) {
 
     ScrollStyle::install();
     Theme::initializePreferences();
+    // 默认深色：参考图是深色界面；用户以前没选过主题才设 dark，
+    // 选过浅色的就保留他的选择，不覆盖。
+    {
+        auto settings = RuntimePaths::settings();
+        if (!settings.contains(QStringLiteral("theme/mode"))) {
+            settings.setValue(QStringLiteral("theme/mode"), QStringLiteral("dark"));
+            settings.sync();
+        }
+    }
     ThemeAppearance::instance()->initialize();
     Theme::applyApplicationDefaults();
 

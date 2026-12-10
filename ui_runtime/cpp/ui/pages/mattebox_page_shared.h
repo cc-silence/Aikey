@@ -55,11 +55,16 @@ class QSpinBox;
 class QDoubleSpinBox;
 class QCheckBox;
 class QSlider;
+class QToolButton;
+class QPushButton;
+class QResizeEvent;
 class QLineEdit;
 class ActionButton;
+class SegmentedControl;
 class MarkdownView;
 class QAction;
 class QMouseEvent;
+class QPaintEvent;
 class QTimer;
 #include <QGroupBox>
 
@@ -167,6 +172,21 @@ int fillInstalledModels(QComboBox *combo, const QJsonArray &models,
                         const QString &module, const QString &savedId);
 QWidget *makeModelHint(QWidget *parent, ActionButton **buttonOut);
 
+// 滑杆参数行：中文标签左、QSlider 中间撑满、数值右对齐（参考图样式：
+// 蓝色轨道 + 圆形手柄）。format 为空时数值显示为“数字 + 单位”
+// （如 10px、3帧）；传了 format 就按它显示（如平滑强度 0-100 存成 0.55）。
+// valueOut 不为空时回填数值标签（调用方想一起置灰它时用）。
+QHBoxLayout *makeSliderRow(const QString &label, int min, int max, int step,
+                           int value, const QString &unit, const QString &tooltip,
+                           QSlider **out, QLabel **valueOut = nullptr,
+                           const std::function<QString(int)> &format = {});
+
+// 开关（44x24 药丸，开蓝关灰）已拆到 mattebox_page_switch.h/.cpp；
+// 缩略图条已拆到 mattebox_page_thumb_strip.h/.cpp。
+// 这里只留声明，TimelineBar / 抠像页拿指针用。
+class Switch;
+class ThumbStrip;
+
 class CompareViewer final : public QWidget {
     Q_OBJECT
 public:
@@ -186,14 +206,23 @@ public:
     void setViewMode(int index);  // 0 原片 / 1 前景 / 2 Alpha / 3 合成
     int viewMode() const { return m_view; }
     void setFrameText(const QString &text);
+    // 缩放：0 = 适应；否则 25 / 50 / 100 / 200。
+    void setZoomPercent(int percent);
 signals:
     void viewChanged(int index);
     void modeChanged(int mode);
     void pointClicked(const QPoint &pos, bool foreground);
 
+protected:
+    void resizeEvent(QResizeEvent *event) override;
+
 private:
+    void updateZoomLabel();
     class Canvas;
     Canvas *m_canvas = nullptr;
+    SegmentedControl *m_modeSeg = nullptr;  // 模式切换条：页里代码切模式
+                                            // （如粗选页设单窗口）时也要同步它
+    QPushButton *m_zoomLabelButton = nullptr;
     int m_mode = WipeCompare;  // 默认就是 A/B 擦除（CC 2026-12-10 确认）
     int m_view = 0;
 };
@@ -211,15 +240,25 @@ signals:
 
 private slots:
     void onPlayToggled();
-    void onSliderChanged(int value);
     void onTick();
+    void onStepFrame(int delta);
+    void onJumpToStart();
+    void onJumpToEnd();
+    void onThumbSelected(int frame);
 
 private:
-    QSlider *m_slider = nullptr;
+    void updateLabels();
+    void updatePlayButtons();
+    QToolButton *makeTransportButton(const QString &text, const QString &tooltip,
+                                     int minHeight = 0);
+
+    QToolButton *m_playButton = nullptr;     // 第一行播放 / 暂停
+    QToolButton *m_playButtonBig = nullptr;  // 第二行大播放按钮
     QLabel *m_frameLabel = nullptr;
-    ActionButton *m_playButton = nullptr;
-    QAction *m_playAction = nullptr;
-    QWidget *m_thumbs = nullptr;
+    QLabel *m_fpsLabel = nullptr;
+    QLabel *m_timecodeLabel = nullptr;
+    QLabel *m_markerLabel = nullptr;  // 播放头帧号（如 142）
+    ThumbStrip *m_strip = nullptr;
     QTimer *m_timer = nullptr;
     int m_frame = 0;
     int m_total = 0;

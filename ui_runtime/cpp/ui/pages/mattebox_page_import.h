@@ -17,6 +17,11 @@ public:
     explicit ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                         QWidget *parent = nullptr);
 
+signals:
+    // “去粗选页打点”按钮点的：主窗口接住切到粗选页
+    // （和粗选页 openModelManagerRequested 同款做法）。
+    void goSelectPageRequested();
+
 protected:
     void dragEnterEvent(QDragEnterEvent *event) override;
     void dropEvent(QDropEvent *event) override;
@@ -31,16 +36,19 @@ private:
     void importVideo(const QString &path);
     void loadParams();
     void saveParams();
-    // 把 m_project 里已导入的视频显示出来（首帧预览 + 信息区）。
+    // 把 m_project 里已导入的视频显示出来（首帧预览 + 信息行）。
     // 导入成功回包时调一次；构造时如果工程里已有视频也调一次——
     // 切页会销毁本页重建，不调的话切回来就只剩“还没有导入视频”。
     void showImportedVideo();
     MatteboxBridgeClient *m_bridge = nullptr;
     MatteBoxProjectPtr m_project;
     // 界面重设计：中间大画面（默认 A/B 擦除，B 是导入的第一帧）+ 底部时间轴 + 右边卡片。
+    // 导入信息只占一行小字（文件名 · 分辨率 · 帧率 · 帧数 · 时长），
+    // 不再留一个大灰框占地方；旁边是“去粗选页打点”按钮。
     PageShared::CompareViewer *m_preview = nullptr;
     PageShared::TimelineBar *m_timeline = nullptr;
-    MarkdownView *m_infoView = nullptr;
+    QLabel *m_importLine = nullptr;
+    ActionButton *m_goSelectButton = nullptr;
     QComboBox *m_proxyCombo = nullptr;
     QSpinBox *m_startFrame = nullptr;
     QSpinBox *m_endFrame = nullptr;

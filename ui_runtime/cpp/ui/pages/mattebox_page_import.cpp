@@ -6,7 +6,6 @@
 #include "../../runtime/mattebox_error_log.h"
 #include "../../runtime/runtime_paths.h"
 #include "../controls/action_button.h"
-#include "../controls/markdown_view.h"
 #include <QComboBox>
 #include <QDir>
 #include <QDragEnterEvent>
@@ -44,8 +43,13 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     toolbar->addStretch();
     m_preview = new PageShared::CompareViewer(this);
     m_preview->setToolTip(tr("第一帧预览。粗选页在这里打点。"));
-    m_infoView = new MarkdownView(this);
-    m_infoView->setMarkdownText(tr("还没有导入视频。\n\n把视频拖进来，或点左上“选择视频”。"));
+    // 导入信息只占一行小字 + 一个按钮：以前的大信息框（MarkdownView）
+    // 大半是空白，浪费画面，拿掉了。失败原因也写进这一行，不另开框。
+    m_importLine = new QLabel(tr("还没有导入视频：把视频拖进来，或点左上“选择视频”。"), this);
+    m_importLine->setWordWrap(true);
+    m_goSelectButton = PageShared::makeButton(
+        nullptr, tr("去粗选页打点"),
+        tr("视频已导入，去粗选页给第一帧打点、跟踪出 mask。"), false, this);
     m_proxyCombo = new QComboBox(this);
     m_proxyCombo->addItems({tr("原片"), tr("1/2 分辨率"), tr("1/4 分辨率")});
     m_proxyCombo->setToolTip(tr("代理模式：4K 先用 1/2 或 1/4 预览，导出再用原片。"));
@@ -57,7 +61,7 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_endFrame->setSpecialValueText(tr("到结尾"));
     m_endFrame->setValue(-1);
     m_endFrame->setToolTip(tr("结束帧：只处理到这帧为止。-1（到结尾）= 整段都处理。超过 10 秒先切段。"));
-    // 界面重设计：中间大画面 + 底部时间轴，右边卡片放导入参数，信息区在画面下面。
+    // 界面重设计：中间大画面 + 底部时间轴，右边卡片放导入参数，信息行在画面下面。
     auto *mainLayout = new QHBoxLayout(this);
     mainLayout->setContentsMargins(8, 8, 8, 8);
     mainLayout->setSpacing(8);
@@ -67,15 +71,20 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     centre->addWidget(m_preview, 1);
     m_timeline = new PageShared::TimelineBar(this);
     centre->addWidget(m_timeline);
-    centre->addWidget(m_infoView);
+    auto *importRow = new QHBoxLayout();
+    importRow->addWidget(m_importLine, 1);
+    importRow->addWidget(m_goSelectButton);
+    centre->addLayout(importRow);
     centre->addWidget(m_statusLabel);
 
     auto *right = new QVBoxLayout();
     right->setSpacing(8);
     QVBoxLayout *videoCard = nullptr;
     auto *videoCardBox = PageShared::makeParamCard(tr("视频"), this, &videoCard);
-    videoCard->addWidget(new QLabel(tr("把视频拖进来，或点上面“选择视频”。\n"
-                                       "支持 MP4 / MOV / AVI / MKV。"), this));
+    auto *videoTip = new QLabel(tr("把视频拖进来，或点上面“选择视频”。\n"
+                                   "支持 MP4 / MOV / AVI / MKV。"), this);
+    videoTip->setWordWrap(true);  // 不换行会被卡片裁掉（只剩“选”字）
+    videoCard->addWidget(videoTip);
     right->addWidget(videoCardBox);
     QVBoxLayout *proxyCard = nullptr;
     auto *proxyCardBox = PageShared::makeParamCard(tr("代理与范围"), this, &proxyCard);
@@ -103,6 +112,8 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
 
     connect(m_chooseButton, &ActionButton::clicked, this,
             &ImportPage::onChooseClicked);
+    connect(m_goSelectButton, &ActionButton::clicked, this,
+            [this] { emit goSelectPageRequested(); });
     connect(m_timeline, &PageShared::TimelineBar::frameChanged, this,
             &ImportPage::onTimelineFrameChanged);
     connect(m_bridge, &MatteboxBridgeClient::requestFinished, this,
@@ -243,15 +254,14 @@ void ImportPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
     if (!ok) {
         if (payload.value(QStringLiteral("code")).toString() ==
             QStringLiteral("TASK_STOPPED")) {
-            // 用户点的停止：不算失败。状态栏只写一行短的，完整原因
-            // （半成品在哪、不完整）写在上面的信息区里。
-            m_infoView->setMarkdownText(PageShared::bridgeErrorText(payload));
-            m_statusLabel->setText(tr("已停止：导入没跑完，半成品不完整，见上面"));
+            // 用户点的停止：不算失败。原因写进导入信息行，状态栏只写一行短的。
+            m_importLine->setText(PageShared::bridgeErrorText(payload));
+            m_statusLabel->setText(tr("已停止：导入没跑完，半成品不完整"));
             return;
         }
         MatteBoxErrorLog::recordError(QStringLiteral("import"),
                                       tr("导入视频"), payload);
-        m_infoView->setMarkdownText(PageShared::bridgeErrorText(payload));
+        m_importLine->setText(PageShared::bridgeErrorText(payload));
         m_statusLabel->setText(tr("导入失败"));
         return;
     }
@@ -319,23 +329,23 @@ void ImportPage::showImportedVideo() {
         }
     }
     m_timeline->setFrames(m_project->frames, m_project->frameDir, m_project->fps);
-    const double duration = m_project->duration;
-    const QString durationText = duration > 0
-        ? QString::number(duration, 'f', 1) + QStringLiteral(" 秒")
-        : QStringLiteral("未知（读不到时长）");
-    QString info = QStringLiteral("已导入：%1\n\n分辨率：%2 x %3\n帧率：%4\n帧数：%5\n时长：%6\n编码：%7\n帧文件夹：%8")
-                       .arg(m_project->videoPath)
+    // 导入信息只占一行：文件名 · 分辨率 · 帧率 · 帧数 · 时长；
+    // 有提示（如超长建议切段）也缀在这一行后面。
+    const QString durationText = m_project->duration > 0
+        ? QString::number(m_project->duration, 'f', 1) + QStringLiteral("秒")
+        : QStringLiteral("时长未知");
+    QString line = tr("已导入 %1 · %2x%3 · %4fps · %5帧 · %6")
+                       .arg(QFileInfo(m_project->videoPath).fileName())
                        .arg(m_project->width)
                        .arg(m_project->height)
-                       .arg(m_project->fps, 0, 'f', 2)
+                       .arg(m_project->fps, 0, 'f', 0)
                        .arg(m_project->frames)
-                       .arg(durationText)
-                       .arg(m_project->codec)
-                       .arg(m_project->frameDir);
+                       .arg(durationText);
     if (!m_project->warning.isEmpty()) {
-        info += QStringLiteral("\n\n注意：%1").arg(m_project->warning);
+        line += tr("（注意：%1）").arg(m_project->warning);
     }
-    m_infoView->setMarkdownText(info);
+    m_importLine->setText(line);
+    m_goSelectButton->setEnabled(true);
     m_statusLabel->setText(tr("导入完成，去粗选页打点"));
 }
 

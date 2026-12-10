@@ -366,6 +366,8 @@ add_library(frame_ui STATIC
   ui/windows/mattebox_model_manager.h ui/windows/mattebox_model_manager.cpp
   ui/pages/mattebox_pages.h
   ui/pages/mattebox_page_shared.h ui/pages/mattebox_page_shared.cpp
+  ui/pages/mattebox_page_switch.h ui/pages/mattebox_page_switch.cpp
+  ui/pages/mattebox_page_thumb_strip.h ui/pages/mattebox_page_thumb_strip.cpp
   ui/pages/mattebox_page_import.h ui/pages/mattebox_page_import.cpp
   ui/pages/mattebox_page_select.h ui/pages/mattebox_page_select.cpp
   ui/pages/mattebox_page_matte.h ui/pages/mattebox_page_matte.cpp
