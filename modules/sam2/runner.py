@@ -112,9 +112,14 @@ def main():
             **kwargs)
         masks = []
         import glob as _glob
+        import re as _re
         # R14-4：帧文件夹路径里有 [ ] * ?（视频名里带的）时，
         # glob 会把它们当通配符，帧数数出来是 0，进度条全程错。
-        total_frames = len(_glob.glob(os.path.join(_glob.escape(frame_dir), "*.png"))) \
+        # R22：别数 "*.png"——帧文件夹里混进 frame_0005_backup.png
+        # 也会被数进去，进度条总数就比实际多。只认 frame_<纯数字>.png。
+        total_frames = len([p for p in _glob.glob(
+            os.path.join(_glob.escape(frame_dir), "frame_*.png"))
+            if _re.match(r"frame_\d+\.png$", os.path.basename(p))]) \
             or len(_glob.glob(os.path.join(_glob.escape(frame_dir), "*.jpg"))) or 0
         for f_idx, obj_ids, mask_logits in predictor.propagate_in_video(state):
             # 进度走 stderr 的 PROGRESS 行，桥实时转成 taskProgress 事件：

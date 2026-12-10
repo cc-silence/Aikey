@@ -216,6 +216,20 @@ class TestExport(unittest.TestCase):
             self.assertIn("alphamerge", joined)
             self.assertIn("out.mov", joined)
 
+    def test_pattern_files_ignores_stray_files(self):
+        # R22：导出器的存在性检查以前用裸 glob，fg_0001_backup.png
+        # 也会被算进去，检查过了、ffmpeg 再按 %04d 读才炸。
+        # _pattern_files 只认纯数字帧号。
+        from exporters import _pattern_files
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("fg_0000.png", "fg_0001.png",
+                         "fg_0001_backup.png", "note.txt"):
+                open(os.path.join(d, name), "wb").write(b"fake")
+            self.assertEqual(
+                _pattern_files(os.path.join(d, "fg_%04d.png")),
+                [os.path.join(d, "fg_0000.png"),
+                 os.path.join(d, "fg_0001.png")])
+
     def test_prores_missing_files(self):
         # 序列文件不存在：必须在调 ffmpeg 之前就报清楚，不甩 ffmpeg 的错。
         with tempfile.TemporaryDirectory() as d:

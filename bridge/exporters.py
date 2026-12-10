@@ -254,6 +254,24 @@ def write_exr_sequence(fg_files, alpha_files, out_dir, prefix,
     return written
 
 
+def _pattern_files(pattern):
+    """按 %04d 这种 pattern 展开成文件列表，只认纯数字帧号。
+    R22：裸 glob "fg_*.png" 会把 fg_0001_backup.png 也算进去，
+    存在性检查就过了，ffmpeg 再按 %04d 读却找不到对应帧，
+    报错跑到后面去了。这里和 bridge/common._expand_pattern
+    是同一条规矩（exporters 不 import common，保持独立）。"""
+    import glob
+    import re
+    if "%" not in pattern:
+        return [pattern] if os.path.isfile(pattern) else []
+    d, f = os.path.split(pattern)
+    files = sorted(glob.glob(os.path.join(
+        glob.escape(d), re.sub(r"%\d*d", "*", f))))
+    name_re = re.compile(
+        "^" + re.sub(r"%\d*d", lambda m: r"\d+", re.escape(f)) + "$")
+    return [p for p in files if name_re.match(os.path.basename(p))]
+
+
 def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25,
                        stop_event=None):
     """前景 + alpha 序列 → MP4 合成预览（只看效果，不当正式输出）。
@@ -263,16 +281,11 @@ def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25,
     永远是左上角 320x240 的一小块。现在按第一帧前景的实际尺寸
     生成黑底；再补 pad 到偶数边——libx264 + yuv420p 遇上 1919x1079
     这种奇数边会直接报错（ProRes 是 444 不受影响，不用补）。"""
-    import glob
-    import re
     from PIL import Image
     # R14-4：目录部分先 escape，视频名带 [ ] 时 glob 不会错配。
-    if "%" in fg_pattern:
-        _d, _f = os.path.split(fg_pattern)
-        first_files = sorted(glob.glob(os.path.join(
-            glob.escape(_d), re.sub(r"%\d*d", "*", _f))))
-    else:
-        first_files = [fg_pattern] if os.path.isfile(fg_pattern) else []
+    # R22：存在性检查走 _pattern_files，只认纯数字帧号，别让
+    # 备份文件把检查骗过去。
+    first_files = _pattern_files(fg_pattern)
     if not first_files:
         raise RuntimeError("MP4 预览失败：没找到前景序列文件：%s" % fg_pattern)
     try:
@@ -321,17 +334,10 @@ def export_prores4444(fg_pattern, alpha_pattern, out_path, fps=25,
     """前景 + alpha 序列 → ProRes 4444 MOV（带 alpha）。
     命令与 matting-pipeline/scripts/export_prores.py 一致。
     先检查两路序列确实存在且帧数一致，ffmpeg 报错才说得清。"""
-    import glob
-    import re
     for pattern, name in ((fg_pattern, "前景"), (alpha_pattern, "alpha")):
-        # R14-4：同 bridge._expand_pattern，目录部分先 escape，
-        # 视频名带 [ ] 时 glob 不会错配。
-        if "%" in pattern:
-            _d, _f = os.path.split(pattern)
-            files = sorted(glob.glob(os.path.join(
-                glob.escape(_d), re.sub(r"%\d*d", "*", _f))))
-        else:
-            files = [pattern] if os.path.isfile(pattern) else []
+        # R14-4：目录部分先 escape，视频名带 [ ] 时 glob 不会错配。
+        # R22：走 _pattern_files，只认纯数字帧号。
+        files = _pattern_files(pattern)
         if not files:
             raise RuntimeError("ProRes 导出失败：没找到%s序列文件：%s" % (name, pattern))
     cmd = [

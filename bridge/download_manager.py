@@ -42,7 +42,15 @@ class DownloadTask:
         self.on_done = on_done  # fn(task) 任务结束（成功/失败/取消）时回调
         self.status = "queued"  # queued/downloading/paused/done/error/cancelled
         self.downloaded = 0
-        self.total = model.get("size_mb") * 1024 * 1024 if model.get("size_mb") else 0
+        # R23：size_mb 是十进制 MB（目录里写的值就是这么来的：
+        # 实测 sam2.1_hiera_tiny.pt 是 156,008,466 字节 ≈ 156.0 MB，
+        # large 是 898,083,611 字节 ≈ 898.1 MB，matanyone2.pth 是
+        # 141,429,115 字节 ≈ 141.4 MB）。以前按 1024*1024 当 MiB
+        # 算，预期值比真实文件大 4.6%，B11 收紧到 2% 容差之后，
+        # 每个下完的模型都会被当成“大小不对”删掉重下——下载功能
+        # 实际是坏的，只是测试里 size_mb 是按 MiB 造的假数据，
+        # 才一直没露馅。这里改成 1000*1000，回归测试用真实字节数钉住。
+        self.total = model.get("size_mb") * 1000 * 1000 if model.get("size_mb") else 0
         self.speed_bps = 0.0
         self.error = ""
         self._stop = threading.Event()
@@ -293,17 +301,18 @@ class DownloadTask:
                     expected = self.model.get("size_mb")
                     if expected:
                         got = os.path.getsize(self.part) if os.path.exists(self.part) else 0
-                        want = expected * 1024 * 1024
+                        # R23：同上，size_mb 是十进制 MB，别按 MiB 算。
+                        want = expected * 1000 * 1000
                         # B11：以前容差 max(5MB, 10%) 太松——SAM3 下到
                         # 3.1GB（短了 345MB）照样算“下完”，截断文件还
                         # 会被 os.replace 成正式权重。收紧到 max(1MB, 2%)：
                         # 目录里的 size_mb 是四舍五入的 MB 数，真实文件
                         # 差几百 KB 正常，差 2% 以上一定是下错/下断了。
-                        if abs(got - want) > max(1 * 1024 * 1024, want * 0.02):
+                        if abs(got - want) > max(1 * 1000 * 1000, want * 0.02):
                             last_error = (
                                 "下载的大小和目录里写的不一样：下了 %.1f MB，"
                                 "目录里写的是 %.1f MB，可能下错了文件，"
-                                "已删除，请重试或手动下载。" % (got / 1048576, want / 1048576))
+                                "已删除，请重试或手动下载。" % (got / 1000000, want / 1000000))
                             if os.path.exists(self.part):
                                 os.remove(self.part)
                             self.downloaded = 0

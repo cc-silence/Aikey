@@ -1233,6 +1233,151 @@ C++ 页面 886 + 1287 行 → 一页两个文件（`.h` + `.cpp`），最大
 - C++ 拆分没编过（本机无 Qt6）：只做了上面的人工 + 机械检查，
   Windows 上按 `docs/TESTING.md` 先编译再测。
 
+## 第 24-26 轮：复查拆分 + 新角度 + 最终核对（2026-12-10）
+
+（CC 2026-12-10 15:59 又叫了三轮；拆分那轮已占 22-23 号，这里顺延为
+24-26。人工读代码为主，测试只做参考。）
+
+### 第 24 轮：回归复查拆分后的文件（修 4 个）
+
+逐个读了桥 10 个文件和 C++ 五个页面 + shared + 桥客户端 + 主窗口。
+拆分过程修的 7 个问题逐个复查过，确认修对了、没修出新问题；
+CMakeLists 里 6 个新文件都在，旧 `mattebox_pages.h` 薄 umbrella
+的 5 个 include 都在，头文件声明的方法和 cpp 里定义的方法逐个对过，
+没有声明了没定义的（`pointClicked` 是 signal，不在 cpp 里，正常）。
+
+1. **R24-1（最严重）`downloadModel` 一调就 NameError**：
+   `bridge/mattebox_bridge.py:131` 的 `do_download_model` 用了
+   `by_id`，拆分后没把它加进 import 列表（`from common import ...`
+   里没有 `by_id`）。任何下载请求都会在 `main()` 里被通用
+   `except Exception` 吞成 INTERNAL_ERROR，模型管理里的下载按钮
+   实际是坏的。复现确认过（调两次都是 `NameError: name 'by_id'
+   is not defined`）。已修：import 里加上 `by_id`；回归测试
+   `test_download_model_unknown_and_gated`（不认识的模型报
+   MODEL_UNKNOWN，门控模型报 MODEL_GATED，都不再是 INTERNAL_ERROR）。
+   为什么 75 个测试一直没露馅：测试只测了 DownloadManager 本身，
+   没人调过桥的 `downloadModel` 方法。
+2. **R24-2 `METHODS` 字典重复定义了两遍**：`mattebox_bridge.py`
+   206 行和 227 行各一份内容一样的 `METHODS = {...}`，第二份
+   盖掉第一份，行为没变，但是死代码、以后改一边漏一边一定会出事。
+   已修：删掉第二份，只留一份。
+3. **R24-3 帧数又被裸 glob 多算**：R20 修 `_expand_pattern` 只认
+   纯数字帧号，但 `_extract_frames_inner` 最后数帧（video_io.py:274）
+   和 `do_sam2_track` 的范围校验（video_io.py:297）还用裸
+   `glob "frame_*.png"`，帧文件夹里混进 `frame_0005_backup.png`
+   会被多算一帧：导入页报的帧数比实际多，打点帧本该超范围也被
+   放过去。已修：两处都改走 `_expand_pattern`；回归测试
+   `test_sam2_track_stray_file_does_not_inflate_frame_count`
+   （2 帧真帧 + 1 个备份文件，frame_idx=2 必须还是 PARAM_INVALID）。
+4. **R24-4 停止时 `task["thread"]` 可能是 None**：
+   `task_control.py` 的 `do_stop_task` 直接 `task["thread"].join()`。
+   NDJSON 主循环里这个空档到不了（建记录和起线程在同一次请求处理里），
+   但直接调会报 `AttributeError`，停止按钮等于点了个错。已修：
+   先取出来判 None，没线程就当已经停了；回归测试
+   `test_stop_task_with_thread_not_yet_assigned`。
+
+### 第 25 轮：新角度——模块边界 / 长时间运行 / Windows 差异（修 3 个）
+
+1. **R25-1（最严重）下载的大小校验单位错了，下完的模型会被删掉**：
+   目录里 `size_mb` 是十进制 MB（实测：sam2.1_hiera_tiny.pt
+   156,008,466 字节 ≈ 156.0 MB，large 898,083,611 字节 ≈ 898.1 MB，
+   matanyone2.pth 141,429,115 字节 ≈ 141.4 MB），但
+   `download_manager.py` 里 `total` 和大小校验都按
+   `size_mb * 1024 * 1024`（MiB）算，预期值比真实文件大 4.6%。
+   B11 把容差收紧到 max(1MB, 2%) 之后，每个下完的模型都会被当成
+   “大小不对”删掉、报 error——下载功能实际是坏的。测试一直没露馅
+   是因为测试里 `size_mb` 是按 MiB 造的假数据（`len/1024/1024`）。
+   已修：`total`、预期字节数、报错里的 MB 显示全部改成
+   1000*1000；`models_catalog.py` 字段说明写明“十进制 MB，别改成
+   1024*1024”；三个测试里的假数据改成 `/1000000`；回归测试
+   `test_size_mb_is_decimal_mb`（60MB 真文件 + 十进制 size_mb=60
+   必须下完；按旧 MiB 算法差 2.9MB，超过容差，会被删掉）。
+2. **R25-2 桥的重启计数永不归零**：`mattebox_bridge_client.cpp`
+   的 `m_restarts` 只加不减，一次意外退出+重启之后，整个会话里
+   再崩就不会再重启，桥死了 AI 功能一直用不了，只能重启软件。
+   已修：记下每次启动的时间，上次启动后活了超过 10 秒才崩，
+   计数归零、这次崩还能再重启一次；10 秒内就崩的不归零，最多
+   重启一次，防启动就崩时无限起进程（直接在 `start()` 里归零
+   是错的，会把死循环的保护也拆掉）。
+3. **R25-3 导出器和 SAM2 runner 还在用裸 glob**：`exporters.py`
+   的 MP4 预览/ProRes 存在性检查和 `modules/sam2/runner.py`
+   的进度总数都用裸 `*.png`，备份文件会被算进去。已修：导出器
+   加 `_pattern_files`（和 `common._expand_pattern` 同一条规矩，
+   只认纯数字帧号），SAM2 runner 只数 `frame_<纯数字>.png`；
+   回归测试 `test_pattern_files_ignores_stray_files`。
+   MatAnyone2 runner 早就只认 `^(fg|alpha)_\d+\.png$`，不用改。
+
+本轮逐项核对过、没发现问题的：
+- 模块边界：桥 10 个文件互相只调公开名字，没有循环 import
+  （common 不依赖任何桥文件；task_control/video_io/export_validation
+  只依赖 common + task_control）；错误码仍在各文件就地定义、
+  `ARCHITECTURE.md` 里集中列，没散；日志目录只在 `error_log.py`
+  里定义（`LOG_DIR`），桥入口只是重新导出它做兼容。
+- 长时间运行：runner 的 stdout 只留最后 500 行、stderr 只留最后
+  200 行，不会把内存吃光；SAM2 的 PROGRESS 一帧一行（1500 帧
+  的片子约 1500 个事件，不会刷爆界面，B13 那种 13800 个事件是
+  下载才有的）；停止、导出日志、切页锁、超时在第 16-21 轮已验证过。
+- Windows 差异：Python 侧路径全是 `os.path.join`，ffmpeg/ffprobe
+  用参数列表调（不用 shell），中文/空格/括号路径不会被拆开；
+  C++ 侧找 Python 按 `runtime/common/python.exe` → 系统 python3 →
+  python 的顺序（`main.cpp`）；导出前缀校验里 `os.sep` 在 Windows
+  上是 `\`，`/` 仍被 `_PREFIX_BAD` 拦住。长文件名超 260 字符
+  仍是已知未验证项（见下“没修的”）。
+
+### 第 26 轮：最终核对（文档与代码逐条对）
+
+- `docs/ARCHITECTURE.md` 文件分工表逐项对过实际行数：本轮修完后
+  桥入口 331→310 行、task_control 423→430、video_io 567→571、
+  exporters 368→374、models_catalog 240→244、download_manager
+  467→476，C++ 桥客户端 130/353→136/368，测试文件 test_bridge
+  525→556、test_stop 276→291、test_download_manager 328→372、
+  test_export 229→243——表里全部按新行数改过来了。MatteBox 自己的
+  文件仍最大 597 行（主窗口），全部在 800 行以内；桥里任何文件超
+  1000 行测试就失败（`test_no_bridge_file_over_1000_lines` 还在，
+  跑过、能拦住）。
+- 文档假话改了 2 处：`ARCHITECTURE.md`“桥意外退出：最多重启一次”
+  →“一次崩溃最多重启一次，活过 10 秒计数归零”（R25-2 之后旧写法
+  是错的）；桥客户端表行里的“重启一次”同步改成新说法。
+  README 里“停止下载按钮已接通”在 R24-1 之前实际是假话（桥的
+  downloadModel 一调就 NameError），现在修好了，写法不用改。
+- `py_compile` 全过（桥、下载器、4 个 runner、trimap、导出器、测试）。
+
+### 自动测试结果（参考）
+
+- 系统 Python：**80 个测试，13.7 秒，OK（3 个 EXR 测试跳过，本机
+  没装 OpenEXR，和以前一样）**；之前 75 个，本轮新增 5 个回归测试。
+- venv（含 OpenEXR 3.5.5）：**80 个测试，13.4 秒，OK，0 跳过**。
+- 4 个 Python bug 先写复现脚本验证确实存在（`by_id` NameError、
+  裸 glob 多算一帧、`thread` 为 None 时 AttributeError、
+  60MB 文件按 MiB 算差 2.9MB 超容差），修完重跑全部通过。
+- C++ 没编过（本机无 Qt6）：`m_restarts` 归零、`QDateTime` include、
+  头文件新成员只做了人工复查，Windows 上按 `docs/TESTING.md`
+  先编译再测。
+
+### 第 24-26 轮没修的（写清原因和位置）
+
+1. **C++ 没编译过**（第 9 轮遗留，仍未修）：本机没有 Qt6 开发包，
+   本轮所有 C++ 改动只做了人工复查，没编过、没跑过。Windows 上
+   按 `docs/TESTING.md` 先编译再测。
+2. **导出日志的同时任务还在跑，最后一行可能截断**（第 17 轮遗留，
+   仍未修）：见上面“第 19-21 轮没修的”第 2 项。
+3. **B6 / B13 / runner stdout / MatAnyone2 文件名 / 休眠 / 文件名超长**
+   （第 10-15 轮遗留，仍未修）：见上面“第 10-15 轮没修的”第 3-8 项。
+   其中文件名超长：解帧失败时只在路径 >200 字符时给提示，帧文件夹
+   + `frame_0000.png` 本身超 260 字符的情况没单独拦。
+4. **停止时 runner 忽略 SIGTERM 要等 3 秒才 SIGKILL**（第 16-18 轮遗留，
+   仍未修）：`bridge/task_control.py` 的 `_kill_current_proc`，
+   3 秒是稳妥值。
+5. **日志截断和 C++ 追加的竞态**（第 20 轮新发现，写清了影响，没修）：
+   见上面“第 19-21 轮没修的”第 5 项。
+6. **stopTask 回包本身出错时导航锁的兜底**（第 24 轮新发现，没修）：
+   `ui_runtime/cpp/runtime/mattebox_bridge_client.cpp` 的 `handleLine`
+   里，stop 回包 `ok:false` 且 state 不是 `stopping` 时，不会把
+   挂起的任务记成超时旧任务，导航锁要等它自己的超时定时器到才解开
+   （最长 60 分钟）。桥的 `do_stop_task` 正常只回成功字典，走到
+   这条路要桥内部先出别的错，概率很低；改它要动停止协议的状态机，
+   风险比收益大，留给以后。
+
 ## 没测过的（只能在 Windows 上测）
 
 - C++ 编译（Qt 6.11 MSVC 2022）、CMake 配置、界面打开、导航切换、

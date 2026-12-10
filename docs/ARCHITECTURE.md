@@ -44,15 +44,15 @@ MatteBox 自己的文件现在最大 597 行，全部在 800 行以内。
 
 | 文件 | 行数 | 只干什么事 | 为什么放这 |
 |---|---|---|---|
-| `mattebox_bridge.py` | 331 | 只做 NDJSON 协议：读请求、按方法名分发、回 JSON、写启动/退出日志到 stderr | 桥的入口，薄薄一层，没业务逻辑；C++ 只认这个文件的方法名 |
+| `mattebox_bridge.py` | 310 | 只做 NDJSON 协议：读请求、按方法名分发、回 JSON、写启动/退出日志到 stderr | 桥的入口，薄薄一层，没业务逻辑；C++ 只认这个文件的方法名 |
 | `common.py` | 261 | 桥共用的小东西：版本、默认参数、预设、模型目录、模块检测、日志到 stderr、`_emit`、`_expand_pattern` | 被其他桥文件共用的基础件，不属于任何一个业务 |
-| `task_control.py` | 423 | 长任务状态机：开始/停止/超时、runner 和 ffmpeg 子进程跟踪、SIGTERM/SIGKILL、导航锁信号 | 任务生命周期是一件事，停止按钮和超时都靠它 |
+| `task_control.py` | 430 | 长任务状态机：开始/停止/超时、runner 和 ffmpeg 子进程跟踪、SIGTERM/SIGKILL、导航锁信号 | 任务生命周期是一件事，停止按钮和超时都靠它 |
 | `error_log.py` | 88 | 按窗口分的错误日志：记错、读错、截到最后 1000 行、打不开和空文件分开报 | 一个窗口一份日志，导出日志按钮靠它 |
-| `video_io.py` | 567 | 视频进出：ffprobe 读信息、抽帧、拼抠像临时视频、mask 尺寸校验 | 帧和视频是一类东西，和导出校验分开 |
+| `video_io.py` | 571 | 视频进出：ffprobe 读信息、抽帧、拼抠像临时视频、mask 尺寸校验 | 帧和视频是一类东西，和导出校验分开 |
 | `export_validation.py` | 269 | 导出参数校验 + 错误码（EXPORT_NO_OUT_DIR / EXPORT_BAD_PREFIX / EXPORT_NOTHING_SELECTED / EXPORT_NEEDS_BOTH 等）+ 精修合并 | 导出前的检查是一件事，错码集中在这里 |
-| `exporters.py` | 368 | 真正写文件：PNG/EXR 序列、ProRes、MP4 预览、EXR 压缩列表 | 写文件和“检查能不能写”是两件事 |
-| `models_catalog.py` | 240 | 模型目录：17 个模型的大小、地址、门控、能不能跑 | 只是一张表，不下载、不跑模型 |
-| `download_manager.py` | 467 | 模型下载：并行、断点续传、进度事件、镜像重试、磁盘满了不重试 | 下载是一件事，跑在后台线程里 |
+| `exporters.py` | 374 | 真正写文件：PNG/EXR 序列、ProRes、MP4 预览、EXR 压缩列表 | 写文件和“检查能不能写”是两件事 |
+| `models_catalog.py` | 244 | 模型目录：17 个模型的大小、地址、门控、能不能跑 | 只是一张表，不下载、不跑模型 |
+| `download_manager.py` | 476 | 模型下载：并行、断点续传、进度事件、镜像重试、磁盘满了不重试 | 下载是一件事，跑在后台线程里 |
 | `trimap.py` | 91 | trimap 生成：阈值、腐蚀/膨胀、Pillow/numpy 兜底 | 只算 trimap，不碰视频 |
 
 ### 模型 runner（modules/，一个模型一个 runner，桥的子进程入口）
@@ -77,7 +77,7 @@ MatteBox 自己的文件现在最大 597 行，全部在 800 行以内。
 | `ui/pages/mattebox_page_export.h/.cpp` | 50 / 363 | 导出页：PNG/EXR 序列、ProRes、MP4 预览 |
 | `ui/pages/mattebox_task_bar.h/.cpp` | 46 / 114 | 每页工具栏：停止 + 导出日志两个按钮 |
 | `ui/windows/mattebox_main_window.h/.cpp` | 55 / 597 | 主窗口壳：导航、建页、持有桥、锁导航 |
-| `runtime/mattebox_bridge_client.h/.cpp` | 130 / 353 | 桥的唯一 owner：起桥进程、发请求、接回包/事件、超时、重启一次 |
+| `runtime/mattebox_bridge_client.h/.cpp` | 136 / 368 | 桥的唯一 owner：起桥进程、发请求、接回包/事件、超时、重启（一次崩溃一次，活过 10 秒计数归零） |
 | `runtime/mattebox_error_log.h/.cpp` | 54 / 168 | 界面侧错误日志读写（桥侧对应 bridge/error_log.py） |
 | `ui/controls/side_navigation.cpp` | 306 | MatteBox 这份拷贝的导航：缺模块置灰（改的是这份拷贝，不动上游模板，Win_box 不受影响） |
 
@@ -85,10 +85,10 @@ MatteBox 自己的文件现在最大 597 行，全部在 800 行以内。
 
 | 文件 | 行数 | 只干什么事 |
 |---|---|---|
-| `tests/test_bridge.py` | 525 | 桥的 helper 测试 + 1000 行回归断言 |
-| `tests/test_stop.py` | 276 | 停止按钮：停任务、停超时任务、没任务时点停止 |
-| `tests/test_download_manager.py` | 328 | 下载：并行、续传、取消、镜像 |
-| `tests/test_export.py` | 229 | 导出：格式、EXR 压缩、校验错码 |
+| `tests/test_bridge.py` | 556 | 桥的 helper 测试 + 1000 行回归断言 |
+| `tests/test_stop.py` | 291 | 停止按钮：停任务、停超时任务、没任务时点停止 |
+| `tests/test_download_manager.py` | 372 | 下载：并行、续传、取消、镜像 |
+| `tests/test_export.py` | 243 | 导出：格式、EXR 压缩、校验错码 |
 | `tests/test_models_catalog.py` | 100 | 模型目录：大小、地址、能不能跑 |
 | `tests/test_trimap.py` | 77 | trimap：阈值、带宽、腐蚀/膨胀 |
 
@@ -194,7 +194,9 @@ trimap 的 erode/dilate 0 会报错 PARAM_INVALID，见 bridge 实现）。
 - C++ 只起一个桥进程（MatteBoxBridgeClient 是唯一的 owner），
   页面不自己起桥进程。
 - 退出时先关 stdin，等 2 秒，再 terminate，超时才 kill。
-- 桥意外退出：最多重启一次，再崩就报清楚错，不死循环。
+- 桥意外退出：一次崩溃最多重启一次，再崩就报清楚错，不死循环；
+  但上次启动后活了超过 10 秒才崩，计数归零、还能再重启一次
+  （R23：以前计数永不归零，一次重启之后整个会话里再崩就不重启了）。
 - 单个请求默认超时 30 秒：只判这个请求失败，不杀桥。跟踪/抠像的超时是
   60 分钟，精修/导出是 10 分钟（调用方传 timeoutMs，报错里写的是实际秒数）。
 - 同一时间只发一个需要等结果的请求：第二个会立刻报错“上一个请求还没回”，

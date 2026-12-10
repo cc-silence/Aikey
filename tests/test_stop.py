@@ -92,6 +92,21 @@ class TestStop(unittest.TestCase):
         self.assertFalse(r["result"]["stopped"])
         self.assertEqual(r["result"]["state"], "idle")
 
+    def test_stop_task_with_thread_not_yet_assigned(self):
+        # R22：try_start_task 建了记录、工作线程还没赋上去的空档
+        # 里点停止，do_stop_task 直接 task["thread"].join() 会报
+        # AttributeError。NDJSON 主循环里这个空档到不了（建记录
+        # 和起线程在同一次请求处理里），但直接调也别崩。
+        import task_control as tc
+        task = tc.try_start_task(999, "export")
+        try:
+            self.assertIsNone(task["thread"])
+            r = tc.do_stop_task({})
+            self.assertTrue(r["stopped"])
+            self.assertEqual(r["state"], "stopped")
+        finally:
+            tc.finish_task(task)
+
     def test_stop_mid_export(self):
         with tempfile.TemporaryDirectory() as d:
             fg_pat, al_pat = _make_frames(d)

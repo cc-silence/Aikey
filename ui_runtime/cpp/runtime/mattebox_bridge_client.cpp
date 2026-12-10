@@ -3,6 +3,7 @@
 #include "mattebox_bridge_client.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -62,6 +63,10 @@ bool MatteboxBridgeClient::start() {
                              .arg(m_process->errorString()));
         return false;
     }
+    // R23：记下这次启动的时间，重启计数在 onProcessFinished 里
+    // 按“活了多久”归零——见那里。不能在这里直接归零：桥如果
+    // 启动就崩（比如脚本语法错），归零会让它无限重启。
+    m_bridgeStartedAtMs = QDateTime::currentMSecsSinceEpoch();
     emit bridgeStarted();
     return true;
 }
@@ -331,6 +336,16 @@ void MatteboxBridgeClient::onProcessFinished(int exitCode,
     }
     if (m_stopping) {
         return;
+    }
+    // R23：m_restarts 以前只加不减——一次意外退出+重启之后，
+    // 整个会话里再崩就不会再重启，桥死了 AI 功能一直用不了，
+    // 只能重启软件。现在按“活了多久”归零：上次启动后活了
+    // 超过 10 秒才崩，说明不是启动就崩的死循环，计数归零，
+    // 这次崩还能再重启一次；10 秒内就崩的不归零，最多重启
+    // 一次，防启动就崩时无限起进程。
+    if (m_bridgeStartedAtMs > 0
+        && QDateTime::currentMSecsSinceEpoch() - m_bridgeStartedAtMs > 10000) {
+        m_restarts = 0;
     }
     if (m_restarts < 1) {
         ++m_restarts;

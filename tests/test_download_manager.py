@@ -16,7 +16,7 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "bridge"))
-from download_manager import DownloadManager
+from download_manager import DownloadManager, DownloadTask
 from models_catalog import MODELS
 
 PAYLOAD = b"MatteBox-download-test" * 1000  # 约 22KB
@@ -74,7 +74,7 @@ class TestDownloadManager(unittest.TestCase):
         m["mirror_url"] = None
         # 假模型的大小必须和实际内容一致，否则下载器的“大小对不上目录”
         # 校验会（正确地）报错。
-        m["size_mb"] = len(PAYLOAD) / 1024 / 1024
+        m["size_mb"] = len(PAYLOAD) / 1000000  # R23：size_mb 是十进制 MB
         m["sha256"] = hashlib.sha256(PAYLOAD).hexdigest()
         return m
 
@@ -210,7 +210,7 @@ class TestDownloadManager(unittest.TestCase):
                     "http://127.0.0.1:%d/slow.bin" % port)
                 model["file"] = "slow.bin"
                 model["sha256"] = hashlib.sha256(payload).hexdigest()
-                model["size_mb"] = len(payload) / 1024 / 1024
+                model["size_mb"] = len(payload) / 1000000  # R23：size_mb 是十进制 MB
                 task = mgr.start(model)
                 time.sleep(0.5)
                 self.assertEqual(task.status, "downloading")
@@ -265,7 +265,7 @@ class TestDownloadManager(unittest.TestCase):
                 model = self._model("http://127.0.0.1:%d/slow.bin" % port)
                 model["file"] = "slow.bin"
                 model["sha256"] = hashlib.sha256(payload).hexdigest()
-                model["size_mb"] = len(payload) / 1024 / 1024
+                model["size_mb"] = len(payload) / 1000000  # R23：size_mb 是十进制 MB
                 task1 = mgr.start(model)
                 time.sleep(0.4)
                 mgr.cancel("test_model")
@@ -322,6 +322,50 @@ class TestDownloadManager(unittest.TestCase):
                 self.assertIn("网页", task.error or "")
         finally:
             httpd.shutdown()
+
+
+    def test_size_mb_is_decimal_mb(self):
+        # R23 回归：目录里的 size_mb 是十进制 MB（实测
+        # sam2.1_hiera_tiny.pt 156,008,466 字节 ≈ 156 MB，
+        # large 898,083,611 字节 ≈ 898 MB，matanyone2.pth
+        # 141,429,115 字节 ≈ 141 MB），下载器以前按 1024*1024
+        # 当 MiB 算，预期值比真实文件大 4.6%，B11 收紧到 2%
+        # 容差之后，每个下完的模型都会被当成“大小不对”删掉，
+        # 下载功能实际是坏的。60MB 的 payload 足够让两种算法
+        # 分出胜负（MiB 算法差 2.9MB，超过 max(1MB, 2%) 的容差）。
+        payload = b"z" * 60_000_000
+        # 单位换算本身：size_mb=156 必须是 156,000,000 字节，
+        # 不是 156*1024*1024=163,577,856。
+        m0 = dict(MODELS[0])
+        self.assertEqual(DownloadTask(m0, "/tmp").total, 156_000_000)
+        import http.server as _http
+
+        class BigHandler(_http.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        big = socketserver.TCPServer(("127.0.0.1", 0), BigHandler)
+        threading.Thread(target=big.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                mgr = DownloadManager(d, max_parallel=1)
+                m2 = self._model(
+                    f"http://127.0.0.1:{big.server_address[1]}/big.bin")
+                m2["size_mb"] = 60  # 60,000,000 字节 = 60 十进制 MB
+                m2["sha256"] = hashlib.sha256(payload).hexdigest()
+                task2 = mgr.start(m2)
+                self.assertEqual(wait_for(task2, timeout=60), "done")
+                self.assertTrue(os.path.isfile(task2.dest))
+                self.assertEqual(os.path.getsize(task2.dest), 60_000_000)
+        finally:
+            big.shutdown()
 
 
 if __name__ == "__main__":

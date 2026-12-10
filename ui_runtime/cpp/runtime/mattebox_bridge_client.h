@@ -37,6 +37,8 @@ public:
     void stop();
     bool isRunning() const;
     // 意外退出后最多重启一次；第二次再断就停在错误提示上，不无限重启。
+    // R23：上次启动后活了超过 10 秒才崩，计数归零、还能再重启一次
+    // （一次崩溃最多重启一次，不是整个会话只重启一次）。
     int restartCount() const { return m_restarts; }
 
     // 发一个请求。method 见 docs/ARCHITECTURE.md；timeoutMs 默认 30000。
@@ -127,4 +129,8 @@ private:
     QByteArray m_stdoutBuffer;
     bool m_stopping = false;
     int m_restarts = 0;
+    // R23：上次成功启动桥的时间（毫秒，0 表示还没启动过）。
+    // 桥活了超过 10 秒才崩，重启计数归零；10 秒内就崩不归零，
+    // 防启动就崩时无限重启。
+    qint64 m_bridgeStartedAtMs = 0;
 };

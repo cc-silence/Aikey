@@ -404,9 +404,16 @@ def do_stop_task(params):
                 "message": "任务已经跑完了，不用停。"}
     task["stop_event"].set()
     _kill_current_proc()
-    task["thread"].join(timeout=10)
+    # R22：task["thread"] 可能是 None——try_start_task 建了记录、
+    # 工作线程还没赋上去的空档里点了停止，直接 .join() 会报
+    # AttributeError，停止按钮等于点了个错。NDJSON 主循环里这
+    # 个空档到不了（建记录和起线程在同一次请求处理里），但防一手：
+    # 没线程就当已经停了，别崩。
+    thread = task.get("thread")
+    if thread is not None:
+        thread.join(timeout=10)
     partial = dict(task["partial"])
-    if task["thread"].is_alive():
+    if thread is not None and thread.is_alive():
         return {"stopped": False, "state": "stopping",
                 "task": task["method"], "partial": partial,
                 "message": "已发停止信号，但任务 10 秒内还没停下来："

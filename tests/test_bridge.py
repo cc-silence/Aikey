@@ -163,6 +163,37 @@ class TestBridge(unittest.TestCase):
             self.assertFalse(r["ok"])
             self.assertEqual(r["error"]["code"], "PARAM_INVALID")
 
+    def test_sam2_track_stray_file_does_not_inflate_frame_count(self):
+        # R22：帧文件夹里混进 frame_0005_backup.png，do_sam2_track
+        # 和 _extract_frames_inner 以前用裸 glob "frame_*.png" 数帧，
+        # 会把备份文件多算一帧：只有 2 帧真帧时 frame_idx=2 本该
+        # 超范围，却被放过去。只认纯数字帧号之后，frame_idx=2
+        # 必须还是 PARAM_INVALID。
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("frame_0000.png", "frame_0001.png",
+                         "frame_0005_backup.png"):
+                open(os.path.join(d, name), "wb").write(b"fake")
+            r = self.b.call("sam2Track", {
+                "video": "/tmp/does-not-exist.mp4",
+                "frame_dir": d, "frame_idx": 2, "obj_id": 1,
+                "model": "sam2.1_hiera_base_plus",
+                "points": [[100, 100]], "labels": [1],
+            })
+            self.assertFalse(r["ok"])
+            self.assertEqual(r["error"]["code"], "PARAM_INVALID")
+
+    def test_download_model_unknown_and_gated(self):
+        # R22：拆分后 do_download_model 里 by_id 没导入，任何下载
+        # 请求都报 NameError → INTERNAL_ERROR，模型管理里的下载
+        # 按钮实际是坏的。门控模型在启动下载前就拦（MODEL_GATED），
+        # 不认识的模型报 MODEL_UNKNOWN——这两个都不该是 INTERNAL_ERROR。
+        r = self.b.call("downloadModel", {"model_id": "nope"})
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["error"]["code"], "MODEL_UNKNOWN")
+        r = self.b.call("downloadModel", {"model_id": "sam3"})
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["error"]["code"], "MODEL_GATED")
+
     def test_import_audio_only(self):
         # R14-1：只有音频的文件，ffprobe 读到了但没有视频流，
         # 直接报 NO_VIDEO_STREAM，别绕去 cv2 兜底报含糊的错。

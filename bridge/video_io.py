@@ -270,8 +270,11 @@ def _extract_frames_inner(path, info, frame_dir, start_frame=0, end_frame=-1,
             cv2.imwrite(os.path.join(frame_dir, "frame_%04d.png" % idx), frame)
             idx += 1
         cap.release()
-    import glob
-    files = sorted(glob.glob(os.path.join(glob.escape(frame_dir), "frame_*.png")))
+    # R22：别用裸 glob 数帧——帧文件夹里混进 frame_0005_backup.png
+    # 也会被 "frame_*.png" 数进去，导入页报的帧数就比实际多，
+    # 和 R20 修 _expand_pattern 是同一个坑，这里漏了。
+    # 走 _expand_pattern，只认纯数字帧号。
+    files = _expand_pattern(os.path.join(frame_dir, "frame_%04d.png"))
     if not files:
         raise BridgeError("VIDEO_EXTRACT_FAILED",
                           "解帧后一帧都没出来：%s\n换个 MP4/MOV 再试。" % path)
@@ -293,8 +296,9 @@ def do_sam2_track(params):
     # R13-1：打点帧超出范围在这里拦——以前直接进 runner，SAM2 在
     # add_new_points_or_box 里炸，报的是英文 traceback，用户看不懂。
     # 界面现在也会拦（粗选页 onTrackClicked），这里是最后一道。
-    import glob
-    _frames = sorted(glob.glob(os.path.join(glob.escape(frame_dir), "frame_*.png")))
+    # R22：同上，别用裸 glob 数帧——混进来的备份文件会被多算一帧，
+    # 打点帧的范围校验就松了（本来超范围的帧号也会放过去）。
+    _frames = _expand_pattern(os.path.join(frame_dir, "frame_%04d.png"))
     if not _frames:
         raise BridgeError(
             "NO_FRAME_DIR",

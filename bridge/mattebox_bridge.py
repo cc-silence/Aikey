@@ -28,7 +28,7 @@ import threading
 
 from common import (
     APP_DIR, DEFAULTS, MODELS_DIR, PRESETS, VERSION, BridgeError, _emit,
-    by_module, log, model_path, model_supported, module_dir,
+    by_id, by_module, log, model_path, model_supported, module_dir,
     module_installed, recommended_id,
 )
 from error_log import LOG_DIR, _log_error, do_get_error_log  # noqa: F401 (LOG_DIR 供老测试/兼容保留)
@@ -201,27 +201,6 @@ def _run_task(req_id, method, fn, params, task):
             "message": "内部错误：%s（看桥日志）" % e}})
     finally:
         finish_task(task)
-
-
-METHODS = {
-    "ping": do_ping,
-    "listModules": do_list_modules,
-    "getModelStatus": do_get_model_status,
-    "getDefaults": do_get_defaults,
-    "listExrCompressions": do_list_exr_compressions,
-    "importVideo": do_import_video,
-    "sam2Track": do_sam2_track,
-    "matanyone2Matte": do_matanyone2_matte,
-    "vitmatteRefine": do_vitmatte_refine,
-    "applyRefined": do_apply_refined,
-    "export": do_export,
-    "downloadModel": do_download_model,
-    "getDownloadStatus": do_get_download_status,
-    "pauseDownload": do_pause_download,
-    "cancelDownload": do_cancel_download,
-    "stopTask": do_stop_task,
-    "getErrorLog": do_get_error_log,
-}
 
 
 METHODS = {
