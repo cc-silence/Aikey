@@ -1,7 +1,7 @@
 {
   "upstream": "https://github.com/AcademySoftwareFoundation/Imath",
   "version": "v3.2.3",
-  "tree_sha": "5f27ba266d3ea1565e912570c30b5eafc89959f1",
+  "tree_sha": "c9b0121527df363c1d09acd1fce9e7751d7da190",
   "modifications": [],
   "sha256": {
     ".clang-format": "036df2ef2185ae049c498b523cae439011607de25150d2f93c0fd2716758ec11",
