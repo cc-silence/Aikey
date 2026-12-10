@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import atexit
+import errno
 import json
 import os
 import signal
@@ -150,6 +151,30 @@ def require_model(model_id):
             "打开模型管理，下载 %s（%s）再试；也可以只拷这个文件过来。" % (
                 model["name"], model["module"], model["file"],
                 model["name"], model["remark"]))
+    # R14-6：文件在不等于文件对——手动拷错了（下了个 404 网页、
+    # 下到一半的空文件），以前要等进了 runner 加载权重才炸，
+    # 报的是 torch 的英文错。先闻一下文件头：权重是 ZIP（PK 开头）
+    # 或 pickle（\x80 开头）或 safetensors（数字长度 + JSON），
+    # 网页一定是 < 开头，空文件什么都没有。
+    try:
+        with open(path, "rb") as f:
+            head = f.read(64)
+    except OSError:
+        head = None
+    if head is not None:
+        if len(head) == 0:
+            raise BridgeError(
+                "MODEL_CORRUPT",
+                "模型文件是空的：%s\n删掉它，在模型管理里重新下载。" % path)
+        stripped = head.lstrip()
+        if stripped[:1] == b"<" or b"<html" in head.lower() \
+                or b"<!doctype" in head.lower():
+            raise BridgeError(
+                "MODEL_CORRUPT",
+                "模型文件 %s 看起来是个网页，不是权重（可能是下载时"
+                "链接错了，下回来个 404 页面）。\n删掉它，在模型管理"
+                "里重新下载；手动拷的话，去核对一下文件头是不是 PK "
+                "或 \x80 开头。" % path)
     return model, path
 
 
@@ -229,11 +254,45 @@ def run_runner(module, payload):
     当结果——以前 subprocess.run + splitlines()[-1] 遇到库往 stdout 打
     进度条时，最后一行可能不是 JSON，会误报 RUNNER_BAD_OUTPUT。"""
     runner = os.path.join(module_dir(module), "runner.py")
+    # R14-8：桥被任务管理器杀掉时，正在跑的 runner 成了孤儿，还在
+    # 往同一个输出目录写文件；用户重开软件再跑，两个 runner 交错
+    # 写同一批 mask/fg/alpha，拼出来是坏片。每个 runner 在输出目录
+    # 留 .runner.pid：上一个还活着就拦下来讲清楚，死了的算陈旧锁，
+    # 直接覆盖接着跑。
+    pid_dir = payload.get("out_dir") or os.path.dirname(
+        payload.get("out", "")) or "."
+    pid_file = os.path.join(pid_dir, ".runner.pid")
+    try:
+        os.makedirs(pid_dir, exist_ok=True)
+        if os.path.isfile(pid_file):
+            pid = 0
+            try:
+                with open(pid_file, "r") as pf:
+                    pid = int(pf.read().strip() or 0)
+            except (OSError, ValueError):
+                pid = 0
+            if not _pid_alive(pid):
+                pid = 0  # 进程没了，陈旧锁，覆盖它接着跑
+            if pid:
+                raise BridgeError(
+                    "RUNNER_STILL_RUNNING",
+                    "上一次的 %s 还在跑（进程 %d），先等它跑完，或者去"
+                    "任务管理器里结束那个 python 进程；如果它其实已经"
+                    "没了，删掉 %s 再试。" % (module, pid, pid_file))
+    except BridgeError:
+        raise
+    except OSError:
+        pass  # 锁文件写不进去不拦任务，runner 自己还会再报错
     global _current_runner
     proc = subprocess.Popen(
         [sys.executable, runner],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True)
+    try:
+        with open(pid_file, "w") as pf:
+            pf.write(str(proc.pid))
+    except OSError:
+        pass
     with _current_runner_lock:
         _current_runner = proc
     stdout_lines = []
@@ -261,10 +320,22 @@ def run_runner(module, payload):
                         pass
             else:
                 stdout_lines.append(line)
+                # R11-4：stderr 只留最后 200 行，stdout 却全留着——
+                # 库往 stdout 打几个小时日志会把内存吃光。
+                # 结果 JSON 是 runner 最后打的那行，只留最后 500 行
+                # 完全够找它（倒序找第一个能解析的 JSON 行）。
+                if len(stdout_lines) > 500:
+                    del stdout_lines[:-500]
 
     try:
-        proc.stdin.write(json.dumps(payload))
-        proc.stdin.close()
+        try:
+            proc.stdin.write(json.dumps(payload))
+            proc.stdin.close()
+        except BrokenPipeError:
+            # R11-5：runner 启动就炸了（比如没装 torch，import 就报错），
+            # stdin 已经断了——别在这里报含糊的 Broken pipe，
+            # 让下面按 returncode 走，把 runner 的 stderr 原样报给用户。
+            pass
         t_out = threading.Thread(target=_drain, args=(proc.stdout, False), daemon=True)
         t_err = threading.Thread(target=_drain, args=(proc.stderr, True), daemon=True)
         t_out.start()
@@ -282,6 +353,15 @@ def run_runner(module, payload):
         with _current_runner_lock:
             if _current_runner is proc:
                 _current_runner = None
+        # R14-8：runner 跑完（成功/失败/超时都算）就把 pid 锁清掉，
+        # 不然下次跑会被自己的旧锁拦住。
+        try:
+            if os.path.isfile(pid_file):
+                with open(pid_file, "r") as pf:
+                    if int(pf.read().strip() or 0) == proc.pid:
+                        os.remove(pid_file)
+        except (OSError, ValueError):
+            pass
     if proc.returncode != 0:
         err = "".join(stderr_tail).strip()[-800:] or "".join(stdout_lines).strip()[-800:]
         raise BridgeError("RUNNER_FAILED",
@@ -398,11 +478,15 @@ def do_import_video(params):
         raise BridgeError("FILE_NOT_FOUND", "找不到视频文件：%s" % path)
     # 优先用 ffprobe（快，不解码）；没有就用 OpenCV 兜底。
     info = None
+    ffprobe_ran = False  # R14-1b：ffprobe 跑没跑过要记下来——跑过但读不
+    # 出文件，和 ffprobe 根本不在，这是两回事，报错不能混成一句
+    # “没有 ffprobe 也没有 OpenCV”。
     try:
         proc = subprocess.run(
             ["ffprobe", "-v", "quiet", "-print_format", "json",
              "-show_streams", "-show_format", path],
             capture_output=True, text=True, timeout=30)
+        ffprobe_ran = True
         if proc.returncode == 0:
             data = json.loads(proc.stdout)
             stream = next(s for s in data["streams"] if s["codec_type"] == "video")
@@ -419,7 +503,17 @@ def do_import_video(params):
                 "frames": int(stream.get("nb_frames") or 0),
                 "codec": stream.get("codec_name", ""),
             }
-    except (ValueError, KeyError, StopIteration, OSError, subprocess.SubprocessError):
+    except StopIteration:
+        # R14-1：ffprobe 读到了文件，但里面没有视频流（只有音频的
+        # 文件、或根本不是视频）。以前吞掉这个错去走 cv2 兜底：cv2
+        # 在时打不开报 VIDEO_UNREADABLE 尚可，没装 cv2 时却报
+        # NO_PROBE_TOOL——明明 ffmpeg 就在那儿，文件只是没画面。
+        # 在这里直接讲清楚。
+        raise BridgeError(
+            "NO_VIDEO_STREAM",
+            "这个文件里没有视频画面：%s\\n只有音频、或者根本不是视频文件。"
+            "换个 MP4/MOV 再试。" % path)
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError):
         # KeyError：ffprobe 的 JSON 里缺 streams / width / avg_frame_rate
         # 这种字段——以前没抓，冒泡成含糊的 INTERNAL_ERROR，用户看不懂。
         info = None
@@ -441,6 +535,13 @@ def do_import_video(params):
             }
             cap.release()
         except ImportError:
+            if ffprobe_ran:
+                # ffprobe 明明在，跑了也读不出——是文件本身坏了，
+                # 不是缺工具，别让用户白去装一遍 ffmpeg。
+                raise BridgeError(
+                    "VIDEO_UNREADABLE",
+                    "打不开这个视频：%s\n文件可能坏了，换个 MP4/MOV 再试。"
+                    % path)
             raise BridgeError(
                 "NO_PROBE_TOOL",
                 "没有 ffprobe 也没有 OpenCV，读不到视频信息。\n"
@@ -474,18 +575,70 @@ def do_import_video(params):
     return info
 
 
+def _pid_alive(pid):
+    """pid 对应的进程还活着吗（锁文件/ pid 文件里读出来的）？"""
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
 def _extract_frames(path, info, start_frame=0, end_frame=-1, proxy="none"):
     """把视频解成 PNG 帧，返回 (帧文件夹, 帧数)。优先 ffmpeg，没有就用 cv2。
-    帧文件夹放在视频旁边：<视频名>_frames，重复导入会覆盖重解。"""
+    帧文件夹放在视频旁边：<视频名>_frames，重复导入会覆盖重解。
+    R14-7b：同时开两个 MatteBox 导同一个视频会抢同一个帧文件夹——
+    一个在删旧帧、一个在写新帧，跟踪拿到的帧是混的。用锁文件互斥，
+    锁里写 PID；进程死了留下的锁算陈旧锁，删掉接着导。"""
     stem = os.path.splitext(os.path.basename(path))[0]
     frame_dir = os.path.join(os.path.dirname(path) or ".", stem + "_frames")
     os.makedirs(frame_dir, exist_ok=True)
+    lock = os.path.join(frame_dir, ".lock")
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        pid = 0
+        try:
+            with open(lock, "r") as lf:
+                pid = int(lf.read().strip() or 0)
+        except (OSError, ValueError):
+            pass
+        if _pid_alive(pid):
+            raise BridgeError(
+                "IMPORT_IN_PROGRESS",
+                "另一个 MatteBox（进程 %d）正在导入这个视频，等它导完"
+                "再试；如果那个进程已经没了，删掉 %s 再试。"
+                % (pid, lock))
+        try:
+            os.remove(lock)
+        except OSError:
+            pass
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        os.write(fd, str(os.getpid()).encode())
+    except OSError:
+        pass
+    os.close(fd)
+    try:
+        return _extract_frames_inner(path, info, frame_dir, start_frame,
+                                     end_frame, proxy)
+    finally:
+        try:
+            os.remove(lock)
+        except OSError:
+            pass
+
+
+def _extract_frames_inner(path, info, frame_dir, start_frame=0, end_frame=-1,
+                          proxy="none"):
     # 重复导入会复用同一个帧文件夹：先清掉上次的 frame_*.png，
     # 否则这次范围更短（比如只取前 10 帧）时，旧的多余帧还留在里面，
     # 帧数数出来是错的，SAM2 还会去跟踪那些根本不存在的旧帧。
     # 只删 frame_*.png，不动文件夹里别的东西。
     import glob
-    for old in glob.glob(os.path.join(frame_dir, "frame_*.png")):
+    for old in glob.glob(os.path.join(glob.escape(frame_dir), "frame_*.png")):
         try:
             os.remove(old)
         except OSError:
@@ -506,30 +659,41 @@ def _extract_frames(path, info, start_frame=0, end_frame=-1, proxy="none"):
         count = total - start_frame
     # 优先 ffmpeg（快，还能直接做代理缩放）；帧率是 0（VFR 读不到）时
     # -ss 算不出秒数，就不加 -ss，从头解、靠 -frames:v 截断。
-    # 以前 fps=0 直接走 cv2 兜底，没装 cv2 就报 NO_EXTRACT_TOOL，
-    # 尽管 ffmpeg 明明在。
-    use_ffmpeg = not (start_frame and not info.get("fps"))
+    # R14-2：以前 fps=0 且 start_frame>0 时直接走 cv2 兜底，没装 cv2
+    # 就报 NO_EXTRACT_TOOL，尽管 ffmpeg 明明在。现在 ffmpeg 自己用
+    # select 按帧号跳（-vsync 0 别补帧），cv2 只在 ffmpeg 不在时才用。
+    use_ffmpeg = True
     if use_ffmpeg:
         try:
             cmd = ["ffmpeg", "-y", "-v", "error"]
+            vf = []
             if start_frame and info.get("fps"):
                 cmd += ["-ss", str(start_frame / info["fps"])]
+            elif start_frame:
+                vf.append("select='gte(n\\,%d)'" % start_frame)
             cmd += ["-i", path]
-            vf = []
             if proxy == "half":
                 vf.append("scale=iw/2:ih/2")
             elif proxy == "quarter":
                 vf.append("scale=iw/4:ih/4")
             if vf:
                 cmd += ["-vf", ",".join(vf)]
+            if start_frame and not info.get("fps"):
+                cmd += ["-vsync", "0"]
             if count:
                 cmd += ["-frames:v", str(count)]
             cmd += [pattern]
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
             if proc.returncode != 0:
+                err = proc.stderr.strip()[-500:]
+                hint = ""
+                if len(path) > 200:
+                    hint = ("\n路径特别长（%d 个字符）也可能导致这个问题："
+                            "Windows 路径上限 260 个字符，试试把视频挪到"
+                            "磁盘根目录下短路径再导入。" % len(path))
                 raise BridgeError(
                     "VIDEO_EXTRACT_FAILED",
-                    "解帧失败了：%s\n%s" % (path, proc.stderr.strip()[-500:]))
+                    "解帧失败了：%s\n%s%s" % (path, err, hint))
         except FileNotFoundError:
             use_ffmpeg = False
     if not use_ffmpeg:
@@ -562,7 +726,7 @@ def _extract_frames(path, info, start_frame=0, end_frame=-1, proxy="none"):
             idx += 1
         cap.release()
     import glob
-    files = sorted(glob.glob(os.path.join(frame_dir, "frame_*.png")))
+    files = sorted(glob.glob(os.path.join(glob.escape(frame_dir), "frame_*.png")))
     if not files:
         raise BridgeError("VIDEO_EXTRACT_FAILED",
                           "解帧后一帧都没出来：%s\n换个 MP4/MOV 再试。" % path)
@@ -578,9 +742,23 @@ def do_sam2_track(params):
             "NO_FRAME_DIR",
             "没有帧文件夹：先在导入页导入视频（导入时会把视频解成帧），"
             "再来跟踪。")
-    _as_int(params, "frame_idx", 0, 0, 10 ** 9, "起始帧号")
+    frame_idx = _as_int(params, "frame_idx", 0, 0, 10 ** 9, "起始帧号")
     _as_int(params, "obj_id", 1, 1, 10 ** 9, "目标编号")
     _as_float(params, "threshold", 0.0, -10.0, 10.0, "mask 阈值")
+    # R13-1：打点帧超出范围在这里拦——以前直接进 runner，SAM2 在
+    # add_new_points_or_box 里炸，报的是英文 traceback，用户看不懂。
+    # 界面现在也会拦（粗选页 onTrackClicked），这里是最后一道。
+    import glob
+    _frames = sorted(glob.glob(os.path.join(glob.escape(frame_dir), "frame_*.png")))
+    if not _frames:
+        raise BridgeError(
+            "NO_FRAME_DIR",
+            "帧文件夹里一帧都没有：%s\\n先在导入页重新导入一次视频。" % frame_dir)
+    if frame_idx >= len(_frames):
+        raise BridgeError(
+            "PARAM_INVALID",
+            "打点帧 %d 超出范围：这段片子解出来只有 %d 帧（0 到 %d）。"
+            % (frame_idx, len(_frames), len(_frames) - 1))
     require_module("sam2")
     model, path = require_model(model_id)
     payload = dict(params)
@@ -618,6 +796,90 @@ def do_sam2_track(params):
     return result
 
 
+def _synth_matte_input_video(frame_dir, video, fps):
+    """导入截了范围时（R13-2），抠像不能直接喂原片视频：MatAnyone2
+    要的是视频 + 视频第一帧的 mask，而 mask 是截取段第一帧的——
+    直接喂原片，mask 对的是原片第 N 帧，抠出来全程错位还不报错。
+    这里用解出来的帧拼一段临时视频（CRF 16，接近无损）喂给抠像，
+    帧号和 mask 就对上了。帧没变过就不重拼（按最新帧的 mtime 判断）。
+    """
+    import glob
+    stem = os.path.splitext(os.path.basename(video or "clip"))[0]
+    tmp = os.path.join(os.path.dirname(frame_dir) or ".",
+                       stem + "_matte_input.mp4")
+    frames = sorted(glob.glob(os.path.join(glob.escape(frame_dir), "frame_*.png")))
+    if not frames:
+        raise BridgeError(
+            "NO_FRAME_DIR",
+            "帧文件夹里一帧都没有：先在导入页重新导入一次视频。")
+    try:
+        fps_f = float(fps) if fps else 25.0
+    except (TypeError, ValueError):
+        fps_f = 25.0
+    if fps_f <= 0:
+        fps_f = 25.0
+    try:
+        newest = max(os.path.getmtime(f) for f in frames)
+    except OSError:
+        # 另一个 MatteBox 正在重导同一段视频、帧文件夹被改写：
+        # 当旧的，复用已有的临时视频（和旧 mask 是一套的），别去读
+        # 一半新一半旧的帧。
+        newest = 0
+    if os.path.isfile(tmp) and os.path.getmtime(tmp) >= newest:
+        log("抠像输入是截取段：复用临时视频 %s" % tmp)
+        return tmp
+    pattern = os.path.join(frame_dir, "frame_%04d.png")
+    ffmpeg_err = ""
+    try:
+        # R14-3：yuv420p 要求宽高都是偶数，1919x1079 这种奇数边
+        # 会直接报错；改 yuv444p（无色度抽样，奇数边也能编，画质
+        # 还更好），反正是临时文件，大一点没关系。
+        proc = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-framerate", str(fps_f),
+             "-i", pattern, "-c:v", "libx264", "-crf", "16",
+             "-pix_fmt", "yuv444p", tmp],
+            capture_output=True, text=True, timeout=600)
+        if proc.returncode == 0 and os.path.isfile(tmp):
+            log("抠像输入是截取段：已用解出的帧拼临时视频 %s" % tmp)
+            return tmp
+        ffmpeg_err = proc.stderr.strip()[-500:]
+    except FileNotFoundError:
+        ffmpeg_err = "没找到 ffmpeg"
+    # 没有 ffmpeg：OpenCV 兜底写一段 mp4v 编码的临时视频。
+    try:
+        import cv2
+        first = cv2.imread(frames[0])
+        if first is None:
+            raise BridgeError("VIDEO_EXTRACT_FAILED",
+                              "读不出第一帧，没法拼临时视频。")
+        h, w = first.shape[:2]
+        vw = cv2.VideoWriter(tmp, cv2.VideoWriter_fourcc(*"mp4v"),
+                             fps_f, (w, h))
+        if not vw.isOpened():
+            raise BridgeError("VIDEO_EXTRACT_FAILED",
+                              "写不出临时视频：%s" % tmp)
+        for i, f in enumerate(frames):
+            img = cv2.imread(f)
+            if img is None:
+                # 读不出的帧不能悄悄跳过——少一帧后面全错位一帧，
+                # 还不如直接报错让用户重导。
+                vw.release()
+                raise BridgeError(
+                    "VIDEO_EXTRACT_FAILED",
+                    "第 %d 帧读不出来，没法拼临时视频：%s\\n"
+                    "先在导入页重新导入一次。" % (i, f))
+            vw.write(img)
+        vw.release()
+        log("抠像输入是截取段：ffmpeg 不在，用 OpenCV 拼了临时视频 %s" % tmp)
+        return tmp
+    except ImportError:
+        raise BridgeError(
+            "NO_EXTRACT_TOOL",
+            "导入截了范围，抠像要先拼一段临时视频，但没有 ffmpeg 也没有 "
+            "OpenCV。%s\\n要么装 ffmpeg，要么回导入页选整段再跟踪。"
+            % ffmpeg_err)
+
+
 def do_matanyone2_matte(params):
     model_id = params.get("model", "matanyone2")
     if model_id.startswith("rvm_"):
@@ -643,11 +905,27 @@ def do_matanyone2_matte(params):
     _as_float(params, "temporal_smooth_strength", 0.55, 0.0, 1.0, "时间平滑强度")
     require_module("matanyone2")
     model, path = require_model(model_id)
+    # R13-2：导入截了范围（start_frame>0 或 end_frame>=0）时，抠像
+    # 不能直接喂原片视频——mask 是截取段第一帧的，原片第一帧是另一帧。
+    # 用解出的帧拼临时视频喂抠像；整段导入时仍用原片，不多一次转码。
+    video = params.get("video", "")
+    frame_dir = params.get("frame_dir", "")
+    try:
+        start_frame = int(params.get("start_frame") or 0)
+        end_frame = int(params.get("end_frame")
+                        if params.get("end_frame") is not None else -1)
+    except (TypeError, ValueError):
+        start_frame, end_frame = 0, -1
+    if frame_dir and os.path.isdir(frame_dir) and (start_frame > 0 or end_frame >= 0):
+        video = _synth_matte_input_video(frame_dir, video,
+                                         params.get("fps") or 25)
     # 尺寸守门（B6 的后备）：mask 和视频第一帧尺寸必须一致，
     # 否则 MatAnyone2 轻则报错、重则错位出坏片。代理 mask 已在
     # sam2Track 里放大回原片尺寸，这里再拦一道，别让错配溜过去。
-    _check_mask_video_size(params.get("video", ""), params.get("mask", ""))
+    # 截取段时用拼出来的临时视频比（它的第 0 帧就是截取段第 0 帧）。
+    _check_mask_video_size(video, params.get("mask", ""))
     payload = dict(params)
+    payload["video"] = video
     payload["model_path"] = path
     payload["module"] = "matanyone2"
     return run_runner("matanyone2", payload)
@@ -721,7 +999,7 @@ def do_apply_refined(params):
     if not matte_files:
         raise BridgeError("EXPORT_NO_FRAMES",
                           "没找到抠像出的 alpha 序列：%s" % alpha_pattern)
-    refined_files = sorted(glob.glob(os.path.join(refined_dir, "alpha_*.png")))
+    refined_files = sorted(glob.glob(os.path.join(glob.escape(refined_dir), "alpha_*.png")))
     if not refined_files:
         raise BridgeError("PARAM_INVALID",
                           "精修目录里一帧精修结果都没有：%s\n"
@@ -755,7 +1033,12 @@ def _expand_pattern(pattern):
     import glob
     import re
     if "%" in pattern:
-        glob_pattern = re.sub(r"%\d*d", "*", pattern)
+        # R14-4：目录部分先 escape——视频名里有 [ ] * ? 时，
+        # glob 会把它们当通配符，文件明明在却一个都找不回来。
+        # 只 escape 目录，文件名里的 %04d 还是要换成 *。
+        d, f = os.path.split(pattern)
+        glob_pattern = os.path.join(
+            glob.escape(d), re.sub(r"%\d*d", "*", f))
         files = sorted(glob.glob(glob_pattern))
     else:
         files = [pattern] if os.path.isfile(pattern) else []
@@ -1031,6 +1314,21 @@ def main():
         except BridgeError as e:
             _emit({"id": req_id, "ok": False,
                    "error": {"code": e.code, "message": e.message}})
+        except OSError as e:
+            # R14-5：磁盘满了是最常见的 OSError——别让它变成含糊的
+            # INTERNAL_ERROR。导出、解帧、下载校验都可能在这里炸，
+            # 一个地方拦，全都讲清楚。
+            if e.errno == errno.ENOSPC:
+                _emit({"id": req_id, "ok": False, "error": {
+                    "code": "DISK_FULL",
+                    "message": "磁盘满了，写不进去了：%s\n"
+                    "腾点地方再试（解帧、导出都要几百 MB 到几 GB）。"
+                    % e}})
+            else:
+                log("method %s failed: %r" % (method, e))
+                _emit({"id": req_id, "ok": False, "error": {
+                    "code": "INTERNAL_ERROR",
+                    "message": "内部错误：%s（看桥日志）" % e}})
         except Exception as e:  # noqa: BLE001 - 桥不能因为一个请求崩掉
             log("method %s failed: %r" % (method, e))
             _emit({"id": req_id, "ok": False, "error": {

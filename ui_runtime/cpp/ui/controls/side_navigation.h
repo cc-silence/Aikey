@@ -42,8 +42,23 @@ public:
   // MatteBox：更新提醒走 Python 桥（Phase 2）。空实现，只为让模板演示窗口
   // TemplateWindow 还能编译；MatteBoxMainWindow 不调用它。
   void setUpdateSnapshot(const UpdateProtocol::UpdateSnapshot &);
+  // 缺模块的页是“置灰”不是“藏起来”（CC 2026-12-10 决定）：
+  // 导航项一直可见，按钮禁用（模板主题会画成 0.42 透明度），
+  // tooltip 写清缺什么、去哪下。以前这里是把导航项整个藏起来
+  // （高度动画收到 0 + setVisible(false)），现已改掉，见 .cpp。
+  // 注意：改的是 MatteBox 这份拷贝里的控件行为，不动上游
+  // CRoundedFrame-cc 仓库，也不改 ~/workspace/winbox_new/。
   void setPageAvailable(int page,bool available);
   bool pageAvailable(int page)const;
+  // 缺模块时 tooltip 里写的理由，如“粗选还没装：去模型管理下载 SAM2”。
+  // 没设过理由时用默认文案。只在 unavailable 时显示。
+  void setPageUnavailableTip(int page, const QString &tip);
+  // 任务进行中锁住左导航（CC 2026-12-10 决定：不做取消协议，
+  // 任务跑着不允许切页，等用户停了/任务跑完再解开）。
+  // 锁住时 6 个页按钮 + 左下角设置按钮全部禁用，tooltip 写
+  // “任务进行中，跑完才能切页”；解开后恢复各自的可用状态。
+  void setNavigationLocked(bool locked);
+  bool navigationLocked() const { return m_navigationLocked; }
 public slots:
   void setCurrentPage(int page);
   void setCollapsed(bool collapsed);
@@ -60,6 +75,9 @@ protected:
 private:
   void refreshMetrics();
   void stopSelectionMotion();
+  // 按“锁住 / 缺模块 / 正常”三档刷新每个导航按钮的启用状态和 tooltip。
+  // 锁住优先：锁住时不管缺不缺模块都禁用；解开后按 m_available 恢复。
+  void refreshPageStates();
   QRectF selectionBounds(int page) const;
   QVBoxLayout *m_layout;
   QAbstractButton *m_pages[PageCount];
@@ -71,6 +89,11 @@ private:
   SelectionSlide m_selectionSlide;
   qreal m_pageReveal[PageCount]={1,1,1,1,1,1};
   bool m_available[PageCount]={true,true,true,true,true,true};
+  // 缺模块时各页 tooltip 里写的理由（setPageUnavailableTip 设）。
+  QString m_unavailableTip[PageCount];
+  // 任务进行中锁导航（setNavigationLocked 设）。锁住时所有页按钮
+  // 和设置按钮都禁用；解开后按 m_available 恢复。
+  bool m_navigationLocked = false;
   bool m_collapsed = false;
   bool m_widthDragActive = false;
   bool m_widthTransitionActive = false;

@@ -28,6 +28,7 @@
 #include <QPainter>
 #include <QPixmap>
 #include <QProgressBar>
+#include <QShowEvent>
 #include <QSettings>
 #include <QShortcut>
 #include <QSlider>
@@ -300,6 +301,13 @@ void ImportPage::importVideo(const QString &path) {
 
 void ImportPage::setBusy(bool busy) {
     m_chooseButton->setEnabled(!busy);
+    // R13-1：导入进行中把范围/代理也锁住——导入完 project 里记的
+    // startFrame/endFrame 是发请求时那两个旋钮的值，导入途中改了
+    // 旋钮，记下来的值就和实际解出来的帧对不上，粗选/精修页的帧号
+    // 提示会错。
+    m_proxyCombo->setEnabled(!busy);
+    m_startFrame->setEnabled(!busy);
+    m_endFrame->setEnabled(!busy);
     m_statusLabel->setText(busy ? tr("正在读视频信息…") : tr("就绪"));
 }
 
@@ -341,9 +349,17 @@ void ImportPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
     if (payload.contains(QStringLiteral("frame_count"))) {
         m_project->frames = payload.value(QStringLiteral("frame_count")).toInt();
     }
+    // R13-1：记下这次导入截的范围——帧文件夹里的 frame_0000.png
+    // 是原片第 startFrame 帧，粗选/精修页的帧号从 0 开始数截取段。
+    // setBusy 已锁住范围旋钮，这里读到的就是发请求时的值。
+    m_project->startFrame = m_startFrame->value();
+    m_project->endFrame = m_endFrame->value();
     m_project->outDir = QDir(QFileInfo(m_project->videoPath).absolutePath())
                             .filePath(QStringLiteral("mattebox_out"));
-    m_endFrame->setMaximum(qMax(0, m_project->frames - 1));
+    // 结束帧是原片帧号：上限是截取段最后一帧的原片帧号，不是解出的帧数。
+    // 以前直接用帧数-1，startFrame>0 时上限就错了（比如从 50 帧起截 101 帧，
+    // 上限该是 150 不是 100）。
+    m_endFrame->setMaximum(qMax(0, m_project->startFrame + m_project->frames - 1));
     if (!m_project->firstFramePath.isEmpty()) {
         const QPixmap pix(m_project->firstFramePath);
         if (!pix.isNull()) {
@@ -601,6 +617,24 @@ void SelectPage::refreshModels() {
     });
 }
 
+void SelectPage::showEvent(QShowEvent *event) {
+    QWidget::showEvent(event);
+    // R13-1：打点帧是截取段里的相对帧号（0 = 截取段第一帧），上限是
+    // 解出来的帧数，不是 1000000——以前旋钮能拨到不存在的帧号，
+    // 点“开始跟踪”就一路发到 SAM2 里才炸，报错还是英文 traceback。
+    // 截了范围时提示里写清偏移，免得用户按原片帧号找帧。
+    if (m_project->frames > 0) {
+        m_frameSpin->setMaximum(m_project->frames - 1);
+    }
+    QString tip = tr("打点帧：第几帧有问题就在第几帧补点。改了它预览会切到那帧。");
+    if (m_project->startFrame > 0) {
+        tip += tr("注意：这段是从原片第 %1 帧开始截的，帧号从 0 开始数——"
+                  "第 0 帧就是原片第 %1 帧。")
+                   .arg(m_project->startFrame);
+    }
+    m_frameSpin->setToolTip(tip);
+}
+
 void SelectPage::onFrameChanged(int frame) {
     // 打点帧变了，预览切到那帧（帧文件夹里 frame_%04d.png）。
     // 以前没有帧选择器，所有点都只能打在第 0 帧。
@@ -653,6 +687,15 @@ void SelectPage::onTrackClicked() {
     }
     if (m_fgPoints.isEmpty() && m_boxX2->value() <= m_boxX1->value()) {
         m_statusLabel->setText(tr("先在图上点一下人（左键前景），或填一个框"));
+        return;
+    }
+    // R13-1：打点帧超出范围在这里拦，别发到桥里让 SAM2 炸英文错——
+    // 精修页早就这么拦了，粗选页一直漏着。帧号是截取段里的相对帧号。
+    const int frame = m_frameSpin->value();
+    if (frame < 0 || (m_project->frames > 0 && frame >= m_project->frames)) {
+        m_statusLabel->setText(tr("打点帧号超出范围：这段片子共 %1 帧（0 到 %2）")
+                                   .arg(m_project->frames)
+                                   .arg(m_project->frames - 1));
         return;
     }
     saveParams();

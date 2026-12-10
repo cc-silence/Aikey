@@ -112,8 +112,10 @@ def main():
             **kwargs)
         masks = []
         import glob as _glob
-        total_frames = len(_glob.glob(os.path.join(frame_dir, "*.png"))) \
-            or len(_glob.glob(os.path.join(frame_dir, "*.jpg"))) or 0
+        # R14-4：帧文件夹路径里有 [ ] * ?（视频名里带的）时，
+        # glob 会把它们当通配符，帧数数出来是 0，进度条全程错。
+        total_frames = len(_glob.glob(os.path.join(_glob.escape(frame_dir), "*.png"))) \
+            or len(_glob.glob(os.path.join(_glob.escape(frame_dir), "*.jpg"))) or 0
         for f_idx, obj_ids, mask_logits in predictor.propagate_in_video(state):
             # 进度走 stderr 的 PROGRESS 行，桥实时转成 taskProgress 事件：
             # stdout 只留最后一行 JSON，别混进度进去。

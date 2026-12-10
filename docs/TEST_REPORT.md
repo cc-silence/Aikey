@@ -1,6 +1,6 @@
 # 测试报告（Phase 1）
 
-最后更新：2026-12-10（第 7-9 轮人工复查后）。跑测试：`python3 tests/run_tests.py`（52 个测试）。
+最后更新：2026-12-10（第 10-15 轮人工复查后）。跑测试：`python3 tests/run_tests.py`（57 个测试）。
 
 > 读法：自动测试只是参考。CC 在第 4-6 轮明确要求以**人工检查**为主：
 > 逐文件读代码找逻辑 bug，测试只作辅助。下面分开写——自动测试过了多少、
@@ -19,8 +19,14 @@
 
 | 环境 | 结果 |
 |---|---|
-| 系统 Python | 52 个测试，49 通过，3 跳过（没装 OpenEXR，跳过 EXR 相关 3 个） |
-| 全新 venv（OpenEXR 3.5.5） | 52 个测试，52 通过，0 跳过 |
+| 系统 Python | 57 个测试，57 通过，3 跳过（没装 OpenEXR，跳过 EXR 相关 3 个） |
+| 全新 venv（OpenEXR 3.5.5，`/tmp/mb_venv`，不进仓库） | 57 个测试，57 通过，0 跳过 |
+
+第 10-15 轮新增 5 个测试：打点帧越界（R13-1）、只有音频的文件（R14-1）、
+glob 带 `[ ]` 的路径（R14-4）、PNG 中途尺寸不对不写半截文件（R15-2）、
+MP4 预览真实尺寸（R14-3，奇数边 63x47 → 64x48）。另有 1 个旧测试因
+R13-1 改了行为而同步改了（`test_module_missing_is_clear_error`：
+帧文件夹里先放一帧假帧，空文件夹现在先报 NO_FRAME_DIR）。
 
 | 测试 | 数量 | 说明 |
 |---|---|---|
@@ -533,6 +539,226 @@ B14 相关：`_temporal_smooth` 先写临时文件再 rename，中途崩了不�
    只能在 Windows 上真跑模型时看。
 7. **MatAnyone2 输出文件名格式假设**：桥假设 runner 在 out_dir 平铺写
    `fg_%04d.png` / `alpha_%04d.png`，要真跑一次才确认。
+
+## 第 10-12 轮：CC 的两个决定 + 回归复查（2026-12-10）
+
+CC 2026-12-10 14:25 定的两件事，第 9 轮“没修的”里第 1、3 项就此结案：
+
+1. **切页丢回包**：不做取消协议，改为任务进行中锁住左导航。
+   锁的状态唯一来源是桥的 `taskRunningChanged` 信号；长任务 6 种
+   （importVideo / sam2Track / matanyone2Matte / vitmatteRefine /
+   applyRefined / export）发出请求时置 true，回包 / 超时 / 桥退出 /
+   stop() 时置 false。主窗口 `navigateToPage` 和 `showPage` 各有一道拦，
+   快捷键也绕不开。实现位置：
+   `ui_runtime/cpp/runtime/mattebox_bridge_client.{h,cpp}`、
+   `ui_runtime/cpp/ui/windows/mattebox_main_window.{h,cpp}`、
+   `ui_runtime/cpp/ui/controls/side_navigation.{h,cpp}`。
+   实话写进 `docs/ARCHITECTURE.md` 和 `docs/USAGE.md`：Phase 1 没有
+   中途停止的按钮（抠像页“取消”按钮还是置灰的 Phase 2），锁是靠任务
+   跑完 / 失败 / 超时自动解开，想中途停只能关窗口。
+2. **缺模块的页置灰不隐藏**：改的是 MatteBox 这份拷贝里的
+   `SideNavigation::setPageAvailable`，不动上游 CRoundedFrame-cc 仓库，
+   也不改 `~/workspace/winbox_new/`。导航项一直可见、按钮禁用、模板主题
+   画成 0.42 透明度、tooltip 写清缺什么去哪下；`hideEvent` 也不再藏项。
+
+### 第 10 轮：两处改动的回归复查
+
+- 锁不会永久卡死：回包、超时（`failPending`）、桥退出、stop() 四条路
+  都清任务状态，超时定时器一定会到（最长 60 分钟）。
+- `showPage` 的置灰页回退最多递归一层（导入页永远可用，不会递归到底）。
+- 修了一个回归：锁的拦只加在 `navigateToPage` 不够，`showPage` 才是
+  唯一的切页入口，也加了拦。
+- `QSignalBlocker` 的 include 随删掉的隐藏动画一起去掉了，
+  文件里已无使用。
+
+### 第 11 轮：新角度 bug 猎取（导航锁 + 桥客户端 + 下载 + 导出）
+
+修了 5 个（R11-1 ~ R11-5）：
+
+- **R11-1** `bridge/download_manager.py`：取消的下载线程可能在
+  `read()` 返回后、`write()` 之前多写一块 256KB，断点续传后文件
+  中间多一块垃圾，1MB 容差还发现不了。写之前再查一次停止标志。
+- **R11-2** `bridge/exporters.py`：ffmpeg 不在 PATH 里时，
+  `export_mp4_preview` / `export_prores4444` 报含糊的 INTERNAL_ERROR，
+  改成“没找到 ffmpeg”的清楚报错。
+- **R11-3** `bridge/exporters.py`：`write_exr_sequence` 写一半出错
+  （如磁盘满了）不关文件，加 `try/finally` 关掉。
+- **R11-4** `bridge/mattebox_bridge.py`：`run_runner` 的 stdout 全留
+  着不封顶（stderr 只留 200 行），库打几小时日志会吃光内存；
+  只留最后 500 行，结果 JSON 是最后一行，够找。
+- **R11-5** `bridge/mattebox_bridge.py`：runner 启动就炸
+  （如没装 torch）时 `stdin.write` 报 BrokenPipeError，盖住了 runner
+  真正的 stderr；接住它，让下面按退出码报 runner 的原错。
+
+### 第 12 轮：文档和代码一致性收尾
+
+- 三处写“藏起来”的旧文案改成“置灰”：`docs/SPEC-界面与模型.md`、
+  `docs/MODEL_MANAGER.md`、`README.md`。
+- `docs/TEST_REPORT.md` 里第 9 轮“没修的”第 1、3 项已结案（见本节开头），
+  第 2 项（C++ 没编译过）仍未修，第 4-7 项仍待 Windows 真跑验证。
+
+### 第 10-12 轮自动测试（参考）
+
+| 环境 | 结果 |
+|---|---|
+| 系统 Python | 52 个测试，52 通过，3 跳过（没装 OpenEXR） |
+| venv（OpenEXR 3.5.5） | 52 个测试，52 通过，0 跳过 |
+
+## 第 13 轮：按大师级用户完整流程追数据流（2026-12-10）
+
+导入 10 秒复杂背景视频 → 粗选点一个人 → 跟踪 → 抠像 → 精修一帧头发 →
+应用到导出 → 导出 PNG / EXR / ProRes，每一步在代码里追了一遍数据流向
+（视频信息、帧文件夹、mask、alpha、精修 alpha、合并 alpha、导出文件）。
+
+修了 2 个（R13-1、R13-2）：
+
+- **R13-1** 打点帧越界 + 帧号偏移没人讲：
+  `ui_runtime/cpp/ui/pages/mattebox_pages.{h,cpp}`、
+  `mattebox_pages_matte.cpp`、`bridge/mattebox_bridge.py`。
+  粗选页“打点帧”旋钮能上到 1000000，输一个不存在的帧号会一路发到
+  SAM2 里才炸英文 traceback（精修页早就拦了，粗选页一直漏着）。
+  现在三道拦：粗选页点跟踪前拦、切回页面时按工程帧数 clamp 上限、
+  桥里按帧文件夹实际帧数再拦（`do_sam2_track` 报 PARAM_INVALID）。
+  另外帧号是截取段里的相对帧号（0 = 截取段第一帧），以前界面没讲：
+  工程里记了 `startFrame` / `endFrame`，导入时锁住范围旋钮防着
+  途中改值，两个页的 tooltip 写清偏移；导入页结束帧上限也修了
+  （以前直接用帧数-1，从 50 帧起截 101 帧时上限该是 150 不是 100）。
+- **R13-2** 截取段抠像喂错视频：
+  `bridge/mattebox_bridge.py`（`_synth_matte_input_video`）、
+  `ui_runtime/cpp/ui/pages/mattebox_pages_matte.cpp`。
+  导入截了范围后，抠像页仍把整段原片视频 + 截取段第一帧 mask 喂给
+  MatAnyone2，mask 对的是原片第 N 帧，抠出来全程错位还不报错。
+  现在桥在截取段时用解出的帧拼一段临时视频
+  （`<视频名>_matte_input.mp4`，libx264 CRF 16 + yuv444p，接近无损），
+  帧没变过就不重拼；整段导入仍用原片，不多一次转码。
+  用真实 ffmpeg 验过：5 帧 64x48 的临时视频拼出来是 5 帧 25fps，
+  帧数尺寸都对；mtime 缓存复用也验过。
+
+追完确认没问题的：跟踪完 `maskPath` 取第一帧 mask 是对的
+（MatAnyone2 要的就是视频第一帧的 mask）；精修“应用到导出”正确
+改了工程的 `alphaPattern`；导出页帧率跟原片走（B5 已修）；
+`fg_%04d.png` 模式重建是安全的——桥展开模式时 `%04d` 换成 `*` 做
+glob，数字几位都找得到，MattePage 按首文件目录拼模式不会丢帧。
+
+## 第 14 轮：坏情况（2026-12-10）
+
+修了 8 组（R14-1 ~ R14-8），每组都用真实文件/进程验过：
+
+- **R14-1** 只有音频 / 损坏的视频：`bridge/mattebox_bridge.py`。
+  只有音频的文件以前吞掉 StopIteration 走 cv2 兜底，没装 cv2 时报
+  含糊的 NO_PROBE_TOOL；现在 ffprobe 读到文件但没视频流就直接报
+  NO_VIDEO_STREAM。损坏文件也修了：记 `ffprobe_ran`，ffprobe 跑过
+  但读不出就是文件坏了，报 VIDEO_UNREADABLE，别让用户白去装 ffmpeg。
+  用真实音频文件和损坏文件验过。
+- **R14-2** 帧率 0 + 起始帧 > 0：`bridge/mattebox_bridge.py`。
+  以前直接走 cv2 兜底，没装 cv2 就报 NO_EXTRACT_TOOL，尽管 ffmpeg
+  明明在。现在 ffmpeg 用 `select='gte(n\,N)'` 按帧号跳
+  （`-vsync 0` 别补帧）。用真实视频验过：fps=0、从第 10 帧起，
+  50 帧的片子解出 40 帧。
+- **R14-3** MP4 预览 320x240 + 奇数分辨率：`bridge/exporters.py`、
+  `bridge/mattebox_bridge.py`。黑底 `color=black` 不写尺寸，ffmpeg
+  默认 320x240，`overlay` 按背景尺寸出图，1080p 的片子预览出来
+  永远是左上角一小块——用真实 ffmpeg 验出 1919x1079 的输入出了
+  320x240。现在黑底按第一帧前景的实际尺寸生成，再 pad 到偶数边；
+  临时视频改 yuv444p（奇数边也能编）。ProRes 4444 不受影响，
+  实测 1919x1079 正常出。预览修后实测 1919x1079 → 1920x1080。
+- **R14-4** 路径带 `[ ] * ?` 时 glob 错配：`bridge/mattebox_bridge.py`
+  （`_extract_frames`、`do_sam2_track`、`_synth_matte_input_video`、
+  `do_apply_refined`、`_expand_pattern`）、`bridge/exporters.py`
+  （ProRes、MP4 预览）、`modules/sam2/runner.py`、
+  `modules/matanyone2/runner.py`。目录部分一律先 `glob.escape`。
+  用 `clip[1]_frames` 真实路径验过。
+- **R14-5** 磁盘满了：`bridge/download_manager.py`、
+  `bridge/mattebox_bridge.py`。下载时磁盘满了以前会换镜像白下一遍，
+  现在直接报“磁盘满了”，.part 留着能续传；桥 main 循环加了
+  `DISK_FULL` 分支，导出/解帧/校验的 ENOSPC 都报清楚，不再是
+  INTERNAL_ERROR；解帧失败时路径超长（>200 字符）会提示 Windows
+  260 字符上限。DISK_FULL 分支用伪造 ENOSPC 走了一遍 main 循环验过。
+- **R14-6** 权重文件是网页/空文件：`bridge/mattebox_bridge.py`
+  （`require_model`）。文件在不等于文件对，手动拷错了要等进 runner
+  才炸 torch 英文错；现在先闻文件头：空文件、`<` 开头的网页直接报
+  MODEL_CORRUPT。用真实 HTML 文件和空文件验过。
+- **R14-7** 两个 MatteBox 抢同一份东西：`bridge/download_manager.py`
+  （`<模型>.lock`）、`bridge/mattebox_bridge.py`
+  （`<视频名>_frames/.lock`）。锁里写 PID，死了的进程留下的锁算陈旧锁
+  删掉接着用；锁是尽力而为的，建锁失败不卡任务（下载自己写 .part 时
+  会报真正的错）。两个管理器同时下同一模型验过：第二个明确报错，
+  第一个继续下；导入锁的活锁/陈旧锁也验过。
+- **R14-8** 桥被杀后孤儿 runner：`bridge/mattebox_bridge.py`
+  （`run_runner`）。runner 在输出目录留 `.runner.pid`，上一个还活着
+  就拦下来（RUNNER_STILL_RUNNING），死了的算陈旧锁覆盖接着跑；
+  跑完（成功/失败/超时都算）清掉自己的锁。用活 pid / 死 pid 验过。
+
+没修、只记下来了的：
+
+- **电脑休眠再醒**：Linux 上没法验。最坏情况是超时定时器醒来就到，
+  任务算失败、导航解开，runner 在桥里继续跑或随关窗口停掉，
+  不丢数据，只浪费一次运行。待 CC 在 Windows 上睡一次看看。
+- **文件名超长（Windows 260 字符上限）**：Linux 上没法验全套，
+  只在解帧失败时加了路径超长的提示。待 CC 在 Windows 上试深路径。
+
+## 第 15 轮：文档和界面反向核对（2026-12-10）
+
+把 README / docs / SPEC 里每句话、每个默认值、每个按钮、每个 tooltip
+逐条去代码里找对应实现，找不到的补实现或改文档写“Phase 1 没做”。
+
+修了 2 个（R15-1、R15-2），改了 3 处旧文案：
+
+- **R15-1** SPEC 2.2-2.5 把设计目标写成了已实现的样子：
+  `docs/SPEC-界面与模型.md`。目标管理（多人改名/删除/隐藏）、关键帧列表、
+  跟踪方向、非重叠、粗选预览切换、停止/导出 mask 按钮、抠像预览、
+  暂停、精修 trimap 预览/笔刷/帧间平滑/前后对比、导出取消按钮，
+  逐条标了“Phase 1 没做”；2.3 “mask 可换”改成“不可换”，和实现状态
+  的说法统一；1.2 “并行数可在设置里改 1-5”改成写死在桥里
+  （和 MODEL_MANAGER.md 的说法统一）。
+- **R15-2** 导出“尺寸不一样也不写半截文件”是假话：
+  `bridge/exporters.py`。以前边写边验，第 5 帧才发现尺寸不对时前面
+  4 帧已经写出去了。现在写之前先把所有帧的尺寸对一遍（只读文件头，
+  不解像素），PNG 和 EXR 两路都改了。实测：第 2 帧尺寸不对时，
+  输出目录里一个文件都没有。
+- 旧文案改了 3 处：SPEC 实现状态里“超过 10 秒提示先切段没有提示”
+  是错的——桥回 warning、导入页会显示，改成已实现；
+  `docs/ARCHITECTURE.md` 补了截取段临时视频、错误码新码、
+  三种锁文件的说明；`docs/USAGE.md` 补了帧号相对截取段、截取段抠像
+  用临时视频的说明；`docs/TESTING.md` 的 Windows 清单加了导航锁、
+  截范围、打点帧越界、MP4 预览尺寸、坏文件名 5 项。
+- 回归复读（第 15 轮最后一项）：`git diff` 全读了一遍，修了 3 个新问题——
+  下载锁改成尽力而为（建锁失败不再让任务卡在 downloading）；
+  `export_mp4_preview` 找第一帧的 glob 漏了 R14-4 的 escape，补上；
+  `_synth_matte_input_video` 的 cv2 兜底读不出帧时不再悄悄跳过
+  （少一帧后面全错位），直接报错；`getmtime` 加了防并发重导的保护。
+- 新增 5 个自动化测试（R13-1 打点帧越界、R14-1 只有音频、
+  R14-4 带 `[ ]` 的路径、R15-2 中途尺寸不对不写半截文件、
+  R14-3 MP4 预览真实尺寸），57 个测试在系统 Python 和
+  OpenEXR 3.5.5 venv 里都全过（系统 Python 跳过 3 个 EXR 相关）。
+
+### 第 10-15 轮没修的（写清原因和位置）
+
+1. **C++ 没编译过**（第 9 轮遗留，仍未修）：本机没有 Qt6 开发包，
+   第 10-15 轮所有 C++ 改动只做了人工复查（逐行读 diff、括号平衡、
+   信号槽、Qt 写法对过），没编过、没跑过。
+   Windows 上按 `docs/TESTING.md` 先编译再测。
+2. **Phase 1 没有中途停止的按钮**（CC 亲口定的，不是 bug）：
+   导航锁靠任务跑完 / 失败 / 超时自动解开，想中途停只能关窗口。
+   `ui_runtime/cpp/ui/pages/mattebox_pages_matte.cpp:173`
+   抠像页“取消”按钮在但置灰，Phase 2。
+3. **B6 的真实行为没验证**（第 9 轮遗留）：桥会把代理 mask 放大回
+   原片尺寸，但真实 MatAnyone2 拿到尺寸不一致的 mask 时是报错、
+   对齐还是自动缩放，只能在 Windows 上真跑一次才知道。
+4. **B13 节流后的进度粒度**（第 9 轮遗留）：0.5 秒一发是经验值，
+   没在真实大文件下载上测过。
+5. **runner 的 stdout 干净程度没验证**（第 9 轮遗留）：`run_runner`
+   取 stdout 最后一行当 JSON，如果某个库把进度打到 stdout，成功任务
+   也可能报 `RUNNER_BAD_OUTPUT`。只能在 Windows 上真跑模型时看。
+   （R11-4 只修了 stdout 无限增长，没修这个假设。）
+6. **MatAnyone2 输出文件名格式假设**（第 9 轮遗留）：桥假设 runner
+   在 out_dir 平铺写 `fg_%04d.png` / `alpha_%04d.png`，要真跑一次才确认。
+   （第 13 轮确认了：即使数字位数不一样，`_expand_pattern` 的 glob
+   也找得到，不会丢帧；但文件是不是平铺、是不是这两个前缀，
+   仍要真跑确认。）
+7. **电脑休眠再醒**（第 14 轮遗留）：见第 14 轮“没修”一节。
+8. **文件名超长（Windows 260 字符上限）**（第 14 轮遗留）：
+   见第 14 轮“没修”一节。
 
 ## 没测过的（只能在 Windows 上测）
 

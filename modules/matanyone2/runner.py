@@ -86,8 +86,9 @@ def main():
         max_size=max_size,
     )
     import glob
-    fg = sorted(glob.glob(os.path.join(out_dir, "**", "fg_*.png"), recursive=True))
-    alpha = sorted(glob.glob(os.path.join(out_dir, "**", "alpha_*.png"), recursive=True))
+    # R14-4：out_dir 里可能有视频名带的 [ ] * ?，先 escape 目录部分。
+    fg = sorted(glob.glob(os.path.join(glob.escape(out_dir), "**", "fg_*.png"), recursive=True))
+    alpha = sorted(glob.glob(os.path.join(glob.escape(out_dir), "**", "alpha_*.png"), recursive=True))
     if not fg or not alpha:
         fail("MatAnyone2 跑完了，但没产出前景/alpha 图片（输出目录 %s 里没找到 "
              "fg_*.png / alpha_*.png），这不算成功，请看日志。" % out_dir)

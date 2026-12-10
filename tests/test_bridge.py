@@ -122,7 +122,11 @@ class TestBridge(unittest.TestCase):
     def test_module_missing_is_clear_error(self):
         # 没装 sam2 依赖，sam2Track 必须报 MODULE_NOT_INSTALLED，
         # 中文人话，不假成功
+        # R13-1：帧文件夹里要先放一帧假帧——空文件夹现在会先报
+        # NO_FRAME_DIR（帧数校验在模块校验前面），这个用例测的是
+        # 模块缺失，不是空文件夹。
         with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "frame_0000.png"), "wb").write(b"fake")
             r = self.b.call("sam2Track", {
                 "video": "/tmp/does-not-exist.mp4",
                 "frame_dir": d,
@@ -143,6 +147,37 @@ class TestBridge(unittest.TestCase):
         })
         self.assertFalse(r["ok"])
         self.assertEqual(r["error"]["code"], "NO_FRAME_DIR")
+
+    def test_sam2_track_frame_idx_out_of_range(self):
+        # R13-1：打点帧超出解出的帧数，在桥里就拦下来，别让 SAM2
+        # 在 runner 里炸英文 traceback。
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "frame_0000.png"), "wb").write(b"fake")
+            open(os.path.join(d, "frame_0001.png"), "wb").write(b"fake")
+            r = self.b.call("sam2Track", {
+                "video": "/tmp/does-not-exist.mp4",
+                "frame_dir": d, "frame_idx": 5, "obj_id": 1,
+                "model": "sam2.1_hiera_base_plus",
+                "points": [[100, 100]], "labels": [1],
+            })
+            self.assertFalse(r["ok"])
+            self.assertEqual(r["error"]["code"], "PARAM_INVALID")
+
+    def test_import_audio_only(self):
+        # R14-1：只有音频的文件，ffprobe 读到了但没有视频流，
+        # 直接报 NO_VIDEO_STREAM，别绕去 cv2 兜底报含糊的错。
+        import shutil
+        if not shutil.which("ffmpeg"):
+            self.skipTest("没装 ffmpeg，跳过音频测试")
+        with tempfile.TemporaryDirectory() as d:
+            audio = os.path.join(d, "audio.mp4")
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                 "-i", "sine=frequency=440:duration=1", audio],
+                check=True, timeout=60)
+            r = self.b.call("importVideo", {"path": audio})
+            self.assertFalse(r["ok"])
+            self.assertEqual(r["error"]["code"], "NO_VIDEO_STREAM")
 
     def test_matanyone2_missing_is_clear_error(self):
         r = self.b.call("matanyone2Matte", {
@@ -318,6 +353,25 @@ class TestBridge(unittest.TestCase):
             self.assertTrue(os.path.isdir(frame_dir))
             self.assertEqual(len(os.listdir(frame_dir)), 50)
             self.assertIn("first_frame", r["result"])
+
+
+class TestBridgeHelpers(unittest.TestCase):
+    """直接 import 桥模块测的小函数（不用起子进程）。"""
+
+    def test_expand_pattern_with_brackets(self):
+        # R14-4：视频名里有 [ ] 时，glob 会把它们当通配符，
+        # 文件明明在却一个都找不回来。
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__),
+                                        "..", "bridge"))
+        import mattebox_bridge as b
+        with tempfile.TemporaryDirectory() as d:
+            sub = os.path.join(d, "clip[1]_frames")
+            os.makedirs(sub)
+            p = os.path.join(sub, "frame_0000.png")
+            open(p, "wb").write(b"fake")
+            self.assertEqual(
+                b._expand_pattern(os.path.join(sub, "frame_%04d.png")),
+                [p])
 
 
 if __name__ == "__main__":

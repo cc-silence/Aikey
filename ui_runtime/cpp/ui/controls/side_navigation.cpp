@@ -1,6 +1,5 @@
 #include "side_navigation.h"
 #include <QVariantAnimation>
-#include <QSignalBlocker>
 #include <QHideEvent>
 #include <QStringList>
 
@@ -136,6 +135,10 @@ void SideNavigation::setMaterial(PixelPaint::ButtonMaterial material){
   for(auto *button:m_pages){static_cast<NavigationButton *>(button)->material=material;button->update();}
 }
 void SideNavigation::setCurrentPage(int page) {
+  // 任务进行中锁住导航（CC 2026-12-10 决定）：正在跑的页销毁后
+  // 回包就没人收了，所以跑着不允许切页。锁住时按钮本身就是禁用的
+  // （点不出来），这里再拦一道，防着主窗口/快捷键直接调进来。
+  if (m_navigationLocked) return;
   if (!pageAvailable(page)||page==m_currentPage) return;
   const auto previous=static_cast<NavigationButton *>(m_pages[m_currentPage]);
   const auto next=static_cast<NavigationButton *>(m_pages[page]);
@@ -166,28 +169,66 @@ void SideNavigation::stopSelectionMotion(){
   }
 }
 bool SideNavigation::pageAvailable(int page)const{return page>=0&&page<PageCount&&m_available[page];}
+void SideNavigation::setPageUnavailableTip(int page, const QString &tip) {
+  if (page < 0 || page >= PageCount) return;
+  m_unavailableTip[page] = tip;
+  refreshPageStates();
+}
+void SideNavigation::setNavigationLocked(bool locked) {
+  if (m_navigationLocked == locked) return;
+  m_navigationLocked = locked;
+  refreshPageStates();
+}
+void SideNavigation::refreshPageStates() {
+  // 锁住优先：锁住时 6 个页 + 设置按钮全部禁用，tooltip 统一写锁的理由。
+  // 解开后按 m_available 恢复：缺模块的页禁用 + 缺模块的 tooltip，
+  // 正常的页启用 + 原来的页名 tooltip。
+  // 注意：按钮禁用后 NavigationButton::paintEvent 会画成 0.42 透明度
+  // （模板主题自带，见上面 NavigationButton），不用另写样式。
+  static const QStringList kPageLabels{QString::fromUtf16(u"\u5bfc\u5165"),
+      QString::fromUtf16(u"\u7c97\u9009"), QString::fromUtf16(u"\u62a0\u50cf"),
+      QString::fromUtf16(u"\u7cbe\u4fee"), QString::fromUtf16(u"\u5bfc\u51fa"),
+      QString::fromUtf16(u"\u6a21\u677f\u6f14\u793a")};
+  for (int i = 0; i < PageCount; ++i) {
+    auto *button = m_pages[i];
+    button->setEnabled(!m_navigationLocked && m_available[i]);
+    if (m_navigationLocked) {
+      button->setToolTip(QString::fromUtf16(
+          u"\u4efb\u52a1\u8fdb\u884c\u4e2d\uff0c\u8dd1\u5b8c\u624d\u80fd\u5207\u9875"));
+    } else if (!m_available[i]) {
+      button->setToolTip(m_unavailableTip[i].isEmpty()
+          ? QString::fromUtf16(u"\u8fd9\u4e2a\u9875\u9762\u8fd8\u6ca1\u88c5\uff1a"
+              u"\u53bb\u6a21\u578b\u7ba1\u7406\u4e0b\u8f7d\u5bf9\u5e94\u7684\u6a21\u578b")
+          : m_unavailableTip[i]);
+    } else {
+      button->setToolTip(kPageLabels.value(i));
+    }
+    button->update();
+  }
+  if (m_settingsButton) {
+    m_settingsButton->setEnabled(!m_navigationLocked);
+    m_settingsButton->setToolTip(m_navigationLocked
+        ? QString::fromUtf16(u"\u4efb\u52a1\u8fdb\u884c\u4e2d\uff0c\u8dd1\u5b8c\u624d\u80fd\u5207\u9875")
+        : QString::fromUtf16(u"\u8bbe\u7f6e"));
+    m_settingsButton->update();
+  }
+}
 void SideNavigation::setPageAvailable(int page,bool available){
+  // CC 2026-12-10 决定：缺模块的页是“置灰”不是“藏起来”。
+  // 以前这里是把导航项整个藏起来：m_pageSlots 高度动画收到 0 再
+  // setVisible(false)，用户根本看不到这个页，也不知道缺了什么。
+  // 现在只改启用状态和 tooltip，导航项一直可见：
+  // 禁用 + 0.42 透明度（NavigationButton::paintEvent，模板主题自带），
+  // tooltip 写清缺什么、去哪下（setPageUnavailableTip 设的理由）。
+  // 旧的隐藏动画全部删掉：m_pageMotion/m_pageReveal 只剩 refreshMetrics
+  // 里算 slot 高度时用，值恒为 1，不再参与显隐。
   if(page<0||page>=PageCount||m_available[page]==available)return;
   m_available[page]=available;
-  m_pages[page]->setEnabled(available);
-  if(!isVisible()||!window()->isVisible()){
-    if(auto *motion=m_pageMotion[page]){motion->stop();motion->deleteLater();m_pageMotion[page]=nullptr;}
-    m_pageReveal[page]=available?1.:0.;m_pageSlots[page]->setFixedHeight(qRound((m_pages[page]->height()+Theme::dp(4))*m_pageReveal[page]));m_pageSlots[page]->setVisible(available);return;
-  }
-  auto *motion=m_pageMotion[page];
-  if(!motion){
-    motion=new QVariantAnimation(this);m_pageMotion[page]=motion;
-    motion->setDuration(220);motion->setEasingCurve(QEasingCurve::InOutCubic);
-    connect(motion,&QVariantAnimation::valueChanged,this,[this,page](const QVariant &value){m_pageReveal[page]=value.toReal();m_pageSlots[page]->setFixedHeight(qRound((m_pages[page]->height()+Theme::dp(4))*m_pageReveal[page]));});
-    connect(motion,&QVariantAnimation::finished,this,[this,page,motion]{
-      if(m_pageMotion[page]!=motion)return;
-      m_pageReveal[page]=m_available[page]?1.:0.;m_pageSlots[page]->setFixedHeight(qRound((m_pages[page]->height()+Theme::dp(4))*m_pageReveal[page]));
-      m_pageSlots[page]->setVisible(m_available[page]);m_pageMotion[page]=nullptr;motion->deleteLater();
-    });
-  }
-  motion->stop();m_pageSlots[page]->show();
-  {const QSignalBlocker configuring(motion);motion->setStartValue(m_pageReveal[page]);motion->setEndValue(available?1.:0.);}
-  motion->start();
+  if(auto *motion=m_pageMotion[page]){motion->stop();motion->deleteLater();m_pageMotion[page]=nullptr;}
+  m_pageReveal[page]=1.;
+  m_pageSlots[page]->setVisible(true);
+  m_pageSlots[page]->setFixedHeight(qRound((m_pages[page]->height()+Theme::dp(4))*m_pageReveal[page]));
+  refreshPageStates();
 }
 void SideNavigation::setUpdateSnapshot(const UpdateProtocol::UpdateSnapshot &) {
   // MatteBox：更新提醒走 Python 桥（Phase 2），不在导航里挂模板的
@@ -245,8 +286,10 @@ void SideNavigation::refreshMetrics() {
 void SideNavigation::hideEvent(QHideEvent *event){
   stopSelectionMotion();
   for(int i=0;i<PageCount;++i)if(auto *motion=m_pageMotion[i]){
-    motion->stop();motion->deleteLater();m_pageMotion[i]=nullptr;m_pageReveal[i]=m_available[i]?1.:0.;
-    m_pageSlots[i]->setFixedHeight(qRound((m_pages[i]->height()+Theme::dp(4))*m_pageReveal[i]));m_pageSlots[i]->setVisible(m_available[i]);
+    // 缺模块的页是置灰不是藏起来（CC 2026-12-10）：窗口隐藏再显示时
+    // 也不能把导航项藏掉，reveal 恒为 1，slot 一直可见。
+    motion->stop();motion->deleteLater();m_pageMotion[i]=nullptr;m_pageReveal[i]=1.;
+    m_pageSlots[i]->setFixedHeight(qRound((m_pages[i]->height()+Theme::dp(4))*m_pageReveal[i]));m_pageSlots[i]->setVisible(true);
   }
   QWidget::hideEvent(event);
 }

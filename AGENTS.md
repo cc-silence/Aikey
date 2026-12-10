@@ -24,7 +24,15 @@ QProcess + NDJSON 桥接。业务不改 C++，界面不绕开桥直接碰业务�
 - 左导航 6 页：导入 / 粗选 / 抠像 / 精修 / 导出 / 模板演示。
   第 6 页是模板原样的文件浏览器（FilesPage），不改功能、不改样式。
 - 模块化：`MatteBox.exe + core/ + runtime/common/ + modules/<模型>/ +
-  models/<模型>/`。缺哪个文件夹，只灰掉那一页，软件照常打开。
+  models/<模型>/`。缺哪个文件夹，只灰掉那一页（不是藏起来，见下），软件照常打开。
+- 任务进行中不允许切页（CC 2026-12-10 决定）：不做取消协议，左导航
+  锁住，等任务跑完 / 失败 / 超时自动解开。锁的状态唯一来源是桥的
+  `taskRunningChanged` 信号。Phase 1 没有中途停止的按钮，
+  想中途停只能关窗口（closeEvent 会停桥）。
+- 缺模块的页是置灰不是藏起来（CC 2026-12-10 决定，可以改模板控件）：
+  导航项一直可见、按钮禁用、tooltip 写清缺什么去哪下。改的是
+  MatteBox 这份拷贝里的 `SideNavigation::setPageAvailable`，
+  不动上游 CRoundedFrame-cc 仓库，也不改 Win_box 的导航行为。
 - Phase 1 只做：主窗口壳 + 桥 + 5 个抠像页 + 模型管理 + 导出。
   没接通的按钮必须置灰 + tooltip 写明原因，标 TODO，
   不做点了没反应的假按钮。

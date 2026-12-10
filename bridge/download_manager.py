@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import threading
@@ -130,6 +131,12 @@ class DownloadTask:
                     chunk = resp.read(CHUNK)
                     if not chunk:
                         break
+                    # 取消可能正好落在 read() 返回之后、write() 之前：
+                    # 不再查一次就把这块写进去——旧线程写完这 256KB 才退，
+                    # 新任务又从断点续传，文件中间就多一块垃圾，
+                    # 大小校验的 1MB 容差还发现不了（见 R11-1）。
+                    if self._stop.is_set() or self._gen != gen:
+                        break
                     f.write(chunk)
                     self.downloaded += len(chunk)
                     now = time.time()
@@ -166,6 +173,64 @@ class DownloadTask:
                 self.on_done(self)
 
     def _run_inner(self):
+        # R14-7：同时开两个 MatteBox 下同一个模型，两个进程会交错
+        # 写同一个 .part，拼出来是坏文件。用锁文件互斥：锁里写 PID，
+        # 死了的进程留下的锁算陈旧锁，直接删掉重下。
+        # 锁是尽力而为的：建锁失败（磁盘满了、目录不可写、锁路径
+        # 被别的东西占了）不能让任务卡在 downloading——没有锁也
+        # 继续下，下载自己写 .part 时会报真正的错（磁盘满了等）。
+        lock = self.dest + ".lock"
+        have_lock = False
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            pid = 0
+            try:
+                with open(lock, "r") as lf:
+                    pid = int(lf.read().strip() or 0)
+            except (OSError, ValueError):
+                pass
+            alive = False
+            if pid:
+                try:
+                    os.kill(pid, 0)
+                    alive = True
+                except OSError:
+                    alive = False
+            if alive:
+                self.status = "error"
+                self.error = (
+                    "另一个 MatteBox（进程 %d）正在下载这个模型，等它下完；"
+                    "如果那个进程已经没了，删掉 %s 再试。" % (pid, lock))
+                self._report()
+                return
+            try:
+                os.remove(lock)
+            except OSError:
+                pass
+            try:
+                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except OSError:
+                fd = None  # 陈旧锁删不掉/建不出：没锁也继续下
+        except OSError:
+            fd = None  # 锁建不出来：没锁也继续下
+        if fd is not None:
+            try:
+                os.write(fd, str(os.getpid()).encode())
+            except OSError:
+                pass
+            os.close(fd)
+            have_lock = True
+        try:
+            self._run_inner_locked()
+        finally:
+            if have_lock:
+                try:
+                    os.remove(lock)
+                except OSError:
+                    pass
+
+    def _run_inner_locked(self):
         self.status = "downloading"
         urls = [u for u in (self.model.get("url"), self.model.get("mirror_url")) if u]
         if not urls:
@@ -224,6 +289,15 @@ class DownloadTask:
                 last_error = str(e)
                 break
             except (urllib.error.URLError, TimeoutError, OSError) as e:
+                # R14-5：磁盘满了换镜像也没用，别再拿第二个链接
+                # 白下一遍，直接讲清楚要腾地方（.part 留着，腾完能续传）。
+                if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+                    last_error = (
+                        "磁盘满了：%s 所在的磁盘没空间了（这个模型要 %.1f MB）。"
+                        "腾点地方再点下载，已下的部分还在，能断点续传。"
+                        % (self.dest_dir,
+                           (self.model.get("size_mb") or 0)))
+                    break
                 last_error = "下载失败：%s，正在换下一个下载源试。" % e
                 continue
         self.status = "error"

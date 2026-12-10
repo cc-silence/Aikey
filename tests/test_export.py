@@ -94,6 +94,48 @@ class TestExport(unittest.TestCase):
             with self.assertRaises(ValueError):
                 write_png_sequence(fg_files, [big] * 3, d, "test")
 
+    @unittest.skipUnless(HAS_PILLOW, "没装 Pillow，跳过尺寸校验")
+    def test_png_size_mismatch_mid_sequence_writes_nothing(self):
+        # R15-2：尺寸不对出在第 2 帧（不是第 0 帧）时，以前边写边验，
+        # 前面 2 帧已经写出去了，剩半截文件。现在写之前先全对一遍，
+        # 输出目录里必须一个文件都没有。
+        fg, al = _frames()
+        with tempfile.TemporaryDirectory() as d:
+            fg_files, al_files = _frame_files(fg, al, d)
+            import PIL.Image
+            bad = os.path.join(d, "bad_alpha.png")
+            PIL.Image.fromarray(
+                np.zeros((8, 8), dtype=np.uint8)).save(bad)
+            al_files = [al_files[0], al_files[1], bad]
+            out = os.path.join(d, "out")
+            with self.assertRaises(ValueError):
+                write_png_sequence(fg_files, al_files, out, "test")
+            self.assertEqual(os.listdir(out), [])
+
+    @unittest.skipUnless(HAS_PILLOW, "没装 Pillow，跳过预览尺寸")
+    def test_mp4_preview_real_size(self):
+        # R14-3：以前黑底 color 源默认 320x240，1080p 的片子预览出来
+        # 永远是左上角一小块。现在预览尺寸必须跟前景帧走（奇数边补到偶数）。
+        import shutil
+        if not shutil.which("ffmpeg"):
+            self.skipTest("没装 ffmpeg，跳过预览测试")
+        from exporters import export_mp4_preview
+        import PIL.Image
+        with tempfile.TemporaryDirectory() as d:
+            for i in range(3):
+                PIL.Image.new("RGB", (63, 47), (200, 30, 30)).save(
+                    os.path.join(d, "fg_%04d.png" % i))
+                PIL.Image.new("L", (63, 47), 200).save(
+                    os.path.join(d, "alpha_%04d.png" % i))
+            out = os.path.join(d, "preview.mp4")
+            export_mp4_preview(os.path.join(d, "fg_%04d.png"),
+                               os.path.join(d, "alpha_%04d.png"), out, fps=25)
+            probe = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=width,height", "-of", "csv=p=0", out],
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(probe.stdout.strip(), "64,48")
+
     @unittest.skipUnless(HAS_OPENEXR, "没装 OpenEXR，跳过 EXR 导出")
     def test_exr_all_compressions(self):
         fg, al = _frames()

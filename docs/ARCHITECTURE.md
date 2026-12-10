@@ -66,6 +66,14 @@ taskProgress（任务进度：SAM2 逐帧报，MatAnyone2 只报开始/结束）
 （`frame_dir`，视频旁边的 `<视频名>_frames` 文件夹），`sam2Track`
 必须传这个 `frame_dir`；`vitmatteRefine` 要传 `image`（关键帧图）/
 `mask`（这帧的粗 mask）/`out`（输出 alpha），不是 `frame_dir`。
+帧号是截取段里的相对帧号：`frame_0000.png` 是原片第 `start_frame` 帧，
+粗选/精修页的帧号都从 0 开始数截取段；`sam2Track` 会校验打点帧
+有没有超出解出的帧数。
+导入截了范围时（`start_frame > 0` 或 `end_frame >= 0`），`matanyone2Matte`
+不能直接喂原片视频——mask 是截取段第一帧的，原片第一帧是另一帧。
+桥会先用解出的帧拼一段临时视频（`<视频名>_matte_input.mp4`，libx264
+CRF 16 + yuv444p，接近无损，奇数分辨率也能编），帧没变过就不重拼；
+整段导入时仍用原片，不多一次转码。
 
 错误码（以 bridge/mattebox_bridge.py 的实际实现为准）：
 MODULE_NOT_INSTALLED（模块文件夹缺失）、MODEL_NOT_INSTALLED（权重缺失）、
@@ -86,6 +94,10 @@ MODEL_UNSUPPORTED（模型在 Phase 1 跑不了，如 MEMatte / BiRefNet）、
 VIDEO_UNREADABLE（视频读不到信息）、NO_PROBE_TOOL（既没有 ffprobe
 也没有 OpenCV，读不到视频信息）、BRIDGE_GONE（桥退出了，C++ 侧）、
 INTERNAL_ERROR（内部错误，看桥日志）、BAD_JSON（请求不是合法 JSON）。
+NO_VIDEO_STREAM（文件里没有视频画面，只有音频或根本不是视频）、
+MODEL_CORRUPT（权重文件是网页或空文件，删掉重下）、DISK_FULL（磁盘满了）、
+RUNNER_STILL_RUNNING（上一次的 runner 还在跑）、IMPORT_IN_PROGRESS
+（另一个 MatteBox 正在导入同一个视频）。
 注意：EXPORT_NO_PILLOW 不存在——桥不发这个错码（Pillow 缺失时
 trimap 的 erode/dilate 0 会报错 PARAM_INVALID，见 bridge 实现）。
 
@@ -98,17 +110,48 @@ trimap 的 erode/dilate 0 会报错 PARAM_INVALID，见 bridge 实现）。
 - 单个请求默认超时 30 秒：只判这个请求失败，不杀桥。跟踪/抠像的超时是
   60 分钟，精修/导出是 10 分钟（调用方传 timeoutMs，报错里写的是实际秒数）。
 - 同一时间只发一个需要等结果的请求：第二个会立刻报错“上一个请求还没回”，
-  不静默丢掉。切页会销毁旧页，进行中的请求回包就没人收了（桥继续跑完，
-  但界面收不到结果）：切页前等跑完，取消协议是 Phase 2。
+  不静默丢掉。
+- 防两个 MatteBox 抢同一份东西（锁文件里写 PID，进程死了算陈旧锁，
+  删掉接着用）：下载同一模型抢 `.part` 用 `<模型>.lock`；导入同一视频
+  抢帧文件夹用 `<视频名>_frames/.lock`；runner 在输出目录留 `.runner.pid`，
+  桥被任务管理器杀掉后孤儿 runner 还在写文件时，下一次跑会先拦下来
+  （RUNNER_STILL_RUNNING），不会两个 runner 交错写同一批文件。
+  锁文件跑完就删，不留垃圾。
+- 任务进行中不允许切页（CC 2026-12-10 决定，不做取消协议）：
+  桥的 `taskRunningChanged` 信号是唯一的锁状态来源——导入解帧 /
+  跟踪 / 抠像 / 精修 / 应用到导出 / 导出这 6 种长任务发出请求时
+  置 true，左导航 6 个页按钮 + 左下角设置按钮全部禁用，tooltip 写
+  “任务进行中，跑完才能切页”；回包 / 超时 / 桥退出 / stop() 时
+  置 false 解开。主窗口 `navigateToPage` 里还有第二道拦，
+  防着快捷键/程序调用绕开按钮直接切页。
+  锁不会永久卡死：超时定时器一定会到（最长 60 分钟），超时、
+  失败、桥退出都会解开。
+  注意（实话）：Phase 1 没有中途停止的按钮——取消协议是 CC 亲口
+  说不做的，抠像页“取消”按钮还是置灰的 Phase 2。所以实际使用中
+  锁是靠任务跑完 / 失败 / 超时自动解开；想中途停只能关窗口
+  （closeEvent 会停桥）。别跟用户说“点停止就能切页”，没有这个按钮。
+  短请求（读模型列表、读预设、读压缩列表）和 downloadModel
+  不锁导航：短请求几秒就回；downloadModel 立刻回“started”，
+  下载本身在模型管理窗口里后台跑，切页不销毁那个窗口。
 
 ## 模型检测
 
-启动时 `listModules` 扫一遍模块文件夹在不在：缺 sam2 就藏起“粗选”页，
-缺 matanyone2 藏“抠像”页，缺 vitmatte 藏“精修”页（`setPageAvailable`
-是把导航项隐藏，不是置灰——AGENTS.md 里写的“灰掉那一页”和代码行为
-不一致，待 CC 定：要改成置灰还是改 AGENTS.md 的措辞）。权重状态另外
-由 `getModelStatus` 查，模型管理窗口里按模型显示“已安装/未安装”。
-缺模块不影响打开软件。
+启动时 `listModules` 扫一遍模块文件夹在不在：缺 sam2 就置灰“粗选”页，
+缺 matanyone2 置灰“抠像”页，缺 vitmatte 置灰“精修”页。
+置灰不是藏起来（CC 2026-12-10 决定，可以改模板控件）：
+导航项一直可见，按钮禁用（模板主题画成 0.42 透明度），tooltip 写清
+缺什么、去哪下（如“粗选还没装：去模型管理下载 SAM2”）。
+实现位置：`SideNavigation::setPageAvailable`（MatteBox 这份拷贝，
+`ui_runtime/cpp/ui/controls/side_navigation.cpp`）——原来的行为是
+把导航项高度动画收到 0 再 `setVisible(false)`，现已改掉，只改启用
+状态和 tooltip，不动 slot 的显隐；`hideEvent` 里也不再按缺模块藏项。
+只改 MatteBox 这份拷贝，不动上游 CRoundedFrame-cc 仓库，
+也不改 `~/workspace/winbox_new/`（Win_box 的导航行为不受影响；
+模板演示窗口 TemplateWindow 不在 MatteBox 的编译目标里）。
+权重状态另外由 `getModelStatus` 查，模型管理窗口里按模型显示
+“已安装/未安装”。缺模块不影响打开软件。
+保存的上次页面是缺模块的页时，主窗口启动后会回到导入页
+（导入页不依赖任何模块，永远可用）。
 
 ## 模板规矩
 

@@ -45,9 +45,19 @@ public:
     // 返回请求的 id，启动失败返回 -1。
     int sendRequest(const QString &method, const QJsonObject &params,
                     int timeoutMs = 30000);
+    // 正在跑长任务（导入解帧 / 跟踪 / 抠像 / 精修 / 应用到导出 / 导出）
+    // 时为 true。短请求（读模型列表、读预设、读压缩列表）不算长任务，
+    // 不锁导航。见 taskRunningChanged。
+    bool isTaskRunning() const { return m_taskRunning; }
 
 signals:
     void bridgeStarted();
+    // 长任务开始/结束时发。主窗口据此锁住/解开左导航：
+    // 任务进行中不允许切页（CC 2026-12-10 决定：不做取消协议，
+    // 左导航锁住，等任务跑完/失败/超时再解开）。
+    // 解锁的兜底：回包、超时、桥退出、stop() 都会清掉任务状态，
+    // 超时定时器一定会到（最长 60 分钟），锁不会永久卡死。
+    void taskRunningChanged(bool running);
     // 桥进程意外退出 / 启动失败 / 协议错误。message 是给用户看的中文。
     void bridgeError(const QString &message);
     void requestFinished(int id, bool ok, const QJsonObject &payload);
@@ -65,6 +75,14 @@ private:
     QString bridgeScriptPath() const;
     void handleLine(const QByteArray &line);
     void failPending(const QString &message);
+    // 长任务才算“任务进行中”：导入解帧 / 跟踪 / 抠像 / 精修 /
+    // 应用到导出 / 导出。短请求（ping / listModules / getModelStatus /
+    // getDefaults / listExrCompressions / getDownloadStatus）不算。
+    // downloadModel 也不算：它立刻回“started”，下载本身在模型管理
+    // 窗口里后台跑，切页不销毁那个窗口，所以不用锁导航。
+    static bool isLongTaskMethod(const QString &method);
+    void setTaskRunning(bool running);
+    void clearTaskRunning();
 
     QString m_appDir;
     QString m_pythonExecutable;
@@ -77,6 +95,9 @@ private:
     // 在此之前 sendRequest 直接拒掉并讲清楚，别让用户白跑一遍 60 分钟。
     int m_timedOutId = -1;
     int m_pendingTimeoutMs = 30000;  // 当前等的那次请求的超时（报错里要写对秒数）
+    // 长任务进行中（见 taskRunningChanged）：只在长任务请求发出后置 true，
+    // 回包/超时/桥退出/stop() 时清掉。短请求不碰它。
+    bool m_taskRunning = false;
     QTimer m_timeoutTimer;
     QByteArray m_stdoutBuffer;
     bool m_stopping = false;

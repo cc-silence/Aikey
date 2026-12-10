@@ -114,7 +114,30 @@ int MatteboxBridgeClient::sendRequest(const QString &method,
     m_pendingTimeoutMs = timeoutMs;
     m_process->write(line);
     m_timeoutTimer.start(timeoutMs);
+    // 长任务开始：主窗口据此锁住左导航（CC 2026-12-10 决定）。
+    // 只有写出去成功了才算开始；上面任何一步返回 -1 都不会到这里。
+    setTaskRunning(isLongTaskMethod(method));
     return id;
+}
+
+bool MatteboxBridgeClient::isLongTaskMethod(const QString &method) {
+    static const QStringList kLongTasks = {
+        QStringLiteral("importVideo"), QStringLiteral("sam2Track"),
+        QStringLiteral("matanyone2Matte"), QStringLiteral("vitmatteRefine"),
+        QStringLiteral("applyRefined"), QStringLiteral("export")};
+    return kLongTasks.contains(method);
+}
+
+void MatteboxBridgeClient::setTaskRunning(bool running) {
+    if (m_taskRunning == running) {
+        return;
+    }
+    m_taskRunning = running;
+    emit taskRunningChanged(running);
+}
+
+void MatteboxBridgeClient::clearTaskRunning() {
+    setTaskRunning(false);
 }
 
 void MatteboxBridgeClient::onReadyReadStdout() {
@@ -164,6 +187,10 @@ void MatteboxBridgeClient::handleLine(const QByteArray &line) {
     }
     m_pendingId = -1;
     m_timeoutTimer.stop();
+    // 长任务的回包到了：先解开导航锁，再把结果发给等它的页面。
+    // 顺序别反——页面 setBusy(false) 之后用户立刻就能点别的页，
+    // 锁必须已经解开了。
+    clearTaskRunning();
     const bool ok = obj.value(QStringLiteral("ok")).toBool(false);
     emit requestFinished(id, ok,
                          ok ? obj.value(QStringLiteral("result")).toObject()
@@ -171,6 +198,10 @@ void MatteboxBridgeClient::handleLine(const QByteArray &line) {
 }
 
 void MatteboxBridgeClient::failPending(const QString &message) {
+    // 超时 / 桥退出 / stop() 都走这里：等的那次请求算失败了，
+    // 长任务状态必须一起清掉，不然导航锁永远解不开。
+    // （短请求本来就没置过任务状态，清掉是空操作。）
+    clearTaskRunning();
     if (m_pendingId == -1) {
         return;
     }

@@ -63,6 +63,21 @@ def list_exr_compressions():
     ]
 
 
+def _check_pair_sizes(fg_files, alpha_files):
+    """写之前先把所有帧的尺寸对一遍（只读文件头，不解像素）：
+    尺寸不一致要报错就该在动笔之前报——以前是边写边校验，第 5 帧
+    才发现尺寸不对时，前面 4 帧已经写出去了，剩半截文件（R15-2）。
+    写的时候 _load_pair 还会再验一遍，以防中途文件被换掉。"""
+    from PIL import Image
+    for fg_path, al_path in zip(fg_files, alpha_files):
+        with Image.open(fg_path) as fg_img, Image.open(al_path) as al_img:
+            if fg_img.size != al_img.size:
+                raise ValueError(
+                    "前景和 alpha 尺寸不一致：%s 是 %s，%s 是 %s，"
+                    "先检查抠像输出，别硬转。"
+                    % (fg_path, fg_img.size, al_path, al_img.size))
+
+
 def _load_pair(fg_path, al_path):
     """读一对前景/alpha 图。尺寸不一致直接报错，不写半截文件。"""
     from PIL import Image
@@ -90,6 +105,9 @@ def write_png_sequence(fg_files, alpha_files, out_dir, prefix, start=0,
     if which not in ("both", "fg", "alpha"):
         raise ValueError("which 只能是 both / fg / alpha，收到的是：%s" % which)
     os.makedirs(out_dir, exist_ok=True)
+    # R15-2：两路都导时先把尺寸对一遍再动笔，别写一半才发现不对。
+    if which == "both":
+        _check_pair_sizes(fg_files, alpha_files)
     written = []
     # B20：只导一边时别读另一边——以前每帧都 _load_pair 两边都读，
     # alpha 损坏/尺寸不对也会让“只导前景”失败。
@@ -142,6 +160,8 @@ def write_exr_sequence(fg_files, alpha_files, out_dir, prefix,
         ) from e
     import numpy as np
     os.makedirs(out_dir, exist_ok=True)
+    # R15-2：同 write_png_sequence，先对尺寸再动笔。
+    _check_pair_sizes(fg_files, alpha_files)
     dtype = np.float16 if bit_depth == "16f" else np.float32
     # OpenEXR 3.x 里 Imath.PixelType.HALF 只是 int 常量，
     # Channel 要求传 PixelType 实例，要包一层 Imath.PixelType(...)。
@@ -173,26 +193,61 @@ def write_exr_sequence(fg_files, alpha_files, out_dir, prefix,
         }
         path = os.path.join(out_dir, "%s_%04d.exr" % (prefix, start + i))
         out = OpenEXR.OutputFile(path, header)
-        out.writePixels(channels)
-        out.close()
+        try:
+            out.writePixels(channels)
+        finally:
+            # 写一半出错（比如磁盘满了）也要把文件关掉，不留一个
+            # 占着句柄的半截文件；出错本身继续往上抛，桥会报失败。
+            out.close()
         written.append(path)
     return written
 
 
 def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25):
     """前景 + alpha 序列 → MP4 合成预览（只看效果，不当正式输出）。
-    黑底上合成，方便一眼看边缘和漏抠；不走 ProRes 那条重编码。"""
+    黑底上合成，方便一眼看边缘和漏抠；不走 ProRes 那条重编码。
+    R14-3：以前黑底是 `color=black` 不写尺寸——ffmpeg 的 color 源
+    默认 320x240，overlay 按背景尺寸出图，1080p 的片子预览出来
+    永远是左上角 320x240 的一小块。现在按第一帧前景的实际尺寸
+    生成黑底；再补 pad 到偶数边——libx264 + yuv420p 遇上 1919x1079
+    这种奇数边会直接报错（ProRes 是 444 不受影响，不用补）。"""
+    import glob
+    import re
+    from PIL import Image
+    # R14-4：目录部分先 escape，视频名带 [ ] 时 glob 不会错配。
+    if "%" in fg_pattern:
+        _d, _f = os.path.split(fg_pattern)
+        first_files = sorted(glob.glob(os.path.join(
+            glob.escape(_d), re.sub(r"%\d*d", "*", _f))))
+    else:
+        first_files = [fg_pattern] if os.path.isfile(fg_pattern) else []
+    if not first_files:
+        raise RuntimeError("MP4 预览失败：没找到前景序列文件：%s" % fg_pattern)
+    try:
+        w, h = Image.open(first_files[0]).size
+    except Exception as e:
+        raise RuntimeError("MP4 预览失败：读不出第一帧前景的尺寸：%s" % e)
     cmd = [
         "ffmpeg", "-y",
         "-framerate", str(fps), "-i", fg_pattern,
         "-framerate", str(fps), "-i", alpha_pattern,
         "-filter_complex",
-        "[0:v][1:v]alphamerge[fg];color=black[bg];[bg][fg]overlay=shortest=1[out]",
+        "[0:v][1:v]alphamerge[fg];"
+        "color=black:s=%dx%d[bg];"
+        "[bg][fg]overlay=shortest=1,pad=ceil(iw/2)*2:ceil(ih/2)*2[out]" % (w, h),
         "-map", "[out]",
         "-c:v", "libx264", "-pix_fmt", "yuv420p",
         out_path,
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError as e:
+        # ffmpeg 不在 PATH 里：不抓的话桥会报含糊的 INTERNAL_ERROR，
+        # 用户看不懂“[Errno 2] No such file or directory: 'ffmpeg'”。
+        raise RuntimeError(
+            "没找到 ffmpeg：导出 MP4 预览要用它，runtime/common 里应该"
+            "自带；如果是在源码模式跑，先装好 ffmpeg 再放进 PATH。"
+        ) from e
     if result.returncode != 0:
         raise RuntimeError(
             "ffmpeg 导出 MP4 预览失败了，检查一下：1）ffmpeg 装了没 "
@@ -208,8 +263,14 @@ def export_prores4444(fg_pattern, alpha_pattern, out_path, fps=25):
     import glob
     import re
     for pattern, name in ((fg_pattern, "前景"), (alpha_pattern, "alpha")):
-        files = sorted(glob.glob(re.sub(r"%\d*d", "*", pattern))) if "%" in pattern \
-            else ([pattern] if os.path.isfile(pattern) else [])
+        # R14-4：同 bridge._expand_pattern，目录部分先 escape，
+        # 视频名带 [ ] 时 glob 不会错配。
+        if "%" in pattern:
+            _d, _f = os.path.split(pattern)
+            files = sorted(glob.glob(os.path.join(
+                glob.escape(_d), re.sub(r"%\d*d", "*", _f))))
+        else:
+            files = [pattern] if os.path.isfile(pattern) else []
         if not files:
             raise RuntimeError("ProRes 导出失败：没找到%s序列文件：%s" % (name, pattern))
     cmd = [
@@ -222,7 +283,14 @@ def export_prores4444(fg_pattern, alpha_pattern, out_path, fps=25):
         "-pix_fmt", "yuva444p10le",
         out_path,
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError as e:
+        # 同 export_mp4_preview：ffmpeg 缺失别报 INTERNAL_ERROR。
+        raise RuntimeError(
+            "没找到 ffmpeg：导出 ProRes 4444 要用它，runtime/common 里"
+            "应该自带；如果是在源码模式跑，先装好 ffmpeg 再放进 PATH。"
+        ) from e
     if result.returncode != 0:
         raise RuntimeError(
             "ffmpeg 导出 ProRes 失败了，检查一下：1）ffmpeg 装了没 "

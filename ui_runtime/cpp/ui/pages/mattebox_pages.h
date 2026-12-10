@@ -60,7 +60,11 @@ struct MatteBoxProject {
     double fps = 25.0;
     int width = 0;
     int height = 0;
-    int frames = 0;
+    int frames = 0;      // 解出来的帧数（不是原片总帧数）
+    int startFrame = 0;  // R13-1：导入时截的起始帧（原片帧号）；0 = 从头开始。
+                         // 帧文件夹里的 frame_0000.png 就是原片第 startFrame 帧，
+                         // 粗选/精修页的帧号都是从 0 开始数截取段里的帧。
+    int endFrame = -1;   // R13-1：导入时截的结束帧（原片帧号）；-1 = 到结尾。
 };
 using MatteBoxProjectPtr = QSharedPointer<MatteBoxProject>;
 
@@ -131,6 +135,11 @@ class SelectPage final : public QWidget {
 public:
     explicit SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                         QWidget *parent = nullptr);
+
+protected:
+    // R13-1：每次切回这页，按当前工程把打点帧的上限和提示刷新一遍——
+    // 换了视频/截了范围之后，旧的上限和提示都是错的。
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void onPointClicked(const QPoint &pos, bool foreground);
@@ -226,6 +235,10 @@ class RefinePage final : public QWidget {
 public:
     explicit RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                         QWidget *parent = nullptr);
+
+protected:
+    // R13-1：同 SelectPage，每次切回按当前工程刷新关键帧上限和提示。
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void onRefineClicked();

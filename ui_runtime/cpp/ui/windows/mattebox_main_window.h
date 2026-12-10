@@ -34,6 +34,8 @@ private slots:
     void onSettingsRequested();
     void onBridgeError(const QString &message);
     void onBridgeEvent(const QString &name, const QJsonObject &data);
+    // 长任务开始/结束：锁住/解开左导航（CC 2026-12-10 决定）。
+    void onTaskRunningChanged(bool running);
 
 private:
     void showPage(int page);
@@ -47,4 +49,7 @@ private:
     QScrollArea *m_viewport = nullptr;
     int m_page = -1;
     bool m_rememberPage = false;
+    // 任务进行中左导航锁住（onTaskRunningChanged 设）：navigateToPage
+    // 在这里再拦一道，防着快捷键/程序调用绕开导航按钮直接切页。
+    bool m_navLocked = false;
 };

@@ -265,9 +265,28 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge, QWidget *pa
             &MatteBoxMainWindow::onBridgeError);
     connect(m_bridge, &MatteboxBridgeClient::bridgeEvent, this,
             &MatteBoxMainWindow::onBridgeEvent);
+    // 任务进行中锁住左导航（CC 2026-12-10 决定：不做取消协议，
+    // 任务跑着不允许切页）。桥的 taskRunningChanged 是唯一的
+    // 锁状态来源：回包/超时/桥退出/stop() 都会解开，不会永久卡死。
+    connect(m_bridge, &MatteboxBridgeClient::taskRunningChanged, this,
+            &MatteBoxMainWindow::onTaskRunningChanged);
 
-    // 启动时问桥一次哪些模块装了：缺 sam2 就藏起“粗选”页，
-    // 缺 matanyone2 藏“抠像”页，缺 vitmatte 藏“精修”页。
+    // 缺模块时各页 tooltip 里写的理由：置灰的导航项要点开看得到
+    // 缺什么、去哪下。理由先设好，listModules 回来再按装没装置灰。
+    m_navigation->setPageUnavailableTip(
+        SideNavigation::SelectPage,
+        tr("粗选还没装：去模型管理下载 SAM2，装好回来就能用。"));
+    m_navigation->setPageUnavailableTip(
+        SideNavigation::MattePage,
+        tr("抠像还没装：去模型管理下载 MatAnyone 2，装好回来就能用。"));
+    m_navigation->setPageUnavailableTip(
+        SideNavigation::RefinePage,
+        tr("精修还没装：去模型管理下载 ViTMatte，装好回来就能用。"));
+
+    // 启动时问桥一次哪些模块装了：缺 sam2 就置灰“粗选”页，
+    // 缺 matanyone2 置灰“抠像”页，缺 vitmatte 置灰“精修”页。
+    // 置灰不是藏起来（CC 2026-12-10 决定）：导航项一直可见，
+    // 点不了，tooltip 写清缺什么、去哪下。
     // 以前没人调 setPageAvailable，缺模块也能点进去，到跑的时候才报错。
     auto startupReqId = std::make_shared<int>(-1);
     connect(m_bridge, &MatteboxBridgeClient::requestFinished, this,
@@ -278,7 +297,7 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge, QWidget *pa
                 if (!ok) {
                     // B4：以前 listModules 失败就静默 return，缺模块的页
                     // 照常能进，到跑的时候才报错。现在明确提示。
-                    AppToast::show(this, tr("读模块列表失败：%1，缺模块的页可能没藏起来。")
+                    AppToast::show(this, tr("读模块列表失败：%1，缺模块的页可能没置灰。")
                                        .arg(payload.value(QStringLiteral("message")).toString()),
                                    AppToast::Level::Error);
                     return;
@@ -296,6 +315,12 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge, QWidget *pa
                                                installed.value(QStringLiteral("matanyone2"), false));
                 m_navigation->setPageAvailable(SideNavigation::RefinePage,
                                                installed.value(QStringLiteral("vitmatte"), false));
+                // 正在看的页刚变成缺模块（比如上次保存的页是粗选，
+                // 这次 SAM2 文件夹没了）：别让用户留在置灰的页里，
+                // 回到导入页。导入页不依赖任何模块，永远可用。
+                if (m_page >= 0 && !m_navigation->pageAvailable(m_page)) {
+                    showPage(SideNavigation::ImportPage);
+                }
             });
     *startupReqId = m_bridge->sendRequest(QStringLiteral("listModules"), {});
 
@@ -312,8 +337,29 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge, QWidget *pa
     titleBar()->addStatusWidget(new TitleStatus(titleBar()));
 }
 
+void MatteBoxMainWindow::onTaskRunningChanged(bool running) {
+    // 任务进行中锁住左导航（CC 2026-12-10 决定）：锁住时 6 个页按钮 +
+    // 左下角设置按钮全部禁用，tooltip 写“任务进行中，跑完才能切页”。
+    // 解开时按缺模块状态恢复（缺模块的页还是置灰的）。
+    // 注意：Phase 1 没有中途停止的按钮（取消协议是 CC 亲口说不做的，
+    // 抠像页“取消”按钮还是置灰的 Phase 2），所以实际使用中锁是靠
+    // 任务跑完/失败/超时自动解开；想中途停只能关窗口（closeEvent 会
+    // 停桥）。这一点写在 docs/ARCHITECTURE.md 里，不假装有个停止按钮。
+    m_navLocked = running;
+    if (m_navigation) {
+        m_navigation->setNavigationLocked(running);
+    }
+}
+
 void MatteBoxMainWindow::navigateToPage(int page) {
     if (page < 0 || page >= SideNavigation::PageCount) {
+        return;
+    }
+    // 锁住时不允许切页：导航按钮本身已禁用，这里是第二道拦，
+    // 防着快捷键/程序调用绕开按钮直接调进来。
+    if (m_navLocked && page != m_page) {
+        AppToast::show(this, tr("任务进行中，先等它跑完才能切页。"),
+                       AppToast::Level::Warning);
         return;
     }
     if (m_splitter) {
@@ -323,8 +369,31 @@ void MatteBoxMainWindow::navigateToPage(int page) {
 }
 
 void MatteBoxMainWindow::showPage(int page) {
-    if (page < 0 || page >= SideNavigation::PageCount ||
-        (page == m_page && m_viewport->widget())) {
+    if (page < 0 || page >= SideNavigation::PageCount) {
+        return;
+    }
+    // 锁住时不允许切页：这里是唯一的切页入口（navigateToPage、
+    // restoreNavigation、启动回包都走这里），只在这里拦一次就够了。
+    // navigateToPage 里那道拦是给用户看提示的，这里是兜底——
+    // 万一以后有别的调用方直接调 showPage，锁也不能被绕开。
+    // 同一页重进不算切页（page == m_page 时下面直接 return）。
+    if (m_navLocked && page != m_page) {
+        AppToast::show(this, tr("任务进行中，先等它跑完才能切页。"),
+                       AppToast::Level::Warning);
+        return;
+    }
+    // 缺模块的页是置灰的，进不去：保存的上次页面是粗选、这次 SAM2
+    // 没装，就回导入页，别把置灰页的内容建出来。
+    // 导入页不依赖任何模块，永远可用，不会递归到底。
+    if (!m_navigation->pageAvailable(page)) {
+        if (page != SideNavigation::ImportPage) {
+            AppToast::show(this, tr("这个页面还没装：去模型管理下载对应的模型。"),
+                           AppToast::Level::Warning);
+            showPage(SideNavigation::ImportPage);
+        }
+        return;
+    }
+    if (page == m_page && m_viewport->widget()) {
         return;
     }
     releasePage();

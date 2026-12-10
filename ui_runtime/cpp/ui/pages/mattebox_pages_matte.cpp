@@ -24,6 +24,7 @@
 #include <QLineEdit>
 #include <QProgressBar>
 #include <QShortcut>
+#include <QShowEvent>
 #include <QSlider>
 #include <QSpinBox>
 #include <QtMath>
@@ -399,6 +400,12 @@ void MattePage::onMatteClicked() {
     QJsonObject params;
     params[QStringLiteral("video")] = m_project->videoPath;
     params[QStringLiteral("mask")] = m_project->maskPath;
+    // R13-2：导入截了范围时，桥要用帧文件夹拼一段临时视频喂抠像
+    // （原片 + 截取段第一帧 mask 会错位）。整段导入时桥仍用原片。
+    params[QStringLiteral("frame_dir")] = m_project->frameDir;
+    params[QStringLiteral("fps")] = m_project->fps;
+    params[QStringLiteral("start_frame")] = m_project->startFrame;
+    params[QStringLiteral("end_frame")] = m_project->endFrame;
     params[QStringLiteral("model")] = m_modelCombo->currentData().toString();
     params[QStringLiteral("warmup")] = m_warmup->value();
     params[QStringLiteral("erode")] = m_erode->value();
@@ -645,6 +652,21 @@ void RefinePage::refreshModels() {
         m_pendingRequest = m_bridge->sendRequest(QStringLiteral("getModelStatus"), {});
         return m_pendingRequest;
     });
+}
+
+void RefinePage::showEvent(QShowEvent *event) {
+    QWidget::showEvent(event);
+    // R13-1：同粗选页——关键帧上限按当前工程刷新，截了范围时提示偏移。
+    if (m_project->frames > 0) {
+        m_frameSpin->setMaximum(m_project->frames - 1);
+    }
+    QString tip = tr("关键帧：第几帧有问题就修第几帧，不要全片跑。");
+    if (m_project->startFrame > 0) {
+        tip += tr("注意：这段是从原片第 %1 帧开始截的，帧号从 0 开始数——"
+                  "第 0 帧就是原片第 %1 帧。")
+                   .arg(m_project->startFrame);
+    }
+    m_frameSpin->setToolTip(tip);
 }
 
 void RefinePage::onRefineClicked() {
