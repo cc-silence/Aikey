@@ -37,17 +37,17 @@ private:
     // 界面重设计：中间大画面（默认 A/B 擦除）+ 底部时间轴 + 右边卡片。
     PageShared::CompareViewer *m_viewer = nullptr;
     PageShared::TimelineBar *m_timeline = nullptr;
-    QComboBox *m_formatCombo = nullptr;
-    QComboBox *m_bitDepthCombo = nullptr;
-    QComboBox *m_compressionCombo = nullptr;
-    QSlider *m_dwaQuality = nullptr;
+    OptionSelect *m_formatCombo = nullptr;
+    OptionSelect *m_bitDepthCombo = nullptr;
+    OptionSelect *m_compressionCombo = nullptr;
+    ScaleSlider *m_dwaQuality = nullptr;
     QLabel *m_dwaLabel = nullptr;
-    QLineEdit *m_outDirEdit = nullptr;
-    QLineEdit *m_prefixEdit = nullptr;
-    QSpinBox *m_fpsSpin = nullptr;
-    QCheckBox *m_fgCheck = nullptr;
-    QCheckBox *m_alphaCheck = nullptr;
-    QCheckBox *m_previewCheck = nullptr;
+    TextInput *m_outDirEdit = nullptr;
+    TextInput *m_prefixEdit = nullptr;
+    NumberInput *m_fpsSpin = nullptr;
+    CheckBox *m_fgCheck = nullptr;
+    CheckBox *m_alphaCheck = nullptr;
+    CheckBox *m_previewCheck = nullptr;
     ActionButton *m_exportButton = nullptr;
     ActionButton *m_openFolderButton = nullptr;
     QLabel *m_statusLabel = nullptr;

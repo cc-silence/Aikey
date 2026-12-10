@@ -5,19 +5,19 @@
 #include "../../runtime/mattebox_bridge_client.h"
 #include "../../runtime/mattebox_error_log.h"
 #include "../controls/action_button.h"
-#include <QCheckBox>
+#include "../controls/check_box.h"
 #include "../controls/task_progress.h"
-#include <QComboBox>
+#include "../controls/number_input.h"
+#include "../controls/option_select.h"
 #include <QDir>
 #include <QFile>
-#include <QDoubleSpinBox>
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QLabel>
 #include <QScrollArea>
 #include <QShowEvent>
-#include <QSpinBox>
+#include <QtMath>
 #include <QVBoxLayout>
 
 // ------------------------------------------------------------------ 精修页
@@ -25,33 +25,36 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                        QWidget *parent)
     : QWidget(parent), m_bridge(bridge), m_project(project) {
     // 控件先建好，布局在文件后面（mainLayout 那块）再排。
-    m_frameSpin = new QSpinBox(this);
+    m_frameSpin = new NumberInput(this);
     m_frameSpin->setRange(0, 1000000);
     m_frameSpin->setToolTip(tr("关键帧：第几帧有问题就修第几帧，不要全片跑。"));
-    m_modelCombo = new QComboBox(this);
+    m_modelCombo = new OptionSelect(this);
     m_modelCombo->setToolTip(tr("模型：默认 ViTMatte 大版，头发丝更细。"));
-    m_threshold = new QDoubleSpinBox(this);
-    m_threshold->setRange(0.0, 1.0);
-    m_threshold->setSingleStep(0.05);
-    m_threshold->setToolTip(tr("切分阈值（threshold）：粗 mask 在哪切开。默认 0.5；粗 mask 太胖调高。范围 0-1。"));
-    m_coreErode = new QSpinBox(this);
+    // 第 4 轮：模板没有小数 NumberInput，阈值用 NumberInput ×100：
+    // 框里填的是阈值×100（50 表示 0.50），存取 / 发给桥时 /100 换算
+    // （选 NumberInput 不选 TextInput + 数字校验的理由同粗选页）。
+    m_threshold = new NumberInput(this);
+    m_threshold->setRange(0, 100);
+    m_threshold->setSingleStep(5);
+    m_threshold->setToolTip(tr("切分阈值（threshold）：粗 mask 在哪切开。默认 0.5；粗 mask 太胖调高。范围 0-1。框里填的是阈值×100：50 表示 0.50。"));
+    m_coreErode = new NumberInput(this);
     m_coreErode->setRange(0, 64);
     m_coreErode->setToolTip(tr("核心腐蚀（core_erode）：白区往里缩的像素。默认 10；头发在粗 mask 里面就调大。范围 0-64。"));
-    m_outerDilate = new QSpinBox(this);
+    m_outerDilate = new NumberInput(this);
     m_outerDilate->setRange(0, 64);
     m_outerDilate->setToolTip(tr("外扩（outer_dilate）：灰带往外扩的像素。默认 10；头发松调到 32。范围 0-64。"));
-    m_despill = new QCheckBox(tr("去溢色（despill）"), this);
-    m_despill->setToolTip(tr("去溢色：绿边/蓝边明显才开。默认关。"));
-    m_despillStrength = new QSpinBox(this);
+    m_despill = new CheckBox(tr("去溢色"), this);  // 第 4 轮：同上，英文名 despill 放悬浮提示里，行才塞得下。
+    m_despill->setToolTip(tr("去溢色（despill）：绿边/蓝边明显才开。默认关。"));
+    m_despillStrength = new NumberInput(this);
     m_despillStrength->setRange(0, 100);
     m_despillStrength->setToolTip(tr("去溢色强度：0-100，默认 50。"));
-    m_feather = new QSpinBox(this);
+    m_feather = new NumberInput(this);
     m_feather->setRange(0, 5);
     m_feather->setToolTip(tr("羽化：边缘柔和几个像素。默认 0。范围 0-5。"));
-    m_blurRadius = new QSpinBox(this);
+    m_blurRadius = new NumberInput(this);
     m_blurRadius->setRange(0, 5);
     m_blurRadius->setToolTip(tr("模糊半径：边缘模糊几个像素。默认 0。范围 0-5。"));
-    m_shrinkExpand = new QSpinBox(this);
+    m_shrinkExpand = new NumberInput(this);
     m_shrinkExpand->setRange(-5, 5);
     m_shrinkExpand->setToolTip(tr("收缩/扩张：负数往里缩，正数往外扩。默认 0。范围 -5 到 +5。"));
 
@@ -117,11 +120,15 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
 
     QVBoxLayout *trimapCard = nullptr;
     auto *trimapCardBox = PageShared::makeParamCard(tr("三分图（trimap）"), this, &trimapCard);
-    trimapCard->addLayout(PageShared::labeledRow(tr("切分阈值（threshold）"), m_threshold,
+    // 第 4 轮：三行标签只写中文短名。以前写“切分阈值（threshold，
+    // ×100）”“核心腐蚀（core_erode）”，280px 的卡里标签加数字框
+    // 塞不下，数字框被顶到卡外看不见。英文参数名都在下面每行的
+    // 悬浮提示里（和模型下拉同一个做法），信息没丢。
+    trimapCard->addLayout(PageShared::labeledRow(tr("切分阈值（×100）"), m_threshold,
                                   tr("切分阈值（threshold）：粗 mask 在哪切开。默认 0.5；粗 mask 太胖调高。范围 0-1。")));
-    trimapCard->addLayout(PageShared::labeledRow(tr("核心腐蚀（core_erode）"), m_coreErode,
+    trimapCard->addLayout(PageShared::labeledRow(tr("核心腐蚀"), m_coreErode,
                                   tr("核心腐蚀（core_erode）：白区往里缩的像素。默认 10；头发在粗 mask 里面就调大。范围 0-64。")));
-    trimapCard->addLayout(PageShared::labeledRow(tr("外扩（outer_dilate）"), m_outerDilate,
+    trimapCard->addLayout(PageShared::labeledRow(tr("外扩"), m_outerDilate,
                                   tr("外扩（outer_dilate）：灰带往外扩的像素。默认 10；头发松调到 32。范围 0-64。")));
     right->addWidget(trimapCardBox);
 
@@ -170,9 +177,9 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
             &RefinePage::onBridgeRequestFinished);
     loadParams();
     // 参数改了就存：页面切换会销毁本页。
-    connect(m_threshold, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+    connect(m_threshold, QOverload<int>::of(&QSpinBox::valueChanged),
             this, &RefinePage::saveParams);
-    for (QSpinBox *spin : {m_frameSpin, m_coreErode, m_outerDilate,
+    for (NumberInput *spin : {m_frameSpin, m_coreErode, m_outerDilate,
                            m_despillStrength, m_feather, m_blurRadius,
                            m_shrinkExpand}) {
         connect(spin, QOverload<int>::of(&QSpinBox::valueChanged),
@@ -257,7 +264,7 @@ void RefinePage::updateViewerForFrame() {
 
 void RefinePage::loadParams() {
     m_frameSpin->setValue(PageShared::settingsValue("mattebox/refine/frame", 0).toInt());
-    m_threshold->setValue(PageShared::settingsValue("mattebox/refine/threshold", 0.5).toDouble());
+    m_threshold->setValue(qRound(PageShared::settingsValue("mattebox/refine/threshold", 0.5).toDouble() * 100));
     m_coreErode->setValue(PageShared::settingsValue("mattebox/refine/core_erode", 10).toInt());
     m_outerDilate->setValue(PageShared::settingsValue("mattebox/refine/outer_dilate", 10).toInt());
     m_despill->setChecked(PageShared::settingsValue("mattebox/refine/despill", false).toBool());
@@ -269,7 +276,7 @@ void RefinePage::loadParams() {
 
 void RefinePage::saveParams() {
     PageShared::setSettingsValue("mattebox/refine/frame", m_frameSpin->value());
-    PageShared::setSettingsValue("mattebox/refine/threshold", m_threshold->value());
+    PageShared::setSettingsValue("mattebox/refine/threshold", m_threshold->value() / 100.0);
     PageShared::setSettingsValue("mattebox/refine/core_erode", m_coreErode->value());
     PageShared::setSettingsValue("mattebox/refine/outer_dilate", m_outerDilate->value());
     PageShared::setSettingsValue("mattebox/refine/despill", m_despill->isChecked());
@@ -386,7 +393,7 @@ void RefinePage::onRefineClicked() {
     params[QStringLiteral("image")] = image;
     params[QStringLiteral("mask")] = mask;
     params[QStringLiteral("out")] = out;
-    params[QStringLiteral("threshold")] = m_threshold->value();
+    params[QStringLiteral("threshold")] = m_threshold->value() / 100.0;
     params[QStringLiteral("core_erode")] = m_coreErode->value();
     params[QStringLiteral("outer_dilate")] = m_outerDilate->value();
     params[QStringLiteral("despill")] = m_despill->isChecked();
@@ -460,7 +467,7 @@ void RefinePage::onResetClicked() {
         }
     }
     m_undoButton->setEnabled(false);
-    m_threshold->setValue(0.5);
+    m_threshold->setValue(50);  // ×100：50 表示 0.50
     m_coreErode->setValue(10);
     m_outerDilate->setValue(10);
     m_despill->setChecked(false);

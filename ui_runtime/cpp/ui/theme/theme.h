@@ -124,6 +124,10 @@ inline QColor accent("#106ebe");
 inline QColor primaryText(Qt::white);
 inline QColor primaryTextColor(){return primaryText;}
 inline QColor dangerColor(){return QColor("#b42318");}
+// 第 4 轮：MatteBox 主按钮（开始抠像 / 继续）的绿色是 CC 定好的产品色，
+// 模板原来只有蓝（Primary）和红（Danger）两种实心按钮，没有绿。
+// 绿放在 Theme 这里当模板色，页面不自己写 QSS。
+inline QColor successColor(){return QColor("#1faa59");}
 inline QColor selection("#eaf3fd");
 inline QColor surface(Qt::white);
 // Shared night foundation for authored card fields and the active tab face.

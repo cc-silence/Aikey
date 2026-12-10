@@ -61,23 +61,23 @@ private:
     int m_segmentBase = 0;  // 导入时截取段在原片里的起始帧：时间轴的
                             // 入/出点是段内帧号，抠像发给桥的是绝对帧号，
                             // 绝对 = 段内 + m_segmentBase。
-    QComboBox *m_presetCombo = nullptr;
+    OptionSelect *m_presetCombo = nullptr;
     QJsonArray m_presets;  // B7：从桥的 getDefaults 读来的预设，别在界面
                            // 里另写一份硬编码，否则两边迟早漂移。
-    QComboBox *m_modelCombo = nullptr;
+    OptionSelect *m_modelCombo = nullptr;
     // 参数行都是 PageShared 的公用滑条（makeSliderRow）：两段式——
     // 上行标签+数值、中间细滑条通栏、下行最小/最大值小字。
     // 平滑强度是 0-100 的滑条，存取时 /100 换算成 0.00-1.00。
-    QSlider *m_warmup = nullptr;
-    QSlider *m_erode = nullptr;
-    QSlider *m_dilate = nullptr;
-    QComboBox *m_maxSizeCombo = nullptr;
-    QSlider *m_memoryFrames = nullptr;
+    ScaleSlider *m_warmup = nullptr;
+    ScaleSlider *m_erode = nullptr;
+    ScaleSlider *m_dilate = nullptr;
+    OptionSelect *m_maxSizeCombo = nullptr;
+    ScaleSlider *m_memoryFrames = nullptr;
     PageShared::Switch *m_longTerm = nullptr;
-    QSlider *m_anchorEvery = nullptr;
+    ScaleSlider *m_anchorEvery = nullptr;
     PageShared::Switch *m_temporalSmooth = nullptr;
-    QSlider *m_smoothStrength = nullptr;
-    QSlider *m_deflicker = nullptr;
+    ScaleSlider *m_smoothStrength = nullptr;
+    ScaleSlider *m_deflicker = nullptr;
     // 界面重设计：中间大画面（默认 A/B 擦除）+ 底部时间轴 + 右边卡片。
     PageShared::CompareViewer *m_viewer = nullptr;
     PageShared::TimelineBar *m_timeline = nullptr;

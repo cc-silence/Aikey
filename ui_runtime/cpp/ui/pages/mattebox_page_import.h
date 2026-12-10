@@ -55,9 +55,9 @@ private:
     PageShared::TimelineBar *m_timeline = nullptr;
     QLabel *m_importLine = nullptr;
     ActionButton *m_goSelectButton = nullptr;
-    QComboBox *m_proxyCombo = nullptr;
-    QSpinBox *m_startFrame = nullptr;
-    QSpinBox *m_endFrame = nullptr;
+    OptionSelect *m_proxyCombo = nullptr;
+    NumberInput *m_startFrame = nullptr;
+    NumberInput *m_endFrame = nullptr;
     ActionButton *m_chooseButton = nullptr;
     ActionButton *m_sequenceButton = nullptr;  // “导入图片序列”：选文件夹
     QLabel *m_statusLabel = nullptr;

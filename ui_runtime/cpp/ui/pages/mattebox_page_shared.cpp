@@ -6,10 +6,12 @@
 
 #include "../../runtime/runtime_paths.h"
 #include "../controls/action_button.h"
+#include "../controls/number_input.h"
+#include "../controls/option_select.h"
+#include "../controls/scale_slider.h"
 #include "../controls/segmented_control.h"
 #include "../theme/pixel_paint.h"
 #include <QAction>
-#include <QComboBox>
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -24,15 +26,11 @@
 #include <QPaintEvent>
 #include <QPen>
 #include <QPoint>
-#include <QPushButton>
 #include <QSize>
 #include <QPainter>
 #include <QPixmap>
 #include <QSignalBlocker>
-#include <QSlider>
-#include <QSpinBox>
 #include <QTimer>
-#include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <functional>
@@ -99,8 +97,8 @@ void setSettingsValue(const QString &key, const QVariant &value) {
 QHBoxLayout *labeledRow(const QString &label, QWidget *control,
                         const QString &tooltip) {
     auto *row = new QHBoxLayout();
-    // 第 3 轮：行上下各留 6 像素呼吸，别贴着上一行。
-    row->setContentsMargins(0, 6, 0, 6);
+    // 第 4 轮：行上下留 3 像素（第 3 轮的 6 太松，右面板显稀）。
+    row->setContentsMargins(0, 3, 0, 3);
     auto *text = new QLabel(label);
     text->setToolTip(tooltip);
     control->setToolTip(tooltip);
@@ -207,15 +205,15 @@ QGroupBox *makeParamCard(const QString &title, QWidget *parent,
     card->setCheckable(true);
     card->setChecked(true);
     auto *cardLayout = new QVBoxLayout(card);
-    // 第 3 轮（CC 2026-12-10）：参考图的卡片很宽松，咱们的又死板又挤。
-    // 卡内边距 20/16、卡身行距 16，卡和卡之间由页面里的 right 布局
-    // 间距定（抠像页 16）。以前是 8/6，字都贴着卡边。
-    cardLayout->setContentsMargins(20, 16, 20, 20);
-    cardLayout->setSpacing(12);
+    // 第 4 轮（CC 2026-12-10 20:57：第 3 轮右面板太松了）：卡内边距
+    // 收到 12/10/12/12、卡身行距 8，按参考图密度收紧；第 3 轮的
+    // 20/16/20/20 + 行距 16 太稀，v2 的 8/6 又太挤，都不对。
+    cardLayout->setContentsMargins(12, 10, 12, 12);
+    cardLayout->setSpacing(8);
     auto *body = new QWidget(card);
     auto *bodyLayout = new QVBoxLayout(body);
     bodyLayout->setContentsMargins(0, 0, 0, 0);
-    bodyLayout->setSpacing(16);
+    bodyLayout->setSpacing(8);
     cardLayout->addWidget(body);
     QObject::connect(card, &QGroupBox::toggled, body, &QWidget::setVisible);
     if (contentOut) {
@@ -224,7 +222,7 @@ QGroupBox *makeParamCard(const QString &title, QWidget *parent,
     return card;
 }
 
-int fillInstalledModels(QComboBox *combo, const QJsonArray &models,
+int fillInstalledModels(OptionSelect *combo, const QJsonArray &models,
                         const QString &module, const QString &savedId) {
     // CC 2026-12-10 确认：下拉只列已下载的模型。没装的、跑不了的
     // （supported==false）一律不列——以前列出来还标“（未下载）”，
@@ -243,10 +241,17 @@ int fillInstalledModels(QComboBox *combo, const QJsonArray &models,
         if (!m.value(QStringLiteral("installed")).toBool()) {
             continue;
         }
-        const QString label = QStringLiteral("%1（%2）")
-                                  .arg(m.value(QStringLiteral("name")).toString(),
-                                       m.value(QStringLiteral("remark")).toString());
-        combo->addItem(label, m.value(QStringLiteral("id")).toString());
+        // 第 4 轮：框里只写模型名。以前写“名（备注）”，备注一长（比如
+        // MatAnyone 2 约 141MB……）280px 的卡里框不下，尾巴被截断，
+        // 看着像没写完。完整备注放每项的悬浮提示里，鼠标停在上面能
+        // 看到；下拉弹出来时 OptionSelect 的弹窗里也能看全。
+        const QString name = m.value(QStringLiteral("name")).toString();
+        const QString remark = m.value(QStringLiteral("remark")).toString();
+        const int index = combo->count();
+        combo->addItem(name, m.value(QStringLiteral("id")).toString());
+        if (!remark.isEmpty()) {
+            combo->setItemData(index, remark, Qt::ToolTipRole);
+        }
         ++count;
         if (m.value(QStringLiteral("id")).toString() == savedId) {
             combo->setCurrentIndex(combo->count() - 1);
@@ -285,11 +290,16 @@ QWidget *makeModelHint(QWidget *parent, ActionButton **buttonOut) {
 // 调用方只管 addLayout，不用管里面是横是竖。
 QLayout *makeSliderRow(const QString &label, int min, int max, int step,
                        int value, const QString &unit, const QString &tooltip,
-                       QSlider **out, QLabel **valueOut,
+                       ScaleSlider **out, QLabel **valueOut,
                        const std::function<QString(int)> &format) {
+    // 第 4 轮：滑条是模板 ScaleSlider（Purpose::Palette：细滑条，
+    // 不画 UiScale 那种 24 格刻度 + 底部数字，高度也只有 32dp），
+    // 不是原生 QSlider + 手写 QSS。Palette 有个小毛病：它每次值变
+    // 都把 tooltip 改成“x.x%”，这里在 valueChanged 后面再接一个
+    // 连接把参数 tooltip 盖回去（模板自己的连接先注册，先触发）。
     auto *column = new QVBoxLayout();
-    column->setContentsMargins(0, 8, 0, 8);
-    column->setSpacing(4);
+    column->setContentsMargins(0, 4, 0, 4);
+    column->setSpacing(2);
     auto *topRow = new QHBoxLayout();
     topRow->setContentsMargins(0, 0, 0, 0);
     auto *text = new QLabel(label);
@@ -306,24 +316,18 @@ QLayout *makeSliderRow(const QString &label, int min, int max, int step,
     refresh(value);
     topRow->addWidget(valueLabel);
     column->addLayout(topRow);
-    auto *slider = new QSlider(Qt::Horizontal);
+    auto *slider = new ScaleSlider(nullptr, ScaleSlider::Purpose::Palette);
     slider->setRange(min, max);
     slider->setSingleStep(step);
     slider->setValue(value);
     slider->setToolTip(tooltip);
-    // 细轨道（3px）+ 蓝色已填部分 + 白色圆手柄（参考图样式）；
-    // 置灰时轨道和手柄一起变暗。
-    slider->setStyleSheet(QStringLiteral(
-        "QSlider::groove:horizontal { height: 3px; background: #3a3f44; border-radius: 2px; }"
-        "QSlider::sub-page:horizontal { background: #2f7de1; border-radius: 2px; }"
-        "QSlider::add-page:horizontal { background: #3a3f44; border-radius: 2px; }"
-        "QSlider::handle:horizontal { width: 18px; height: 18px; margin: -8px 0; "
-        "background: #ffffff; border: 1px solid #999999; border-radius: 9px; }"
-        "QSlider::handle:horizontal:disabled { background: #777777; }"
-        "QSlider::sub-page:horizontal:disabled { background: #555555; }"));
     QObject::connect(slider, &QSlider::valueChanged, valueLabel, refresh);
+    QObject::connect(slider, &QSlider::valueChanged, slider,
+                     [slider, tooltip] { slider->setToolTip(tooltip); });
     column->addWidget(slider);
     // 下行最小/最大值小字（参考图样式）：最小值左、最大值右。
+    // 第 4 轮：不用手写 QLabel QSS（模板 Theme 管样式），只把字号
+    // 收到 11px；颜色走默认文本色。
     auto *minMaxRow = new QHBoxLayout();
     minMaxRow->setContentsMargins(0, 0, 0, 0);
     auto *minLabel = new QLabel(format ? format(min)
@@ -331,7 +335,9 @@ QLayout *makeSliderRow(const QString &label, int min, int max, int step,
     auto *maxLabel = new QLabel(format ? format(max)
                                        : QStringLiteral("%1%2").arg(max).arg(unit));
     for (auto *edge : {minLabel, maxLabel}) {
-        edge->setStyleSheet(QStringLiteral("QLabel { color: #9a9a9a; font-size: 11px; }"));
+        QFont edgeFont = edge->font();
+        edgeFont.setPixelSize(11);
+        edge->setFont(edgeFont);
         edge->setToolTip(tooltip);
     }
     maxLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
@@ -719,22 +725,22 @@ CompareViewer::CompareViewer(QWidget *parent) : QWidget(parent) {
     });
     bar->addWidget(m_viewSeg);
     bar->addStretch();
-    // 右：缩放组（− / 百分比 / 放大镜 / 适应 / 1:1 / 齿轮）。
-    // 工具条长在查看器内部：所有页面共用这一个实现，不各写一份。
-    const QString zoomStyle = QStringLiteral(
-        "QPushButton { background: #2c2c30; color: #e8e8e8; border: 1px solid #444444; "
-        "border-radius: 6px; padding: 4px 10px; min-height: 22px; }"
-        "QPushButton:hover { background: #3a3a40; }"
-        "QPushButton:checked { background: #2f7de1; color: white; }");
-    auto zoomButton = [&](const QString &text, const QString &tooltip) {
-        auto *button = new QPushButton(text, this);
-        button->setStyleSheet(zoomStyle);
-        button->setToolTip(tooltip);
+    // 右：缩放组（− / 百分比 / 适应 / 1:1 / 设置）。
+    // 第 4 轮：全是模板 ActionButton（QAction 驱动），不用手写 QSS 的
+    // QPushButton。文字变化（百分比）走 QAction::setText。
+    auto zoomButton = [&](const QString &text, const QString &tooltip,
+                          QAction **actionOut = nullptr) {
+        auto *action = new QAction(text, this);
+        action->setToolTip(tooltip);
+        if (actionOut) {
+            *actionOut = action;
+        }
+        auto *button = new ActionButton(action, QString(), 0, this);
         bar->addWidget(button);
         return button;
     };
     auto *zoomOut = zoomButton(tr("−"), tr("缩小：200% → 100% → 50% → 25%。"));
-    connect(zoomOut, &QPushButton::clicked, this, [this] {
+    connect(zoomOut, &ActionButton::clicked, this, [this] {
         const int cur = m_canvas->effectiveZoomPercent();
         int target = 25;
         for (const int level : {25, 50, 100, 200}) {
@@ -744,8 +750,9 @@ CompareViewer::CompareViewer(QWidget *parent) : QWidget(parent) {
         }
         setZoomPercent(target);
     });
-    m_zoomLabelButton = zoomButton(tr("适应"), tr("当前缩放：点一下放大一档（25% → 50% → 100% → 200% → 适应）。"));
-    connect(m_zoomLabelButton, &QPushButton::clicked, this, [this] {
+    m_zoomLabelButton = zoomButton(tr("适应"), tr("当前缩放：点一下放大一档（25% → 50% → 100% → 200% → 适应）。"),
+                                   &m_zoomLabelAction);
+    connect(m_zoomLabelButton, &ActionButton::clicked, this, [this] {
         const int cur = m_canvas->effectiveZoomPercent();
         for (const int level : {25, 50, 100, 200}) {
             if (level > cur) {
@@ -758,25 +765,27 @@ CompareViewer::CompareViewer(QWidget *parent) : QWidget(parent) {
     // 第 3 轮：放大镜按钮拿掉了（和 1:1 / 适应重复）；缩放组只留
     // − / 百分比 / 适应 / 1:1 / 设置（齿轮）。
     auto *fitButton = zoomButton(tr("适应"), tr("适应：整张图放进窗口。"));
-    connect(fitButton, &QPushButton::clicked, this, [this] { setZoomPercent(0); });
+    connect(fitButton, &ActionButton::clicked, this, [this] { setZoomPercent(0); });
     auto *oneToOne = zoomButton(tr("1:1"), tr("1:1：按原图 100% 显示。"));
-    connect(oneToOne, &QPushButton::clicked, this, [this] { setZoomPercent(100); });
-    auto *labelsButton = zoomButton(tr("⚙"), tr("设置：显示 / 隐藏 A/B 角标。"));
-    labelsButton->setCheckable(true);
-    labelsButton->setChecked(true);
-    connect(labelsButton, &QPushButton::toggled, this, [this](bool checked) {
+    connect(oneToOne, &ActionButton::clicked, this, [this] { setZoomPercent(100); });
+    QAction *labelsAction = nullptr;
+    auto *labelsButton = zoomButton(tr("⚙"), tr("设置：显示 / 隐藏 A/B 角标。"),
+                                    &labelsAction);
+    labelsAction->setCheckable(true);
+    labelsAction->setChecked(true);
+    connect(labelsAction, &QAction::toggled, this, [this](bool checked) {
         m_canvas->showLabels = checked;
         m_canvas->update();
     });
     // 导出日志（第 3 轮：从单独的工具栏行搬到顶栏最右，缩放组后面，
     // 不再自己占一行）。默认隐藏，只有抠像页开它；别的页导出日志
     // 还在各自工具栏里。
-    m_exportLogButton = new QPushButton(tr("导出日志"), this);
-    m_exportLogButton->setStyleSheet(zoomStyle);
-    m_exportLogButton->setToolTip(tr("导出这个窗口的出错日志（只导错的，成功的日志不导）。"
-                                     "一条出错日志都没有时提示，不导空文件。"));
+    auto *exportLogAction = new QAction(tr("导出日志"), this);
+    exportLogAction->setToolTip(tr("导出这个窗口的出错日志（只导错的，成功的日志不导）。"
+                                   "一条出错日志都没有时提示，不导空文件。"));
+    m_exportLogButton = new ActionButton(exportLogAction, QString(), 0, this);
     m_exportLogButton->setVisible(false);
-    connect(m_exportLogButton, &QPushButton::clicked, this,
+    connect(m_exportLogButton, &ActionButton::clicked, this,
             [this] { emit exportLogClicked(); });
     bar->addWidget(m_exportLogButton);
     layout->addLayout(bar);
@@ -805,12 +814,15 @@ void CompareViewer::updateZoomLabel() {
     }
     // 没图时显示“—”：以前显示“适应”，和旁边的“适应”按钮撞字。
     // 有图时适应档显示实际百分比（如 91%），和“适应”按钮不撞。
+    if (!m_zoomLabelAction) {
+        return;
+    }
     if (m_canvas->source.isNull()) {
-        m_zoomLabelButton->setText(QStringLiteral("—"));
+        m_zoomLabelAction->setText(QStringLiteral("—"));
         return;
     }
     const int percent = m_canvas->effectiveZoomPercent();
-    m_zoomLabelButton->setText(percent <= 0 ? tr("适应")
+    m_zoomLabelAction->setText(percent <= 0 ? tr("适应")
                                             : QStringLiteral("%1%").arg(percent));
 }
 
@@ -862,7 +874,25 @@ void CompareViewer::setViewMode(int index) {
     if (m_viewSeg) {
         m_viewSeg->setCurrentIndex(m_view);
     }
-    m_canvas->update();
+    // 第 4 轮：B 角标跟视图走——上一个视图的旧角标不能留着。
+    // 标准视图（原片/前景/Alpha/合成）按新视图重算角标；自定义角标
+    // （如粗选页传进来的“mask”）不是这四个词，不动它。
+    // 注意：setResultImage（页里按视图换 B 图时调）也会重设角标，
+    // 这里是兜底：只调 setViewMode、没换 B 图的调用方也不会留旧角标。
+    static const QString kViewLabels[] = {QStringLiteral("原片"),
+                                          QStringLiteral("前景"),
+                                          QStringLiteral("Alpha"),
+                                          QStringLiteral("合成")};
+    for (const QString &label : kViewLabels) {
+        if (m_resultLabel == label) {
+            m_resultLabel = kViewLabels[m_view];
+            break;
+        }
+    }
+    if (m_canvas) {
+        m_canvas->resultLabel = m_resultLabel;
+        m_canvas->update();
+    }
 }
 
 // 预览切换条只在抠像页显示：别的页（导入/粗选/精修/导出）不动。
@@ -1088,13 +1118,21 @@ TimelineBar::TimelineBar(QWidget *parent) : QWidget(parent) {
         onRulerRangeChanged(inFrame, outFrame);
     };
     layout->addWidget(ruler);
-    // 下行：左 = 范围 + 帧信息，右 = 运输 + 主按钮。
+    // 下行：左只有入点 / 出点（第 4 轮：帧号 / 帧率 / 时间码 / 蓝色帧号
+    // pill 全删了，CC 说“都不要了”），右 = 运输 + 主按钮。
+    // 入/出点是模板 NumberInput（没有上下小箭头，键盘上下键 / 打字改值）。
     auto *row = new QHBoxLayout();
     row->setSpacing(10);
     auto *inLabel = new QLabel(tr("入点"), this);
     row->addWidget(inLabel);
-    m_inSpin = new QSpinBox(this);
+    m_inSpin = new NumberInput(this);
     m_inSpin->setRange(0, 0);
+    // 第 4 轮：给入点/出点定个最小宽。NumberInput 里的 TextInput
+    // 文字有左右内边距，框太窄时 3 位帧号（比如 299）会被截成
+    // “2…”，0 帧时甚至只剩半个“0”。72dp 放 4 位数也够。
+    // 用 Theme::dp 而不是写死像素：Windows 上 125%/150% 缩放时
+    // 跟着模板的界面缩放走，框不会被系统缩放压扁。
+    m_inSpin->setMinimumWidth(Theme::dp(72));
     m_inSpin->setToolTip(tr("渲染范围起点（入点）：播放、抠像都从这里开始。"));
     connect(m_inSpin, QOverload<int>::of(&QSpinBox::valueChanged), this,
             [this](int value) {
@@ -1106,8 +1144,9 @@ TimelineBar::TimelineBar(QWidget *parent) : QWidget(parent) {
     row->addWidget(m_inSpin);
     auto *outLabel = new QLabel(tr("出点"), this);
     row->addWidget(outLabel);
-    m_outSpin = new QSpinBox(this);
+    m_outSpin = new NumberInput(this);
     m_outSpin->setRange(0, 0);
+    m_outSpin->setMinimumWidth(Theme::dp(72));  // 同入点：第 4 轮防 299 被截断。
     m_outSpin->setToolTip(tr("渲染范围终点（出点）：播放、抠像到这里停。"));
     connect(m_outSpin, QOverload<int>::of(&QSpinBox::valueChanged), this,
             [this](int value) {
@@ -1117,93 +1156,81 @@ TimelineBar::TimelineBar(QWidget *parent) : QWidget(parent) {
                 }
             });
     row->addWidget(m_outSpin);
-    m_frameLabel = new QLabel(tr("帧：000000 / 000000"), this);
-    row->addWidget(m_frameLabel);
-    m_fpsLabel = new QLabel(tr("25fps"), this);
-    row->addWidget(m_fpsLabel);
-    m_timecodeLabel = new QLabel(tr("00:00:00:00"), this);
-    row->addWidget(m_timecodeLabel);
-    m_markerLabel = new QLabel(QStringLiteral("0"), this);
-    m_markerLabel->setAlignment(Qt::AlignCenter);
-    m_markerLabel->setStyleSheet(QStringLiteral(
-        "QLabel { background: #2f7de1; color: white; border-radius: 4px; "
-        "padding: 2px 8px; }"));
-    row->addWidget(m_markerLabel);
     row->addStretch();
     // 运输按钮（只有一套，不重复）：跳到范围开头 / 上一帧 / 播放 /
-    // 下一帧 / 跳到范围结尾 / 循环。扁平样式（第 3 轮已改）。
-    auto *toStart = makeTransportButton(tr("|◀"), tr("跳到范围开头（Ctrl+[ 也是）"));
-    connect(toStart, &QToolButton::clicked, this, &TimelineBar::onJumpToStart);
+    // 下一帧 / 跳到范围结尾 / 循环。第 4 轮：全是模板 ActionButton，
+    // 不用手写 QSS 的 QToolButton。播放按钮是 Primary（蓝底），
+    // 不然它和“下一帧”都是一个 ▶，分不清哪个是播放。
+    auto makeAction = [this](const QString &text, const QString &tooltip,
+                             QAction **actionOut = nullptr) {
+        auto *action = new QAction(text, this);
+        action->setToolTip(tooltip);
+        if (actionOut) {
+            *actionOut = action;
+        }
+        return action;
+    };
+    auto *toStart = makeTransportButton(makeAction(tr("|◀"), tr("跳到范围开头（Ctrl+[ 也是）")));
+    connect(toStart, &ActionButton::clicked, this, &TimelineBar::onJumpToStart);
     row->addWidget(toStart);
-    auto *prevButton = makeTransportButton(tr("◀"), tr("上一帧（[ 或 ←）"));
-    connect(prevButton, &QToolButton::clicked, this, [this] { onStepFrame(-1); });
+    auto *prevButton = makeTransportButton(makeAction(tr("◀"), tr("上一帧（[ 或 ←）")));
+    connect(prevButton, &ActionButton::clicked, this, [this] { onStepFrame(-1); });
     row->addWidget(prevButton);
-    m_playButton = makeTransportButton(tr("▶"), tr("播放 / 暂停（空格）"));
-    // 播放按钮填蓝底：不然它和“下一帧”都是一个 ▶，分不清哪个是播放。
-    m_playButton->setStyleSheet(QStringLiteral(
-        "QToolButton { background: #2f7de1; color: white; border: none; "
-        "border-radius: 6px; font-size: 17px; padding: 2px 8px; }"
-        "QToolButton:hover { background: #4a90e2; }"
-        "QToolButton:pressed { background: #1f6fc4; }"));
-    connect(m_playButton, &QToolButton::clicked, this, &TimelineBar::onPlayToggled);
+    m_playButton = makeTransportButton(
+        makeAction(tr("▶"), tr("播放 / 暂停（空格）"), &m_playAction),
+        ActionButton::Appearance::Primary);
+    connect(m_playButton, &ActionButton::clicked, this, &TimelineBar::onPlayToggled);
     row->addWidget(m_playButton);
-    auto *nextButton = makeTransportButton(tr("▶"), tr("下一帧（] 或 →）"));
-    connect(nextButton, &QToolButton::clicked, this, [this] { onStepFrame(1); });
+    auto *nextButton = makeTransportButton(makeAction(tr("▶"), tr("下一帧（] 或 →）")));
+    connect(nextButton, &ActionButton::clicked, this, [this] { onStepFrame(1); });
     row->addWidget(nextButton);
-    auto *toEnd = makeTransportButton(tr("▶|"), tr("跳到范围结尾（Ctrl+] 也是）"));
-    connect(toEnd, &QToolButton::clicked, this, &TimelineBar::onJumpToEnd);
+    auto *toEnd = makeTransportButton(makeAction(tr("▶|"), tr("跳到范围结尾（Ctrl+] 也是）")));
+    connect(toEnd, &ActionButton::clicked, this, &TimelineBar::onJumpToEnd);
     row->addWidget(toEnd);
-    m_loopButton = makeTransportButton(tr("↻"), tr("循环：在入/出点之间循环播放"));
-    m_loopButton->setCheckable(true);
-    connect(m_loopButton, &QToolButton::toggled, this, &TimelineBar::onLoopToggled);
+    m_loopButton = makeTransportButton(
+        makeAction(tr("↻"), tr("循环：在入/出点之间循环播放"), &m_loopAction));
+    m_loopAction->setCheckable(true);
+    connect(m_loopAction, &QAction::toggled, this, &TimelineBar::onLoopToggled);
     row->addWidget(m_loopButton);
-    // 最右：绿色主按钮（第 3 轮：从查看器顶栏搬到这里，时间轴行最右）。
+    // 最右：主按钮（第 3 轮：从查看器顶栏搬到这里，时间轴行最右）。
     // 没开始是绿色“▶ 开始抠像”；跑起来变成“❚❚ 暂停”+“✕ 取消”；
     // 暂停后“▶ 继续”+“✕ 取消”。默认全藏着——只有抠像页开它。
-    const QString primaryBase = QStringLiteral(
-        "QPushButton { border-radius: 6px; padding: 6px 18px; min-height: 30px; "
-        "font-size: 15px; font-weight: bold; }");
-    m_primaryStart = new QPushButton(tr("▶ 开始抠像"), this);
-    m_primaryStart->setStyleSheet(primaryBase + QStringLiteral(
-        "QPushButton { background: #1faa59; color: white; }"
-        "QPushButton:hover { background: #23c466; }"
-        "QPushButton:pressed { background: #178a48; }"
-        "QPushButton:disabled { background: #555555; color: #bbbbbb; }"));
-    m_primaryStart->setToolTip(tr("开始抠像：用第一帧 mask 跑 MatAnyone 2，全片出软 alpha。"));
-    m_primaryStart->setVisible(false);
-    connect(m_primaryStart, &QPushButton::clicked, this,
+    // 第 4 轮：全是模板 ActionButton，颜色走模板 Appearance：
+    // 开始 / 继续是 Success（绿，CC 定好的主按钮色），暂停是
+    // Primary（蓝，第 3 轮的琥珀黄模板里没有），取消是 Danger（红）。
+    auto primaryButton = [this, &row](const QString &text, const QString &tooltip,
+                                      ActionButton::Appearance appearance,
+                                      QAction **actionOut = nullptr) {
+        auto *action = new QAction(text, this);
+        action->setToolTip(tooltip);
+        if (actionOut) {
+            *actionOut = action;
+        }
+        auto *button = new ActionButton(action, QString(), 0, this, appearance);
+        button->setVisible(false);
+        row->addWidget(button);
+        return button;
+    };
+    m_primaryStart = primaryButton(tr("▶ 开始抠像"),
+        tr("开始抠像：用第一帧 mask 跑 MatAnyone 2，全片出软 alpha。"),
+        ActionButton::Appearance::Success, &m_primaryStartAction);
+    connect(m_primaryStart, &ActionButton::clicked, this,
             [this] { emit primaryStartClicked(); });
-    row->addWidget(m_primaryStart);
-    m_primaryPause = new QPushButton(tr("❚❚ 暂停"), this);
-    m_primaryPause->setStyleSheet(primaryBase + QStringLiteral(
-        "QPushButton { background: #d9930d; color: #1a1a1a; }"
-        "QPushButton:hover { background: #e8a91c; }"
-        "QPushButton:pressed { background: #b57e0b; }"));
-    m_primaryPause->setToolTip(tr("暂停抠像：runner 先停住不动，点“继续”接着跑，不用重头来。"));
-    m_primaryPause->setVisible(false);
-    connect(m_primaryPause, &QPushButton::clicked, this,
+    m_primaryPause = primaryButton(tr("❚❚ 暂停"),
+        tr("暂停抠像：runner 先停住不动，点“继续”接着跑，不用重头来。"),
+        ActionButton::Appearance::Primary);
+    connect(m_primaryPause, &ActionButton::clicked, this,
             [this] { emit primaryPauseClicked(); });
-    row->addWidget(m_primaryPause);
-    m_primaryResume = new QPushButton(tr("▶ 继续"), this);
-    m_primaryResume->setStyleSheet(primaryBase + QStringLiteral(
-        "QPushButton { background: #1faa59; color: white; }"
-        "QPushButton:hover { background: #23c466; }"
-        "QPushButton:pressed { background: #178a48; }"));
-    m_primaryResume->setToolTip(tr("继续抠像：从暂停的地方接着跑。"));
-    m_primaryResume->setVisible(false);
-    connect(m_primaryResume, &QPushButton::clicked, this,
+    m_primaryResume = primaryButton(tr("▶ 继续"),
+        tr("继续抠像：从暂停的地方接着跑。"),
+        ActionButton::Appearance::Success);
+    connect(m_primaryResume, &ActionButton::clicked, this,
             [this] { emit primaryResumeClicked(); });
-    row->addWidget(m_primaryResume);
-    m_primaryCancel = new QPushButton(tr("✕ 取消"), this);
-    m_primaryCancel->setStyleSheet(primaryBase + QStringLiteral(
-        "QPushButton { background: transparent; color: #ff6b5e; border: 1px solid #c0392b; }"
-        "QPushButton:hover { background: #c0392b; color: white; }"
-        "QPushButton:pressed { background: #96281b; color: white; }"));
-    m_primaryCancel->setToolTip(tr("取消抠像：停掉当前任务，导航解开，能切页。之前写出的文件不完整，别当正式结果用。"));
-    m_primaryCancel->setVisible(false);
-    connect(m_primaryCancel, &QPushButton::clicked, this,
+    m_primaryCancel = primaryButton(tr("✕ 取消"),
+        tr("取消抠像：停掉当前任务，导航解开，能切页。之前写出的文件不完整，别当正式结果用。"),
+        ActionButton::Appearance::Danger);
+    connect(m_primaryCancel, &ActionButton::clicked, this,
             [this] { emit primaryCancelClicked(); });
-    row->addWidget(m_primaryCancel);
     layout->addLayout(row);
 
     m_timer = new QTimer(this);
@@ -1213,45 +1240,17 @@ TimelineBar::TimelineBar(QWidget *parent) : QWidget(parent) {
     updatePrimaryButtons();
 }
 
-QToolButton *TimelineBar::makeTransportButton(const QString &text,
-                                              const QString &tooltip,
-                                              int minHeight) {
-    auto *button = new QToolButton(this);
-    button->setText(text);
-    button->setToolTip(tooltip);
-    button->setMinimumHeight(minHeight > 0 ? minHeight : 30);
-    button->setMinimumWidth(minHeight > 0 ? 44 : 36);
-    // 扁平运输按钮（参考图样式）——透明底、无边框、白色字，
-    // 悬停才有一点深色底，按下变蓝。勾选态（循环）是蓝色底。
-    button->setStyleSheet(QStringLiteral(
-        "QToolButton { background: transparent; color: #e8e8e8; border: none; "
-        "border-radius: 6px; font-size: 17px; padding: 2px 8px; }"
-        "QToolButton:hover { background: #3a3a40; }"
-        "QToolButton:pressed { background: #2f7de1; }"
-        "QToolButton:checked { background: #2f7de1; color: white; }"));
-    return button;
+ActionButton *TimelineBar::makeTransportButton(
+    QAction *action, ActionButton::Appearance appearance) {
+    // 第 4 轮：运输按钮是模板 ActionButton（Plain：平时透明底，
+    // 悬停才有底色；播放那颗单独传 Primary 蓝底）。勾选态（循环）
+    // 走 QAction::setCheckable，模板自己画选中态。
+    return new ActionButton(action, QString(), 0, this, appearance);
 }
 
 void TimelineBar::updateLabels() {
-    m_frameLabel->setText(QStringLiteral("帧：%1 / %2")
-                              .arg(m_frame, 6, 10, QLatin1Char('0'))
-                              .arg(qMax(0, m_total), 6, 10, QLatin1Char('0')));
-    const int fpsInt = qMax(1, qRound(m_fps));
-    m_fpsLabel->setText(m_fps == fpsInt
-                            ? QStringLiteral("%1fps").arg(fpsInt)
-                            : QStringLiteral("%1fps").arg(m_fps, 0, 'f', 2));
-    // 时间码 HH:MM:SS:FF（FF 是帧号对帧率取余）。
-    const int totalSeconds = static_cast<int>(m_frame / m_fps);
-    const int hh = totalSeconds / 3600;
-    const int mm = (totalSeconds % 3600) / 60;
-    const int ss = totalSeconds % 60;
-    const int ff = m_frame % fpsInt;
-    m_timecodeLabel->setText(QStringLiteral("%1:%2:%3:%4")
-                                 .arg(hh, 2, 10, QLatin1Char('0'))
-                                 .arg(mm, 2, 10, QLatin1Char('0'))
-                                 .arg(ss, 2, 10, QLatin1Char('0'))
-                                 .arg(ff, 2, 10, QLatin1Char('0')));
-    m_markerLabel->setText(QString::number(m_frame));
+    // 第 4 轮：帧号 / 帧率 / 时间码 / 蓝色帧号 pill 全删了（CC 说“都不要了”），
+    // 这里只同步刻度尺和入/出点数字框。帧号还在刻度尺顶上显示。
     if (auto *ruler = static_cast<TimelineRuler *>(m_ruler)) {
         ruler->setValues(m_total, m_frame, m_in, m_out);
     }
@@ -1267,8 +1266,8 @@ void TimelineBar::updateLabels() {
 
 void TimelineBar::updatePlayButtons() {
     const QString text = m_playing ? tr("❚❚") : tr("▶");
-    if (m_playButton) {
-        m_playButton->setText(text);
+    if (m_playAction) {
+        m_playAction->setText(text);
     }
 }
 
@@ -1295,18 +1294,20 @@ void TimelineBar::setPrimaryState(PrimaryState state) {
 }
 
 void TimelineBar::setPrimaryEnabled(bool enabled) {
-    if (m_primaryStart) {
-        m_primaryStart->setEnabled(enabled);
+    // 开始按钮的启用/禁用改 QAction（ActionButton 是 QAction 驱动的）。
+    // 没装模型时禁用，按钮是模板的禁用灰；装了模型就亮绿（Success）。
+    if (m_primaryStartAction) {
+        m_primaryStartAction->setEnabled(enabled);
     }
 }
 
 bool TimelineBar::loop() const {
-    return m_loopButton && m_loopButton->isChecked();
+    return m_loopAction && m_loopAction->isChecked();
 }
 
 void TimelineBar::setLoop(bool on) {
-    if (m_loopButton) {
-        m_loopButton->setChecked(on);
+    if (m_loopAction) {
+        m_loopAction->setChecked(on);
     }
 }
 

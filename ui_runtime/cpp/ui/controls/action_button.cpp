@@ -21,9 +21,17 @@
 
 namespace {
 QPointer<ActionButton> activeTrigger;
+QColor successFill(bool enabled,bool hovered,bool down){
+  const QColor base=Theme::successColor();
+  if(!enabled)return Theme::disabledButtonFillColor(base);
+  if(down)return base.darker(120);
+  return hovered?base.lighter(108):base;
+}
 QColor commandFill(ActionButton::Appearance appearance,bool enabled,bool hovered,bool down,bool active,bool onInteractiveRow=false){
   if(appearance==ActionButton::Appearance::Primary)
     return Theme::primaryButtonFill(enabled,hovered||active,down);
+  if(appearance==ActionButton::Appearance::Success)
+    return successFill(enabled,hovered||active,down);
   const bool danger=appearance==ActionButton::Appearance::Danger;
   const QColor accent=Theme::dangerColor();
   QColor fill=danger?accent:Theme::surface;
@@ -41,7 +49,7 @@ QColor ActionButton::paintFlat(QPainter &p,const QRectF &bounds,Appearance appea
     return Qt::transparent;
   }
   const auto fill=commandFill(appearance,enabled,hovered,down,active,onInteractiveRow);
-  const bool primary=appearance==Appearance::Primary||appearance==Appearance::Danger,
+  const bool primary=appearance==Appearance::Primary||appearance==Appearance::Danger||appearance==Appearance::Success,
              outline=appearance==Appearance::Outline||appearance==Appearance::OutlineOnly;
   if(primary||outline||hovered||active||down)
     PixelPaint::roundedSurface(p,bounds,Theme::actionRadius(),fill,outline?Theme::buttonOutlineColor():QColor(Qt::transparent));
@@ -457,14 +465,14 @@ void ActionButton::paintEvent(QPaintEvent *) {
     return;
   }
   const auto appearance=m_confirmationArmed?Appearance::Danger:m_appearance;
-  const bool primary = appearance == Appearance::Primary || appearance == Appearance::Danger;
+  const bool primary = appearance == Appearance::Primary || appearance == Appearance::Danger || appearance == Appearance::Success;
   const bool enabled=isEnabled();
   const bool presentedEnabled=enabled||m_commandPending;
   const bool hovered=enabled&&!m_renderingPreview&&PopupSurface::pointerOver(this);
   const auto pointer=PopupSurface::pointerPosition();
   const bool pressedHere=PopupSurface::acceptsPointer(this,pointer)&&rect().contains(mapFromGlobal(pointer));
   const bool down=enabled&&!m_renderingPreview&&!m_activationCancelled&&isDown()&&(!m_pointerPress||pressedHere),popupActive=enabled&&!m_renderingPreview&&m_popupActive;
-  const QColor primaryColor = appearance == Appearance::Danger ? Theme::dangerColor() : Theme::accent;
+  const QColor primaryColor = appearance == Appearance::Danger ? Theme::dangerColor() : appearance == Appearance::Success ? Theme::successColor() : Theme::accent;
   QColor fill=commandFill(appearance,presentedEnabled,hovered,down,popupActive);
   const bool glass=appearance!=Appearance::BorderOnly&&PixelPaint::isGlassMaterial(m_material);
   const qreal radius=PixelPaint::materialRadius(visualRect(),m_surfaceRadius<0?Theme::actionRadius():Theme::dp(m_surfaceRadius),m_material);

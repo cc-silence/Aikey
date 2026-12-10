@@ -51,19 +51,21 @@ private:
     PageShared::CompareViewer *m_preview = nullptr;
     PageShared::TimelineBar *m_timeline = nullptr;
     QWidget *m_modelHint = nullptr;  // 没装模型时的提示行（不是模型条目）
-    QComboBox *m_modelCombo = nullptr;
+    OptionSelect *m_modelCombo = nullptr;
     QListWidget *m_pointsList = nullptr;
-    QSpinBox *m_frameSpin = nullptr;  // 打点帧：跟丢了在丢的那帧补点
-    QSpinBox *m_pointX = nullptr;
-    QSpinBox *m_pointY = nullptr;
-    QSpinBox *m_boxX1 = nullptr;
-    QSpinBox *m_boxY1 = nullptr;
-    QSpinBox *m_boxX2 = nullptr;
-    QSpinBox *m_boxY2 = nullptr;
-    QDoubleSpinBox *m_threshold = nullptr;
-    QCheckBox *m_fillHole = nullptr;
-    QCheckBox *m_nonOverlap = nullptr;
-    QComboBox *m_directionCombo = nullptr;
+    NumberInput *m_frameSpin = nullptr;  // 打点帧：跟丢了在丢的那帧补点
+    NumberInput *m_pointX = nullptr;
+    NumberInput *m_pointY = nullptr;
+    NumberInput *m_boxX1 = nullptr;
+    NumberInput *m_boxY1 = nullptr;
+    NumberInput *m_boxX2 = nullptr;
+    NumberInput *m_boxY2 = nullptr;
+    // 第 4 轮：模板没有小数 NumberInput，阈值用 NumberInput ×100
+    // （框里 50 表示 0.50），存取时 /100 换算，见 .cpp。
+    NumberInput *m_threshold = nullptr;
+    CheckBox *m_fillHole = nullptr;
+    CheckBox *m_nonOverlap = nullptr;
+    OptionSelect *m_directionCombo = nullptr;
     ActionButton *m_trackButton = nullptr;
     ActionButton *m_resetButton = nullptr;
     QLabel *m_statusLabel = nullptr;

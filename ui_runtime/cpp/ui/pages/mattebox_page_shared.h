@@ -35,6 +35,7 @@
 //   却没人 include 它的头文件，编不过）。
 
 #include "mattebox_task_bar.h"
+#include "../controls/action_button.h"  // 第 4 轮：TimelineBar::makeTransportButton 的默认参数要用 ActionButton::Appearance 的完整定义，光前置声明不够。
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -50,17 +51,14 @@
 
 class MatteboxBridgeClient;
 class QListWidget;
-class QComboBox;
-class QSpinBox;
-class QDoubleSpinBox;
-class QCheckBox;
-class QSlider;
-class QToolButton;
-class QPushButton;
 class QResizeEvent;
-class QLineEdit;
 class ActionButton;
 class SegmentedControl;
+class OptionSelect;
+class NumberInput;
+class ScaleSlider;
+class CheckBox;
+class TextInput;
 class MarkdownView;
 class QAction;
 class QMouseEvent;
@@ -152,6 +150,7 @@ void sendWithRetry(QWidget *owner, const std::function<int()> &trySend);
 // - makeParamCard：右边参数面板的一张卡（一个功能一张卡，标题栏 +
 //   圆角边框，卡和卡之间留空；标题前的勾可以收起/展开卡身）。
 //   contentOut 是卡身里的布局，参数行往它里面加。
+//   第 4 轮收紧：卡内边距和行距按参考图密度收小（之前太松）。
 // - fillInstalledModels：模型下拉只列已下载的模型（CC 2026-12-10 确认）。
 //   supported==false 或 installed==false 的一律不列；一个都没装返回 0，
 //   页面要显示“未安装模型，去模型管理下载”的提示（makeModelHint），
@@ -168,12 +167,13 @@ void sendWithRetry(QWidget *owner, const std::function<int()> &trySend);
 //   和原来 PreviewLabel 的用法一样（setPreviewPixmap / setPoints /
 //   pointClicked 信号都保留，粗选页不用改打点逻辑）。
 // - TimelineBar：Fusion 风格时间轴：上行刻度尺（帧号 + 播放头 +
-//   入/出范围，可点、可拖），下行左是入点/出点 + 帧号/帧率/时间码，
-//   下行右是运输按钮（只有一套）+ 绿色主按钮。拖刻度尺切帧时发
-//   frameChanged，页面按帧号换预览图；改范围发 rangeChanged。
+//   入/出范围，可点、可拖），下行左只有入点/出点（第 4 轮：帧号 /
+//   帧率 / 时间码 / 蓝色帧号 pill 全删了），下行右是运输按钮
+//   （只有一套）+ 绿色主按钮。拖刻度尺切帧时发 frameChanged，
+//   页面按帧号换预览图；改范围发 rangeChanged。
 QGroupBox *makeParamCard(const QString &title, QWidget *parent,
                          QVBoxLayout **contentOut);
-int fillInstalledModels(QComboBox *combo, const QJsonArray &models,
+int fillInstalledModels(OptionSelect *combo, const QJsonArray &models,
                         const QString &module, const QString &savedId);
 QWidget *makeModelHint(QWidget *parent, ActionButton **buttonOut);
 
@@ -182,9 +182,11 @@ QWidget *makeModelHint(QWidget *parent, ActionButton **buttonOut);
 // format 为空时数值显示为“数字 + 单位”（如 10px、3帧）；
 // 传了 format 就按它显示（如平滑强度 0-100 存成 0.55）。
 // valueOut 不为空时回填数值标签（调用方想一起置灰它时用）。
+// 第 4 轮：滑条是模板 ScaleSlider（Purpose::Palette：细滑条、无刻度数字），
+// 不是原生 QSlider；页面传进来的滑条指针类型也跟着改成 ScaleSlider*。
 QLayout *makeSliderRow(const QString &label, int min, int max, int step,
                        int value, const QString &unit, const QString &tooltip,
-                       QSlider **out, QLabel **valueOut = nullptr,
+                       ScaleSlider **out, QLabel **valueOut = nullptr,
                        const std::function<QString(int)> &format = {});
 
 // 开关（44x24 药丸，开蓝关灰）已拆到 mattebox_page_switch.h/.cpp。
@@ -249,8 +251,11 @@ private:
     SegmentedControl *m_modeSeg = nullptr;  // 模式切换条：页里代码切模式
                                             // （如粗选页设单窗口）时也要同步它
     SegmentedControl *m_viewSeg = nullptr;  // 预览切换条（顶栏中间）
-    QPushButton *m_zoomLabelButton = nullptr;
-    QPushButton *m_exportLogButton = nullptr;  // 顶栏“导出日志”
+    // 第 4 轮：缩放组 / 导出日志是模板 ActionButton（QAction 驱动），
+    // 不再是手写 QSS 的 QPushButton。文字变化走 QAction::setText。
+    ActionButton *m_zoomLabelButton = nullptr;
+    QAction *m_zoomLabelAction = nullptr;
+    ActionButton *m_exportLogButton = nullptr;  // 顶栏“导出日志”
     QPixmap m_sourceOrig;
     QPixmap m_resultOrig;
     QString m_resultLabel;
@@ -320,23 +325,28 @@ private:
     void updateLabels();
     void updatePlayButtons();
     void updatePrimaryButtons();
-    QToolButton *makeTransportButton(const QString &text, const QString &tooltip,
-                                     int minHeight = 0);
+    // 第 4 轮：运输按钮 / 主按钮是模板 ActionButton（QAction 驱动），
+    // 入/出点是模板 NumberInput；下行左不再有帧号 / 帧率 / 时间码 /
+    // 蓝色帧号 pill（CC：第 4 轮全删掉），只留入点 / 出点。
+    // 主按钮颜色走模板：开始 / 继续是 ActionButton::Success（绿），
+    // 暂停是 Primary（蓝），取消是 Danger（红）。
+    ActionButton *makeTransportButton(QAction *action,
+                                      ActionButton::Appearance appearance =
+                                          ActionButton::Appearance::Plain);
     void setPlaying(bool playing, int direction);
 
-    QToolButton *m_playButton = nullptr;     // 运输区播放 / 暂停
-    QToolButton *m_loopButton = nullptr;     // 循环开关
-    QLabel *m_frameLabel = nullptr;
-    QLabel *m_fpsLabel = nullptr;
-    QLabel *m_timecodeLabel = nullptr;
-    QLabel *m_markerLabel = nullptr;  // 播放头帧号（如 142）
-    QWidget *m_ruler = nullptr;       // 刻度尺：帧号 + 播放头 + 范围
-    QSpinBox *m_inSpin = nullptr;     // 范围起点（入点）
-    QSpinBox *m_outSpin = nullptr;    // 范围终点（出点）
-    QPushButton *m_primaryStart = nullptr;   // 绿色“▶ 开始抠像”
-    QPushButton *m_primaryPause = nullptr;   // “❚❚ 暂停”
-    QPushButton *m_primaryResume = nullptr;  // “▶ 继续”
-    QPushButton *m_primaryCancel = nullptr;  // “✕ 取消”
+    ActionButton *m_playButton = nullptr;  // 运输区播放 / 暂停（蓝底）
+    QAction *m_playAction = nullptr;
+    ActionButton *m_loopButton = nullptr;  // 循环开关
+    QAction *m_loopAction = nullptr;
+    QWidget *m_ruler = nullptr;       // 刻度尺：帧号 + 播放头 + 入/出范围
+    NumberInput *m_inSpin = nullptr;  // 范围起点（入点）
+    NumberInput *m_outSpin = nullptr;  // 范围终点（出点）
+    ActionButton *m_primaryStart = nullptr;   // 绿色“▶ 开始抠像”
+    QAction *m_primaryStartAction = nullptr;
+    ActionButton *m_primaryPause = nullptr;   // “❚❚ 暂停”
+    ActionButton *m_primaryResume = nullptr;  // “▶ 继续”
+    ActionButton *m_primaryCancel = nullptr;  // “✕ 取消”
     PrimaryState m_primaryState = PrimaryHidden;
     QTimer *m_timer = nullptr;
     int m_frame = 0;

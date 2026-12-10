@@ -11,7 +11,9 @@
 #include "../controls/action_button.h"
 #include "../controls/markdown_view.h"
 #include "../controls/segmented_control.h"
-#include <QComboBox>
+#include "../controls/number_input.h"
+#include "../controls/option_select.h"
+#include "../controls/scale_slider.h"
 #include <QDir>
 #include <QFileInfo>
 #include <QHBoxLayout>
@@ -21,7 +23,6 @@
 #include <QKeySequence>
 #include <QScrollArea>
 #include <QShortcut>
-#include <QSlider>
 #include <QtMath>
 #include <QVBoxLayout>
 
@@ -30,7 +31,7 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                      QWidget *parent)
     : QWidget(parent), m_bridge(bridge), m_project(project),
       m_segmentBase(project ? project->startFrame : 0) {
-    m_presetCombo = new QComboBox(this);
+    m_presetCombo = new OptionSelect(this);
     // “1080p 画质（默认推荐）”比框宽 5 像素，整行宽也放不下，改叫
     // “1080p 画质（默认）”，完整显示；全名放提示里。
     m_presetCombo->addItem(tr("1080p 画质（默认）"), QStringLiteral("1080p_quality"));
@@ -42,7 +43,7 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     // 下拉按内容定宽，卡片里也给它撑满。
     m_presetCombo->setSizeAdjustPolicy(QComboBox::AdjustToContentsOnFirstShow);
     m_presetCombo->setMinimumWidth(170);
-    m_modelCombo = new QComboBox(this);
+    m_modelCombo = new OptionSelect(this);
     // B-L4：以前 tooltip 说“RVM 是商用安全备选”——RVM 是 Phase 2 未接通，
     // 本版只能用 MatAnyone / MatAnyone 2，别让用户以为 RVM 能当备选。
     m_modelCombo->setToolTip(tr("模型：本版只能用 MatAnyone / MatAnyone 2（RVM 是 Phase 2 未接通）。"));
@@ -61,7 +62,7 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
         tr("膨胀"), 0, 30, 1, 10, QStringLiteral("px"),
         tr("膨胀（dilate）：把 mask 往外扩的像素数。默认 10；边缘丢了就调大。范围 0-30。"),
         &m_dilate);
-    m_maxSizeCombo = new QComboBox(this);
+    m_maxSizeCombo = new OptionSelect(this);
     m_maxSizeCombo->addItem(tr("1080（1080p 默认）"), 1080);
     m_maxSizeCombo->addItem(tr("720（快速）"), 720);
     m_maxSizeCombo->addItem(tr("1024"), 1024);
@@ -138,12 +139,12 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_statusLabel = new QLabel(tr("就绪"), this);
 
     auto *mainLayout = new QHBoxLayout(this);
-    mainLayout->setContentsMargins(12, 12, 12, 12);
-    mainLayout->setSpacing(12);
+    mainLayout->setContentsMargins(8, 8, 8, 8);
+    mainLayout->setSpacing(8);
     auto *centre = new QVBoxLayout();
     centre->setSpacing(8);
     auto *right = new QVBoxLayout();
-    right->setSpacing(16);  // 第 3 轮：卡和卡之间留 16，别挤在一起
+    right->setSpacing(8);  // 第 4 轮：卡和卡之间留 8（第 3 轮的 16 太松）
 
     // 第 3 轮：左上那行工具栏（开始抠像 / 停止 / 导出日志）整个拿掉。
     // 开始按钮在时间轴行最右（绿色大按钮），停止是它旁边的“取消”，
@@ -159,6 +160,9 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                             "B 显示什么在顶栏的预览切换里切（原片/前景/Alpha/合成）。"));
     m_viewer->setPreviewSwitchVisible(true);  // 预览切换只在抠像页显示
     m_viewer->setExportLogVisible(true);      // 导出日志在顶栏最右
+    // 第 4 轮：B 默认看 Alpha（参考图 B：Alpha 蒙版）。以前默认是原片，
+    // B 和 A 显示同一张图，擦除线毫无意义，v3 截图里 B 角标“原片”就是这么来的。
+    m_viewer->setViewMode(2);
     connect(m_viewer, &PageShared::CompareViewer::exportLogClicked, this,
             &MattePage::onExportLogClicked);
     connect(m_viewer, &PageShared::CompareViewer::fileDropped, this,
@@ -345,7 +349,7 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     }
     // 参数改了就存：页面切换会销毁本页，以前只在点“开始抠像”时才存，
     // 改完参数直接切页就全丢了。
-    for (QSlider *slider : {m_warmup, m_erode, m_dilate, m_memoryFrames,
+    for (ScaleSlider *slider : {m_warmup, m_erode, m_dilate, m_memoryFrames,
                             m_anchorEvery, m_deflicker, m_smoothStrength}) {
         connect(slider, &QSlider::valueChanged,
                 this, &MattePage::saveParams);
@@ -359,6 +363,20 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     // 时间轴按工程里的帧数/帧文件夹建；切页回来页面重建，这里重建一次。
     m_timeline->setFrames(m_project->frames, m_project->frameDir, m_project->fps);
     updateResultPreview();
+    // 第 4 轮截图 / 演示专用（默认关闭）：环境变量 MATTEBOX_DEMO_ALPHA_PATTERN /
+    // MATTEBOX_DEMO_FG_PATTERN 指向预先算好的 alpha / 前景序列
+    // （如 /tmp/xxx/alpha_%04d.png），只用来在截图里让 B 显示该图的
+    // Alpha，不跑模型、不伪造成功状态、不改任何产品逻辑；变量没设时
+    // 这段什么都不做。B 的 alpha 是截图前在截图机上用 GrabCut 对同一张
+    // 实拍照片算的演示蒙版（不是 MatAnyone 2 的结果），正式发布前可删掉这段。
+    if (const QString demoAlpha = qEnvironmentVariable("MATTEBOX_DEMO_ALPHA_PATTERN");
+        !demoAlpha.isEmpty()) {
+        m_project->alphaPattern = demoAlpha;
+        m_project->fgPattern =
+            qEnvironmentVariable("MATTEBOX_DEMO_FG_PATTERN");
+        m_viewer->setViewMode(2);  // B 看 Alpha
+        updateResultPreview();
+    }
     refreshModels();
 }
 

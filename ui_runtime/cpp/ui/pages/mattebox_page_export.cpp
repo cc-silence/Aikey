@@ -7,9 +7,12 @@
 #include "../../runtime/runtime_paths.h"
 #include "../controls/action_button.h"
 #include "../controls/markdown_view.h"
-#include <QCheckBox>
+#include "../controls/check_box.h"
 #include <QSignalBlocker>
-#include <QComboBox>
+#include "../controls/number_input.h"
+#include "../controls/option_select.h"
+#include "../controls/scale_slider.h"
+#include "../controls/text_input.h"
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileDialog>
@@ -17,10 +20,7 @@
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QLabel>
-#include <QLineEdit>
 #include <QScrollArea>
-#include <QSlider>
-#include <QSpinBox>
 #include <QtMath>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -30,40 +30,53 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                        QWidget *parent)
     : QWidget(parent), m_bridge(bridge), m_project(project) {
     // 控件先建好，布局在文件后面（mainLayout 那块）再排。
-    m_formatCombo = new QComboBox(this);
-    m_formatCombo->addItem(tr("PNG 序列（前景 + alpha，Nuke / AE 通用）"),
+    m_formatCombo = new OptionSelect(this);
+    // 第 4 轮：框里只写短名。以前写全称（比如“PNG 序列（前景 + alpha，
+    // Nuke / AE 通用）”），280px 的卡里框不下，尾巴被截断，看着像没
+    // 写完。完整说明放每项的悬浮提示里（和模型下拉同一个做法）。
+    m_formatCombo->addItem(tr("PNG 序列"),
                            QStringLiteral("png_sequence"));
-    m_formatCombo->addItem(tr("EXR 序列（Nuke 推荐）"), QStringLiteral("exr_sequence"));
-    m_formatCombo->addItem(tr("ProRes 4444 MOV（带 alpha，Resolve / AE 直接拖）"),
-                           QStringLiteral("prores4444"));
+    m_formatCombo->setItemData(0, tr("PNG 序列（前景 + alpha，Nuke / AE 通用）"),
+                               Qt::ToolTipRole);
+    m_formatCombo->addItem(tr("EXR 序列"), QStringLiteral("exr_sequence"));
+    m_formatCombo->setItemData(1, tr("EXR 序列（Nuke 推荐）"), Qt::ToolTipRole);
+    m_formatCombo->addItem(tr("ProRes 4444 MOV"), QStringLiteral("prores4444"));
+    m_formatCombo->setItemData(2, tr("ProRes 4444 MOV（带 alpha，Resolve / AE 直接拖）"),
+                               Qt::ToolTipRole);
     m_formatCombo->setToolTip(tr("导出格式：PNG 序列最通用，EXR 给 Nuke，ProRes 4444 给 Resolve / AE。"));
-    m_bitDepthCombo = new QComboBox(this);
-    m_bitDepthCombo->addItem(tr("16f（半浮点，生产主力，文件小一半）"), QStringLiteral("16f"));
-    m_bitDepthCombo->addItem(tr("32f（全浮点，真需要全精度才用）"), QStringLiteral("32f"));
+    m_bitDepthCombo = new OptionSelect(this);
+    m_bitDepthCombo->addItem(tr("16f（半浮点）"), QStringLiteral("16f"));
+    m_bitDepthCombo->setItemData(0, tr("16f（半浮点，生产主力，文件小一半）"),
+                                 Qt::ToolTipRole);
+    m_bitDepthCombo->addItem(tr("32f（全浮点）"), QStringLiteral("32f"));
+    m_bitDepthCombo->setItemData(1, tr("32f（全浮点，真需要全精度才用）"),
+                                 Qt::ToolTipRole);
     m_bitDepthCombo->setToolTip(tr("位深：16f 是生产主力；32f 只有真需要全精度时才用。"));
-    m_compressionCombo = new QComboBox(this);
+    m_compressionCombo = new OptionSelect(this);
     m_compressionCombo->setToolTip(tr("EXR 压缩：默认 ZIP（无损，最常用）。有颗粒用 PIZ；要小文件看效果用 DWAA。"));
-    m_dwaQuality = new QSlider(Qt::Horizontal, this);
+    // 第 4 轮：DWAA 质量滑条是模板 ScaleSlider（Palette 细滑条），不是原生 QSlider。
+    m_dwaQuality = new ScaleSlider(nullptr, ScaleSlider::Purpose::Palette);
     m_dwaQuality->setRange(0, 100);
     m_dwaQuality->setValue(45);
     m_dwaQuality->setToolTip(tr("DWAA/DWAB 质量：0-100，默认 45；数字越小画质越好、文件越大。"));
     m_dwaLabel = new QLabel(tr("DWAA 质量：45"), this);
-    m_outDirEdit = new QLineEdit(this);
+    m_outDirEdit = new TextInput(this);
     m_outDirEdit->setToolTip(tr("输出目录：不填就按镜头名自动建子文件夹（<输出目录>/<视频文件名>/）。"));
-    m_prefixEdit = new QLineEdit(QStringLiteral("clip"), this);
+    m_prefixEdit = new TextInput(this);
+    m_prefixEdit->setText(QStringLiteral("clip"));
     m_prefixEdit->setToolTip(tr("文件名前缀：如 clip_fg_0000.png。"));
-    m_fpsSpin = new QSpinBox(this);
+    m_fpsSpin = new NumberInput(this);
     // C-M2：帧率上限从 120 放宽到 240——240fps 慢动作以前直接被拦，
     // 桥侧校验也同步放宽到 240。
     m_fpsSpin->setRange(1, 240);
     m_fpsSpin->setValue(25);
     m_fpsSpin->setToolTip(tr("帧率：跟原片走；没读到原片帧率时默认 25。"));
-    m_fgCheck = new QCheckBox(tr("前景序列"), this);
+    m_fgCheck = new CheckBox(tr("前景序列"), this);
     m_fgCheck->setChecked(true);
-    m_alphaCheck = new QCheckBox(tr("alpha 序列"), this);
+    m_alphaCheck = new CheckBox(tr("alpha 序列"), this);
     m_alphaCheck->setChecked(true);
     // 标签只留中文：长标签在 280 像素卡片里会被裁掉，说明放 tooltip。
-    m_previewCheck = new QCheckBox(tr("合成预览视频"), this);
+    m_previewCheck = new CheckBox(tr("合成预览视频"), this);
     m_previewCheck->setToolTip(tr("合成预览视频：只看效果，不当正式输出。"));
     m_outputView = new MarkdownView(this);
     m_outputView->setMarkdownText(tr("还没导出。先跑完抠像，再选格式导出。\n\nNuke 建议用 PNG / EXR 序列，别用 MOV；Resolve / AE 可以直接拖 ProRes 4444。"));
@@ -449,18 +462,28 @@ void ExportPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
                                                  "ZIP").toString();
             for (const QJsonValue &v : list) {
                 const QJsonObject c = v.toObject();
-                m_compressionCombo->addItem(
-                    QStringLiteral("%1（%2）")
-                        .arg(c.value(QStringLiteral("id")).toString(),
-                             c.value(QStringLiteral("remark")).toString()),
-                    c.value(QStringLiteral("id")).toString());
-                if (c.value(QStringLiteral("id")).toString() == saved) {
+                // 第 4 轮：框里只写压缩名（ZIP / PIZ / DWAA……），完整
+                // “名（说明）”放悬浮提示——和模型下拉同一个做法，窄卡
+                // 里长说明会被截断。
+                const QString id = c.value(QStringLiteral("id")).toString();
+                const QString remark = c.value(QStringLiteral("remark")).toString();
+                const int index = m_compressionCombo->count();
+                m_compressionCombo->addItem(id, id);
+                if (!remark.isEmpty()) {
+                    m_compressionCombo->setItemData(
+                        index, QStringLiteral("%1（%2）").arg(id, remark),
+                        Qt::ToolTipRole);
+                }
+                if (id == saved) {
                     m_compressionCombo->setCurrentIndex(m_compressionCombo->count() - 1);
                 }
             }
             onCompressionChanged(m_compressionCombo->currentIndex());
         } else {
-            m_compressionCombo->addItem(tr("ZIP（无损，最常用）"), QStringLiteral("ZIP"));
+            const int index = m_compressionCombo->count();
+            m_compressionCombo->addItem(tr("ZIP"), QStringLiteral("ZIP"));
+            m_compressionCombo->setItemData(index, tr("ZIP（无损，最常用）"),
+                                            Qt::ToolTipRole);
         }
         return;
     }

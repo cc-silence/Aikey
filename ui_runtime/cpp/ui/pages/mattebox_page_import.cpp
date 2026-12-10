@@ -6,7 +6,8 @@
 #include "../../runtime/mattebox_error_log.h"
 #include "../../runtime/runtime_paths.h"
 #include "../controls/action_button.h"
-#include <QComboBox>
+#include "../controls/number_input.h"
+#include "../controls/option_select.h"
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -20,7 +21,6 @@
 #include <QList>
 #include <QScrollArea>
 #include <QShortcut>
-#include <QSpinBox>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -58,13 +58,13 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_goSelectButton = PageShared::makeButton(
         nullptr, tr("去粗选页打点"),
         tr("视频已导入，去粗选页给第一帧打点、跟踪出 mask。"), false, this);
-    m_proxyCombo = new QComboBox(this);
+    m_proxyCombo = new OptionSelect(this);
     m_proxyCombo->addItems({tr("原片"), tr("1/2 分辨率"), tr("1/4 分辨率")});
     m_proxyCombo->setToolTip(tr("代理模式：4K 先用 1/2 或 1/4 预览，导出再用原片。"));
-    m_startFrame = new QSpinBox(this);
+    m_startFrame = new NumberInput(this);
     m_startFrame->setRange(0, 1000000);
     m_startFrame->setToolTip(tr("开始帧：只处理从这帧开始的范围。"));
-    m_endFrame = new QSpinBox(this);
+    m_endFrame = new NumberInput(this);
     m_endFrame->setRange(-1, 1000000);
     m_endFrame->setSpecialValueText(tr("到结尾"));
     m_endFrame->setValue(-1);

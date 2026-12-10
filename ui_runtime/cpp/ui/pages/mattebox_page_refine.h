@@ -49,16 +49,18 @@ private:
     PageShared::CompareViewer *m_viewer = nullptr;
     PageShared::TimelineBar *m_timeline = nullptr;
     QWidget *m_modelHint = nullptr;  // 没装模型时的提示行（不是模型条目）
-    QSpinBox *m_frameSpin = nullptr;
-    QComboBox *m_modelCombo = nullptr;
-    QDoubleSpinBox *m_threshold = nullptr;
-    QSpinBox *m_coreErode = nullptr;
-    QSpinBox *m_outerDilate = nullptr;
-    QCheckBox *m_despill = nullptr;
-    QSpinBox *m_despillStrength = nullptr;
-    QSpinBox *m_feather = nullptr;
-    QSpinBox *m_blurRadius = nullptr;
-    QSpinBox *m_shrinkExpand = nullptr;
+    NumberInput *m_frameSpin = nullptr;
+    OptionSelect *m_modelCombo = nullptr;
+    // 第 4 轮：模板没有小数 NumberInput，阈值用 NumberInput ×100
+    // （框里 50 表示 0.50），存取时 /100 换算，见 .cpp。
+    NumberInput *m_threshold = nullptr;
+    NumberInput *m_coreErode = nullptr;
+    NumberInput *m_outerDilate = nullptr;
+    CheckBox *m_despill = nullptr;
+    NumberInput *m_despillStrength = nullptr;
+    NumberInput *m_feather = nullptr;
+    NumberInput *m_blurRadius = nullptr;
+    NumberInput *m_shrinkExpand = nullptr;
     ActionButton *m_refineButton = nullptr;
     ActionButton *m_undoButton = nullptr;
     ActionButton *m_resetButton = nullptr;

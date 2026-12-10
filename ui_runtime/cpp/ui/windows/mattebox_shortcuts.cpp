@@ -10,7 +10,8 @@
 #include <QHeaderView>
 #include <QKeySequenceEdit>
 #include <QLabel>
-#include <QPushButton>
+#include <QAction>
+#include "../controls/action_button.h"
 #include <QTableWidget>
 #include <QVBoxLayout>
 
@@ -241,10 +242,12 @@ QWidget *buildSettingsBody(QWidget *parent) {
     table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
     layout->addWidget(table, 1);
     auto *bottomRow = new QHBoxLayout();
-    auto *restoreButton = new QPushButton(QCoreApplication::translate("MatteboxShortcuts", "恢复 Fusion 9.0.2 默认"), body);
-    restoreButton->setToolTip(QCoreApplication::translate("MatteboxShortcuts", "全部快捷键回到 Fusion 9.0.2 独立版默认，"
+    // 第 4 轮：恢复按钮是模板 ActionButton（QAction 驱动），不是原生 QPushButton。
+    auto *restoreAction = new QAction(QCoreApplication::translate("MatteboxShortcuts", "恢复 Fusion 9.0.2 默认"), body);
+    restoreAction->setToolTip(QCoreApplication::translate("MatteboxShortcuts", "全部快捷键回到 Fusion 9.0.2 独立版默认，"
                                  "切一次页后生效。"));
-    QObject::connect(restoreButton, &QPushButton::clicked, [table, status] {
+    auto *restoreButton = new ActionButton(restoreAction, QString(), 0, body);
+    QObject::connect(restoreButton, &ActionButton::clicked, [table, status] {
         restoreDefaults();
         // 表里的编辑框也要跟着回默认，不然显示的还是旧键。
         for (int row = 0; row < table->rowCount(); ++row) {

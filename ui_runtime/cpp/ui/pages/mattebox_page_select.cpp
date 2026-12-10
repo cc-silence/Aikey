@@ -6,10 +6,10 @@
 #include "../../runtime/mattebox_error_log.h"
 #include "../controls/action_button.h"
 #include <QAction>
-#include <QCheckBox>
-#include <QComboBox>
+#include "../controls/check_box.h"
+#include "../controls/number_input.h"
+#include "../controls/option_select.h"
 #include <QDir>
-#include <QDoubleSpinBox>
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QLabel>
@@ -21,7 +21,7 @@
 #include <QList>
 #include <QPoint>
 #include <QShortcut>
-#include <QSpinBox>
+#include <QtMath>
 #include <QVBoxLayout>
 
 // ------------------------------------------------------------------ 粗选页
@@ -32,39 +32,43 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_preview = new PageShared::CompareViewer(this);
     m_preview->setClickable(true);  // 左键前景点（绿），右键背景点（红）
     m_preview->setToolTip(tr("左键前景点（绿），右键背景点（红）。跟丢了在丢的那帧补点。"));
-    m_modelCombo = new QComboBox(this);
+    m_modelCombo = new OptionSelect(this);
     m_modelCombo->setToolTip(tr("模型：SAM2 各档。默认 base_plus（平衡，5060 Ti 推荐）。"));
     m_pointsList = new QListWidget(this);
     m_pointsList->setToolTip(tr("已打的点：绿=前景，红=背景。"));
-    m_pointX = new QSpinBox(this);
+    m_pointX = new NumberInput(this);
     m_pointX->setRange(0, 100000);
-    m_pointY = new QSpinBox(this);
+    m_pointY = new NumberInput(this);
     m_pointY->setRange(0, 100000);
-    m_boxX1 = new QSpinBox(this);
+    m_boxX1 = new NumberInput(this);
     m_boxX1->setRange(0, 100000);
-    m_boxY1 = new QSpinBox(this);
+    m_boxY1 = new NumberInput(this);
     m_boxY1->setRange(0, 100000);
-    m_boxX2 = new QSpinBox(this);
+    m_boxX2 = new NumberInput(this);
     m_boxX2->setRange(0, 100000);
-    m_boxY2 = new QSpinBox(this);
+    m_boxY2 = new NumberInput(this);
     m_boxY2->setRange(0, 100000);
     // 打点帧：跟丢了在丢的那帧补点（B18）。以前 frame_idx 写死 0，
     // 所有点都打在第 0 帧，文档却写“在丢的那帧补一个点”，做不到。
-    m_frameSpin = new QSpinBox(this);
+    m_frameSpin = new NumberInput(this);
     m_frameSpin->setRange(0, 1000000);
     m_frameSpin->setToolTip(tr("打点帧：第几帧有问题就在第几帧补点。改了它预览会切到那帧。"));
-    m_threshold = new QDoubleSpinBox(this);
+    // 第 4 轮：模板没有小数 NumberInput，阈值用 NumberInput ×100：
+    // 框里填的是阈值×100（0 表示 0.0，50 表示 0.50，-50 表示 -0.50），
+    // 存取 / 发给桥时 /100 换算。没选 TextInput + 数字校验：NumberInput
+    // 自带整数校验和上下键微调，比自由文本框更不容易填错。
+    m_threshold = new NumberInput(this);
     // 桥允许 -10 到 10（SAM2 logits 的范围）；以前界面只给 0-1，
-    // 想调负阈值调不了。范围跟桥对齐。
-    m_threshold->setRange(-10.0, 10.0);
-    m_threshold->setSingleStep(0.05);
-    m_threshold->setToolTip(tr("mask 阈值（threshold）：SAM2 logits 大于它才算前景。默认 0.0；mask 太胖调高。范围 -10 到 10。"));
-    m_fillHole = new QCheckBox(tr("填洞（fill_hole）"), this);
+    // 想调负阈值调不了。范围跟桥对齐（×100 后是 -1000 到 1000）。
+    m_threshold->setRange(-1000, 1000);
+    m_threshold->setSingleStep(5);
+    m_threshold->setToolTip(tr("mask 阈值（threshold）：SAM2 logits 大于它才算前景。默认 0.0；mask 太胖调高。范围 -10 到 10。框里填的是阈值×100：0 表示 0.0，50 表示 0.50。"));
+    m_fillHole = new CheckBox(tr("填洞（fill_hole）"), this);
     m_fillHole->setToolTip(tr("填洞：mask 里的小洞自动填上。默认开。"));
-    m_nonOverlap = new QCheckBox(tr("多目标不重叠（non_overlap_masks）"), this);
-    m_nonOverlap->setToolTip(tr("多目标不重叠：两个目标的 mask 不互相盖。Phase 2 接入，本版先置灰。"));
+    m_nonOverlap = new CheckBox(tr("多目标不重叠"), this);  // 第 4 轮：英文名太长，框被顶出卡外；英文名放悬浮提示里。
+    m_nonOverlap->setToolTip(tr("多目标不重叠（non_overlap_masks）：两个目标的 mask 不互相盖。Phase 2 接入，本版先置灰。"));
     m_nonOverlap->setEnabled(false);
-    m_directionCombo = new QComboBox(this);
+    m_directionCombo = new OptionSelect(this);
     m_directionCombo->addItems({tr("双向"), tr("向前"), tr("向后")});
     // A-L2：以前 tooltip 前后矛盾（“默认双向”又说“本版只向前”）——
     // 第 27 轮修了 A-S2 之后，runner 打点帧>0 时向前跑一遍、再反向
@@ -158,8 +162,8 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
 
     QVBoxLayout *paramCard = nullptr;
     auto *paramCardBox = PageShared::makeParamCard(tr("跟踪参数"), this, &paramCard);
-    paramCard->addLayout(PageShared::labeledRow(tr("mask 阈值"), m_threshold,
-                                 tr("mask 阈值（threshold）：SAM2 logits 大于它才算前景。默认 0.0；mask 太胖调高。范围 -10 到 10。")));
+    paramCard->addLayout(PageShared::labeledRow(tr("mask 阈值（×100）"), m_threshold,
+                                 tr("mask 阈值（threshold）：SAM2 logits 大于它才算前景。默认 0.0；mask 太胖调高。范围 -10 到 10。框里填的是阈值×100：0 表示 0.0，50 表示 0.50。")));
     // 两个复选框各占一行：并排时“多目标不重叠（non_overlap_masks）”
     // 太长，280 像素卡片放不下，截图里只剩“多目”几个字。
     paramCard->addWidget(m_fillHole);
@@ -209,7 +213,7 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
             this, &SelectPage::saveParams);
     connect(m_pointY, QOverload<int>::of(&QSpinBox::valueChanged),
             this, &SelectPage::saveParams);
-    connect(m_threshold, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+    connect(m_threshold, QOverload<int>::of(&QSpinBox::valueChanged),
             this, &SelectPage::saveParams);
     connect(m_fillHole, &QCheckBox::toggled, this, &SelectPage::saveParams);
     connect(m_nonOverlap, &QCheckBox::toggled, this, &SelectPage::saveParams);
@@ -217,7 +221,7 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
             this, &SelectPage::saveParams);
     connect(m_modelCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &SelectPage::saveParams);
-    for (QSpinBox *box : {m_boxX1, m_boxY1, m_boxX2, m_boxY2}) {
+    for (NumberInput *box : {m_boxX1, m_boxY1, m_boxX2, m_boxY2}) {
         connect(box, QOverload<int>::of(&QSpinBox::valueChanged),
                 this, &SelectPage::saveParams);
     }
@@ -242,7 +246,7 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
 
 void SelectPage::loadParams() {
     m_frameSpin->setValue(PageShared::settingsValue("mattebox/sam/frame_idx", 0).toInt());
-    m_threshold->setValue(PageShared::settingsValue("mattebox/sam/threshold", 0.0).toDouble());
+    m_threshold->setValue(qRound(PageShared::settingsValue("mattebox/sam/threshold", 0.0).toDouble() * 100));
     m_fillHole->setChecked(PageShared::settingsValue("mattebox/sam/fill_hole", true).toBool());
     m_nonOverlap->setChecked(PageShared::settingsValue("mattebox/sam/non_overlap", true).toBool());
     m_directionCombo->setCurrentIndex(
@@ -260,7 +264,7 @@ void SelectPage::saveParams() {
     PageShared::setSettingsValue("mattebox/sam/frame_idx", m_frameSpin->value());
     PageShared::setSettingsValue("mattebox/sam/point_x", m_pointX->value());
     PageShared::setSettingsValue("mattebox/sam/point_y", m_pointY->value());
-    PageShared::setSettingsValue("mattebox/sam/threshold", m_threshold->value());
+    PageShared::setSettingsValue("mattebox/sam/threshold", m_threshold->value() / 100.0);
     PageShared::setSettingsValue("mattebox/sam/fill_hole", m_fillHole->isChecked());
     PageShared::setSettingsValue("mattebox/sam/non_overlap", m_nonOverlap->isChecked());
     PageShared::setSettingsValue("mattebox/sam/direction", m_directionCombo->currentIndex());
@@ -491,7 +495,7 @@ void SelectPage::onTrackClicked() {
     params[QStringLiteral("video_width")] = m_project->width;
     params[QStringLiteral("video_height")] = m_project->height;
     params[QStringLiteral("model")] = m_modelCombo->currentData().toString();
-    params[QStringLiteral("threshold")] = m_threshold->value();
+    params[QStringLiteral("threshold")] = m_threshold->value() / 100.0;
     params[QStringLiteral("fill_hole")] = m_fillHole->isChecked();
     params[QStringLiteral("out_dir")] =
         QDir(m_project->outDir).filePath(QStringLiteral("masks"));
@@ -542,7 +546,7 @@ void SelectPage::onResetClicked() {
     m_boxY1->setValue(0);
     m_boxX2->setValue(0);
     m_boxY2->setValue(0);
-    m_threshold->setValue(0.0);
+    m_threshold->setValue(0);  // ×100：0 表示 0.0
     m_fillHole->setChecked(true);
     m_nonOverlap->setChecked(true);
     m_directionCombo->setCurrentIndex(0);

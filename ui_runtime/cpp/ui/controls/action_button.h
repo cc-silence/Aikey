@@ -10,7 +10,11 @@ class QHBoxLayout;
 
 class ActionButton final : public QAbstractButton {
 public:
-  enum class Appearance { Plain, Primary, Outline, Danger, BorderOnly, OutlineOnly };
+  enum class Appearance { Plain, Primary, Outline, Danger, BorderOnly, OutlineOnly,
+                          // 第 4 轮：Success = 绿色实心按钮（Theme::successColor），
+                          // 只给 MatteBox 的“开始抠像 / 继续”主按钮用（CC 定好的绿色，
+                          // 模板原来没有绿）。页面不自己写 QSS。
+                          Success };
   enum class Density { Standard, Compact, TitleBar, Caption, Segment, Breadcrumb };
   // Zero design width uses content metrics and shared padding only.
   ActionButton(QAction *action, QString icon, int width,
