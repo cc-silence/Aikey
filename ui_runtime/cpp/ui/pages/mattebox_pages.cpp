@@ -32,10 +32,41 @@
 #include <QShortcut>
 #include <QSlider>
 #include <QSpinBox>
+#include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include <functional>
+#include <memory>
+
 namespace {
+
+// 桥一次只等一个请求：正忙时 sendRequest 返回 -1（界面会弹提示）。
+// 页面刚打开就问模型列表时，容易撞上主窗口启动时的 listModules，
+// 直接放弃的话下拉一直是空的。500ms 后重试，最多 10 次（5 秒）；
+// 再不行就不重试了——切页回来会重建页面、重新问一次。
+// trySend 返回请求 id：-1 表示桥忙要重试，0 表示现在别发也别重试，
+// 正数表示发出去了。weak_ptr 打破 lambda 的自引用，别留循环引用。
+void sendWithRetry(QWidget *owner, const std::function<int()> &trySend) {
+    if (trySend() != -1) {
+        return;
+    }
+    auto attempts = std::make_shared<int>(1);
+    auto retry = std::make_shared<std::function<void()>>();
+    std::weak_ptr<std::function<void()>> weak = retry;
+    *retry = [owner, trySend, attempts, weak] {
+        if (*attempts >= 10) {
+            return;
+        }
+        ++(*attempts);
+        if (trySend() == -1) {
+            if (auto fn = weak.lock()) {
+                QTimer::singleShot(500, owner, *fn);
+            }
+        }
+    };
+    QTimer::singleShot(500, owner, *retry);
+}
 
 // 模板规矩：按钮是 QAction 驱动的 ActionButton。按钮的启用/禁用改 QAction。
 ActionButton *makeButton(QAction **actionOut, const QString &text,
@@ -220,7 +251,17 @@ void ImportPage::dragEnterEvent(QDragEnterEvent *event) {
 void ImportPage::dropEvent(QDropEvent *event) {
     const QList<QUrl> urls = event->mimeData()->urls();
     if (!urls.isEmpty()) {
-        importVideo(urls.first().toLocalFile());
+        // B23：以前拖什么都接，拖个音频/图片进来也要等桥走完
+        // ffprobe 才报错。文件对话框有扩展过滤，拖放也要有。
+        const QString path = urls.first().toLocalFile();
+        const QString suffix = QFileInfo(path).suffix().toLower();
+        static const QStringList kVideoSuffixes = {QStringLiteral("mp4"),
+            QStringLiteral("mov"), QStringLiteral("avi"), QStringLiteral("mkv")};
+        if (!kVideoSuffixes.contains(suffix)) {
+            m_statusLabel->setText(tr("拖进来的不是视频：只支持 MP4 / MOV / AVI / MKV"));
+            return;
+        }
+        importVideo(path);
     }
 }
 
@@ -247,7 +288,11 @@ void ImportPage::importVideo(const QString &path) {
     static const char *kProxy[] = {"none", "half", "quarter"};
     params[QStringLiteral("proxy")] =
         QString::fromLatin1(kProxy[qBound(0, m_proxyCombo->currentIndex(), 2)]);
-    m_pendingRequest = m_bridge->sendRequest(QStringLiteral("importVideo"), params);
+    // B3：以前没传 timeout，默认 30 秒；解帧超过 30 秒的长片/4K
+    // 界面就报“导入失败”，桥还在后台解，重导一次等于解两遍。
+    // 桥的解帧超时是 3600 秒，这里跟它对齐。
+    m_pendingRequest = m_bridge->sendRequest(QStringLiteral("importVideo"), params,
+                                             3600000);
     if (m_pendingRequest != -1) {
         setBusy(true);
     }
@@ -268,6 +313,21 @@ void ImportPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
         m_infoView->setMarkdownText(bridgeErrorText(payload));
         m_statusLabel->setText(tr("导入失败"));
         return;
+    }
+    // B2：换视频后旧工程状态要清干净——以前只更新视频信息，
+    // mask/前景/alpha 还是上一个片子的，抠像页直接点“开始抠像”
+    // 会拿 A 的 mask 抠 B 的片，导出页会把 A 的序列再导一遍；
+    // 打点存在全局 settings 里，也会留在新片子上。
+    m_project->maskPath.clear();
+    m_project->fgPattern.clear();
+    m_project->alphaPattern.clear();
+    m_project->lastAlphaPath.clear();
+    m_project->undoAlphaPath.clear();
+    {
+        auto settings = RuntimePaths::settings();
+        settings.remove(QStringLiteral("mattebox/sam/fg_points"));
+        settings.remove(QStringLiteral("mattebox/sam/bg_points"));
+        settings.sync();
     }
     m_project->videoPath = payload.value(QStringLiteral("path")).toString();
     m_project->width = payload.value(QStringLiteral("width")).toInt();
@@ -336,10 +396,17 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_boxX2->setRange(0, 100000);
     m_boxY2 = new QSpinBox(this);
     m_boxY2->setRange(0, 100000);
+    // 打点帧：跟丢了在丢的那帧补点（B18）。以前 frame_idx 写死 0，
+    // 所有点都打在第 0 帧，文档却写“在丢的那帧补一个点”，做不到。
+    m_frameSpin = new QSpinBox(this);
+    m_frameSpin->setRange(0, 1000000);
+    m_frameSpin->setToolTip(tr("打点帧：第几帧有问题就在第几帧补点。改了它预览会切到那帧。"));
     m_threshold = new QDoubleSpinBox(this);
-    m_threshold->setRange(0.0, 1.0);
+    // 桥允许 -10 到 10（SAM2 logits 的范围）；以前界面只给 0-1，
+    // 想调负阈值调不了。范围跟桥对齐。
+    m_threshold->setRange(-10.0, 10.0);
     m_threshold->setSingleStep(0.05);
-    m_threshold->setToolTip(tr("mask 阈值（threshold）：SAM2 logits 大于它才算前景。默认 0.0；mask 太胖调高。范围 0-1。"));
+    m_threshold->setToolTip(tr("mask 阈值（threshold）：SAM2 logits 大于它才算前景。默认 0.0；mask 太胖调高。范围 -10 到 10。"));
     m_fillHole = new QCheckBox(tr("填洞（fill_hole）"), this);
     m_fillHole->setToolTip(tr("填洞：mask 里的小洞自动填上。默认开。"));
     m_nonOverlap = new QCheckBox(tr("多目标不重叠（non_overlap_masks）"), this);
@@ -364,6 +431,8 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     layout->addWidget(m_preview, 1);
     layout->addLayout(labeledRow(tr("模型"), m_modelCombo,
                                  tr("模型：SAM2 各档。默认 base_plus（平衡，5060 Ti 推荐）。")));
+    layout->addLayout(labeledRow(tr("打点帧"), m_frameSpin,
+                                 tr("打点帧：第几帧有问题就在第几帧补点。改了它预览会切到那帧。")));
     layout->addWidget(m_pointsList);
     auto *pointRow = new QHBoxLayout();
     pointRow->addWidget(new QLabel(tr("点坐标")));
@@ -397,6 +466,8 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     layout->addLayout(toolbar);
     layout->addWidget(m_statusLabel);
 
+    connect(m_frameSpin, QOverload<int>::of(&QSpinBox::valueChanged),
+            this, &SelectPage::onFrameChanged);
     connect(m_preview, &PreviewLabel::pointClicked, this,
             &SelectPage::onPointClicked);
     connect(addPointButton, &ActionButton::clicked, this,
@@ -414,6 +485,12 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     loadParams();
     loadPoints();
     // 参数和框坐标改了就存：页面切换会销毁本页，不存就丢了。
+    connect(m_frameSpin, QOverload<int>::of(&QSpinBox::valueChanged),
+            this, &SelectPage::saveParams);
+    connect(m_pointX, QOverload<int>::of(&QSpinBox::valueChanged),
+            this, &SelectPage::saveParams);
+    connect(m_pointY, QOverload<int>::of(&QSpinBox::valueChanged),
+            this, &SelectPage::saveParams);
     connect(m_threshold, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
             this, &SelectPage::saveParams);
     connect(m_fillHole, &QCheckBox::toggled, this, &SelectPage::saveParams);
@@ -438,11 +515,15 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
 }
 
 void SelectPage::loadParams() {
+    m_frameSpin->setValue(settingsValue("mattebox/sam/frame_idx", 0).toInt());
     m_threshold->setValue(settingsValue("mattebox/sam/threshold", 0.0).toDouble());
     m_fillHole->setChecked(settingsValue("mattebox/sam/fill_hole", true).toBool());
     m_nonOverlap->setChecked(settingsValue("mattebox/sam/non_overlap", true).toBool());
     m_directionCombo->setCurrentIndex(
         settingsValue("mattebox/sam/direction", 0).toInt());
+    // B22：点坐标输入框以前从不保存，切页回来就丢了。
+    m_pointX->setValue(settingsValue("mattebox/sam/point_x", 0).toInt());
+    m_pointY->setValue(settingsValue("mattebox/sam/point_y", 0).toInt());
     m_boxX1->setValue(settingsValue("mattebox/sam/box_x1", 0).toInt());
     m_boxY1->setValue(settingsValue("mattebox/sam/box_y1", 0).toInt());
     m_boxX2->setValue(settingsValue("mattebox/sam/box_x2", 0).toInt());
@@ -450,6 +531,9 @@ void SelectPage::loadParams() {
 }
 
 void SelectPage::saveParams() {
+    setSettingsValue("mattebox/sam/frame_idx", m_frameSpin->value());
+    setSettingsValue("mattebox/sam/point_x", m_pointX->value());
+    setSettingsValue("mattebox/sam/point_y", m_pointY->value());
     setSettingsValue("mattebox/sam/threshold", m_threshold->value());
     setSettingsValue("mattebox/sam/fill_hole", m_fillHole->isChecked());
     setSettingsValue("mattebox/sam/non_overlap", m_nonOverlap->isChecked());
@@ -507,8 +591,30 @@ void SelectPage::refreshModels() {
     if (m_pendingRequest != -1) {
         return;
     }
-    m_pendingAction = QStringLiteral("loadModels");
-    m_pendingRequest = m_bridge->sendRequest(QStringLiteral("getModelStatus"), {});
+    sendWithRetry(this, [this] {
+        if (m_pendingRequest != -1 || !m_bridge->isRunning()) {
+            return 0;  // 有别的请求在跑，或桥没起来：别发也别重试
+        }
+        m_pendingAction = QStringLiteral("loadModels");
+        m_pendingRequest = m_bridge->sendRequest(QStringLiteral("getModelStatus"), {});
+        return m_pendingRequest;
+    });
+}
+
+void SelectPage::onFrameChanged(int frame) {
+    // 打点帧变了，预览切到那帧（帧文件夹里 frame_%04d.png）。
+    // 以前没有帧选择器，所有点都只能打在第 0 帧。
+    if (m_project->frameDir.isEmpty()) {
+        return;
+    }
+    const QString path = QDir(m_project->frameDir)
+                             .filePath(QStringLiteral("frame_%04d.png").arg(frame));
+    const QPixmap pix(path);
+    if (!pix.isNull()) {
+        m_preview->setPreviewPixmap(pix.scaled(960, 540, Qt::KeepAspectRatio,
+                                               Qt::SmoothTransformation));
+        m_preview->setImageSize(QSize(m_project->width, m_project->height));
+    }
 }
 
 void SelectPage::onPointClicked(const QPoint &pos, bool foreground) {
@@ -559,8 +665,11 @@ void SelectPage::onTrackClicked() {
         return;
     }
     params[QStringLiteral("frame_dir")] = m_project->frameDir;
-    params[QStringLiteral("frame_idx")] = 0;
+    params[QStringLiteral("frame_idx")] = m_frameSpin->value();
     params[QStringLiteral("obj_id")] = 1;
+    // B6：桥要拿原片尺寸把代理 mask 放大回来，没这两个数就没法放大。
+    params[QStringLiteral("video_width")] = m_project->width;
+    params[QStringLiteral("video_height")] = m_project->height;
     params[QStringLiteral("model")] = m_modelCombo->currentData().toString();
     params[QStringLiteral("threshold")] = m_threshold->value();
     params[QStringLiteral("fill_hole")] = m_fillHole->isChecked();
@@ -603,11 +712,24 @@ void SelectPage::onTrackClicked() {
 }
 
 void SelectPage::onResetClicked() {
+    // B22：以前只重置阈值/填洞/不重叠/方向，模型下拉和框坐标都不动，
+    // 却提示“已重置为默认值”，是假话。
     onClearPointsClicked();
+    m_frameSpin->setValue(0);
+    m_pointX->setValue(0);
+    m_pointY->setValue(0);
+    m_boxX1->setValue(0);
+    m_boxY1->setValue(0);
+    m_boxX2->setValue(0);
+    m_boxY2->setValue(0);
     m_threshold->setValue(0.0);
     m_fillHole->setChecked(true);
     m_nonOverlap->setChecked(true);
     m_directionCombo->setCurrentIndex(0);
+    const int idx = m_modelCombo->findData(QStringLiteral("sam2.1_hiera_base_plus"));
+    if (idx >= 0) {
+        m_modelCombo->setCurrentIndex(idx);
+    }
     saveParams();
     m_statusLabel->setText(tr("已重置为默认值"));
 }
@@ -631,6 +753,11 @@ void SelectPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
             for (const QJsonValue &v : models) {
                 const QJsonObject m = v.toObject();
                 if (m.value(QStringLiteral("module")).toString() != QStringLiteral("sam2")) {
+                    continue;
+                }
+                // B19：EfficientTAM / SAM3 在 Phase 1 的 SAM2 runner 里
+                // 跑不了，别放进下拉让用户下完才报错。
+                if (!m.value(QStringLiteral("supported")).toBool(true)) {
                     continue;
                 }
                 const QString label = QStringLiteral("%1（%2）%3")

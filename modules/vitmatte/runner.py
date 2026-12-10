@@ -161,7 +161,12 @@ def _load_model(model_path):
     except Exception as e:  # noqa: BLE001 - 权重损坏也要说人话
         fail("读不懂这个权重文件：%s\n%s\n可能下坏了，删掉重下一次。"
              % (model_path, e))
-    missing, unexpected = model.load_state_dict(state, strict=False)
+    try:
+        missing, unexpected = model.load_state_dict(state, strict=False)
+    except Exception as e:  # noqa: BLE001 - 权重结构不对也要说人话，别抛堆栈
+        fail("权重文件装不进模型结构：%s\n%s\n"
+             "可能是下了个别的模型的权重（比如 S 的权重配了 B 的结构），"
+             "删掉重下一次。" % (model_path, e))
     if missing:
         fail("权重文件和模型结构对不上，缺了这些层：%s\n"
              "可能下错了版本，删掉重下一次。" % (missing[:5],))
@@ -194,9 +199,13 @@ def _morph_alpha(alpha, amount):
     except ImportError:
         pass
     from PIL import Image, ImageFilter
+    from trimap import _pillow_morph_filter
     img = Image.fromarray(u8)
-    filt = ImageFilter.MaxFilter(k) if amount > 0 else ImageFilter.MinFilter(k)
-    return np.asarray(img.filter(filt)).astype(np.float32) / 255.0
+    # 大核拆成多次 7 滤波近似：老版本 Pillow 的 Min/MaxFilter 只支持小核，
+    # 直接传几十上百的核会报错；也不能拿同一个大核滤波器多滤几遍，
+    # 那会把收缩/扩张做过头（见 bridge/trimap.py 的说明）。
+    return np.asarray(_pillow_morph_filter(img, k, erode=(amount < 0))
+                      ).astype(np.float32) / 255.0
 
 
 def _blur_alpha(alpha, radius):

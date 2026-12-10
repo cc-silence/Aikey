@@ -41,6 +41,12 @@ def main():
         fail("没有帧文件夹：先在导入页把视频解成帧（frame_dir），再来跟踪。")
     if not out_dir:
         fail("没给 mask 输出目录（out_dir）。")
+    # 输出目录现在就建好、建不出来现在就报：别等模型加载完、跟踪跑完
+    # 才发现写不出去。
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError as e:
+        fail("建不出 mask 输出目录：%s\n%s" % (out_dir, e))
     # 提示校验放加载模型之前：以前是先加载 torch、建好 predictor 才发现
     # 没给点/框，白白等几十秒。现在先拦下来。
     points = payload.get("points") or None
@@ -81,8 +87,11 @@ def main():
 
     config = payload.get("config") or ""
     if not config:
-        size = "s" if "tiny" in name else "l" if "large" in name else \
-            "b+" if "base_plus" in name else "s"
+        # SAM2.1 四档配置名：tiny→t、small→s、base_plus→b+、large→l。
+        # 以前 tiny 也猜成 "s"，拿 small 的配置去建 tiny 的权重，
+        # build_sam2_video_predictor 里才炸。
+        size = "t" if "tiny" in name else "s" if "small" in name else \
+            "l" if "large" in name else "b+" if "base_plus" in name else "s"
         config = "configs/sam2.1/sam2.1_hiera_%s.yaml" % size
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print("设备：%s，模型：%s" % (device, model_path), file=sys.stderr)
@@ -101,9 +110,15 @@ def main():
             frame_idx=frame_idx,
             obj_id=obj_id,
             **kwargs)
-        os.makedirs(out_dir, exist_ok=True)
         masks = []
+        import glob as _glob
+        total_frames = len(_glob.glob(os.path.join(frame_dir, "*.png"))) \
+            or len(_glob.glob(os.path.join(frame_dir, "*.jpg"))) or 0
         for f_idx, obj_ids, mask_logits in predictor.propagate_in_video(state):
+            # 进度走 stderr 的 PROGRESS 行，桥实时转成 taskProgress 事件：
+            # stdout 只留最后一行 JSON，别混进度进去。
+            print("PROGRESS %d %d sam2" % (f_idx + 1, total_frames or f_idx + 1),
+                  file=sys.stderr, flush=True)
             mask = (mask_logits[0] > threshold).cpu().numpy().squeeze()
             if payload.get("fill_hole", True):
                 mask_u8 = (mask.astype(np.uint8)) * 255

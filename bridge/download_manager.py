@@ -47,10 +47,15 @@ class DownloadTask:
         self._stop = threading.Event()
         self._pause = threading.Event()
         self._thread = None
+        self._gen = 0  # B12：取消时 +1，写循环认到代数变了就停——
+        # 旧线程可能还卡在 resp.read()（socket 超时 60 秒），
+        # 立刻重下会起新线程写同一个 .part，两个线程交错写坏文件。
+        self.sha256_verified = False  # 下完且有 SHA256 对上才 True
 
     def start(self):
         self._stop.clear()
         self._pause.clear()
+        self._gen += 1
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name="download-" + self.model["id"])
         self._thread.start()
@@ -69,6 +74,7 @@ class DownloadTask:
 
     def cancel(self):
         self._stop.set()
+        self._gen += 1  # B12：让还卡在 read() 里的旧线程醒来就停，别继续写
         self.status = "cancelled"
 
     def _report(self):
@@ -77,6 +83,7 @@ class DownloadTask:
 
     def _download_from(self, url):
         """从一个 URL 下载（带断点续传），返回 True 表示下完了。"""
+        gen = self._gen  # B12：这趟下载的代数；中途被取消就停写
         resume_from = 0
         if os.path.exists(self.part):
             resume_from = os.path.getsize(self.part)
@@ -112,11 +119,13 @@ class DownloadTask:
             self.downloaded = resume_from
             last_time = time.time()
             last_bytes = resume_from
+            last_report = 0.0
             with open(self.part, mode) as f:
-                while not self._stop.is_set():
-                    while self._pause.is_set() and not self._stop.is_set():
+                while not self._stop.is_set() and self._gen == gen:
+                    while self._pause.is_set() and not self._stop.is_set() \
+                            and self._gen == gen:
                         time.sleep(0.2)
-                    if self._stop.is_set():
+                    if self._stop.is_set() or self._gen != gen:
                         break
                     chunk = resp.read(CHUNK)
                     if not chunk:
@@ -127,8 +136,14 @@ class DownloadTask:
                     if now - last_time >= 0.5:
                         self.speed_bps = (self.downloaded - last_bytes) / (now - last_time)
                         last_time, last_bytes = now, self.downloaded
-                    self._report()
-        return not self._stop.is_set()
+                    # B13：以前每写 256KB 就上报一次，3.45GB 的 SAM3
+                    # 要发约 13800 个 NDJSON 事件，UI 被刷爆。
+                    # 现在最多 0.5 秒上报一次（速度本身就是按 0.5 秒算的）。
+                    if now - last_report >= 0.5:
+                        last_report = now
+                        self._report()
+            self._report()  # 结束时补报一次，别让进度停在 99%
+        return not self._stop.is_set() and self._gen == gen
 
     def _verify(self):
         sha = self.model.get("sha256")
@@ -172,7 +187,12 @@ class DownloadTask:
                     if expected:
                         got = os.path.getsize(self.part) if os.path.exists(self.part) else 0
                         want = expected * 1024 * 1024
-                        if abs(got - want) > max(5 * 1024 * 1024, want * 0.10):
+                        # B11：以前容差 max(5MB, 10%) 太松——SAM3 下到
+                        # 3.1GB（短了 345MB）照样算“下完”，截断文件还
+                        # 会被 os.replace 成正式权重。收紧到 max(1MB, 2%)：
+                        # 目录里的 size_mb 是四舍五入的 MB 数，真实文件
+                        # 差几百 KB 正常，差 2% 以上一定是下错/下断了。
+                        if abs(got - want) > max(1 * 1024 * 1024, want * 0.02):
                             last_error = (
                                 "下载的大小和目录里写的不一样：下了 %.1f MB，"
                                 "目录里写的是 %.1f MB，可能下错了文件，"
@@ -182,6 +202,10 @@ class DownloadTask:
                             self.downloaded = 0
                             continue
                     if self._verify():
+                        # B11：没 SHA 的模型不要谎称“已校验”——
+                        # sha256_verified 只在真的对上 SHA 时才 True，
+                        # 界面和状态里要写明“大小对上了，SHA 没法验”。
+                        self.sha256_verified = bool(self.model.get("sha256"))
                         os.replace(self.part, self.dest)
                         self.status = "done"
                         self._report()
@@ -224,10 +248,23 @@ class DownloadManager:
         不会一下子起几十个线程抢带宽、抢磁盘。"""
         with self._lock:
             task = self._tasks.get(model["id"])
+            if task is not None and task.status == "done" \
+                    and os.path.isfile(task.dest):
+                # B9：已经下完了就别重下——以前 done 状态会新建任务
+                # 完整重下 141MB（SAM3 是 3.45GB）。
+                return task
             if task is not None and task.status in ("downloading", "queued"):
                 return task
             if task is not None and task.status == "paused":
-                task.resume()
+                if task._thread is not None and task._thread.is_alive():
+                    task.resume()
+                    return task
+                # 线程已经没了（排队时被暂停，还没起过线程；或者线程
+                # 在暂停中跑完了）：只清标志位没用，没有线程在等它，
+                # 必须重新排队/启动，否则永远卡在 downloading。
+                task._pause.clear()
+                task._stop.clear()
+                self._maybe_start(task)
                 return task
             dest_dir = os.path.join(self.models_dir, model["module"])
             os.makedirs(dest_dir, exist_ok=True)
@@ -271,6 +308,14 @@ class DownloadManager:
     def pause(self, model_id):
         task = self._tasks.get(model_id)
         if task:
+            # 还在排队、线程还没起：先从队列里拿掉再暂停。
+            # 以前只改状态不拿出队列，_task_finished 弹出它时见状态不是
+            # queued 就直接丢掉——它既没进过下载、也不在队列里；
+            # 再点继续时 resume() 只清标志位、没有线程在等它，
+            # 状态永远卡在 downloading，还白占一个并行名额。
+            with self._lock:
+                if task.status == "queued" and task.model["id"] in self._queue:
+                    self._queue.remove(task.model["id"])
             task.pause()
         return task
 
@@ -294,7 +339,8 @@ class DownloadManager:
             "total": task.total,
             "speed_bps": task.speed_bps,
             "error": task.error,
-            "sha256_verified": bool(task.model.get("sha256")),
+            "sha256_verified": bool(task.sha256_verified),
+            "sha256_available": bool(task.model.get("sha256")),
         }
 
     def all_status(self):

@@ -66,6 +66,7 @@ void MatteboxBridgeClient::stop() {
     m_stopping = true;
     m_timeoutTimer.stop();
     failPending(QStringLiteral("正在退出"));
+    m_timedOutId = -1;  // 桥都要停了，没有“还在跑的旧任务”了
     // 先关 stdin，让桥自己收尾退出；等 2 秒，超时 terminate，再超时 kill。
     m_process->closeWriteChannel();
     if (!m_process->waitForFinished(2000)) {
@@ -85,6 +86,14 @@ bool MatteboxBridgeClient::isRunning() const {
 int MatteboxBridgeClient::sendRequest(const QString &method,
                                       const QJsonObject &params, int timeoutMs) {
     if (!isRunning() && !start()) {
+        return -1;
+    }
+    if (m_timedOutId != -1) {
+        // B15：上一个请求超时了，但桥还在跑它——现在重发等于排队再跑
+        // 一遍（跟踪/抠像最长 60 分钟），第一遍的结果还会被丢弃。
+        // 等旧任务的回包到了（handleLine 里清掉 m_timedOutId）再发。
+        emit bridgeError(QStringLiteral("上一个任务超时了，但桥还在跑它，"
+                                        "等它跑完再点，别现在重发。"));
         return -1;
     }
     if (m_pendingId != -1) {
@@ -142,6 +151,14 @@ void MatteboxBridgeClient::handleLine(const QByteArray &line) {
         return;
     }
     const int id = obj.value(QStringLiteral("id")).toInt(-1);
+    if (id == m_timedOutId) {
+        // B15：超时那个旧任务终于跑完了——放行重发，并告诉用户一声，
+        // 它跑完的结果已经被丢了（界面当时已经算它失败了），要重跑。
+        m_timedOutId = -1;
+        emit bridgeError(QStringLiteral("上一个超时的任务在桥里跑完了，"
+                                        "结果已丢弃，现在可以重新点了。"));
+        return;
+    }
     if (id != m_pendingId) {
         return;  // 不是当前等的那条回包，忽略。
     }
@@ -170,6 +187,8 @@ void MatteboxBridgeClient::onRequestTimeout() {
     // 超时只算这一次请求失败，不杀桥进程。
     // 以前报错里写死“30 秒”，但跟踪/抠像的超时是 10 分钟/60 分钟，
     // 写错秒数会误导用户。按这次实际的 timeoutMs 写。
+    // B15：记下这个超时的 id——桥还在跑它，见头文件 m_timedOutId 的说明。
+    m_timedOutId = m_pendingId;
     failPending(QStringLiteral("这次请求 %1 秒没回，算失败了（桥还在跑）。")
                     .arg(m_pendingTimeoutMs / 1000));
 }

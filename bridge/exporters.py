@@ -91,16 +91,33 @@ def write_png_sequence(fg_files, alpha_files, out_dir, prefix, start=0,
         raise ValueError("which 只能是 both / fg / alpha，收到的是：%s" % which)
     os.makedirs(out_dir, exist_ok=True)
     written = []
-    for i, (fg_path, al_path) in enumerate(zip(fg_files, alpha_files)):
-        fg, al = _load_pair(fg_path, al_path)
+    # B20：只导一边时别读另一边——以前每帧都 _load_pair 两边都读，
+    # alpha 损坏/尺寸不对也会让“只导前景”失败。
+    # zip 以短的为准：两路帧数在桥里已校验过（both 时），单导时只用
+    # 自己那路的长度。
+    pairs = (zip(fg_files, alpha_files) if which == "both"
+             else [(p, None) for p in fg_files] if which == "fg"
+             else [(None, p) for p in alpha_files])
+    for i, (fg_path, al_path) in enumerate(pairs):
+        from PIL import Image as _Image
+        import numpy as _np
         idx = start + i
         fg_out = al_out = None
-        if which in ("both", "fg"):
+        if which == "both":
+            # 两路都导才校验尺寸一致（单导时不读另一边，见上）。
+            fg, al = _load_pair(fg_path, al_path)
             fg_out = os.path.join(out_dir, "%s_fg_%04d.png" % (prefix, idx))
-            Image.fromarray(fg).save(fg_out)
-        if which in ("both", "alpha"):
+            _Image.fromarray(fg).save(fg_out)
             al_out = os.path.join(out_dir, "%s_alpha_%04d.png" % (prefix, idx))
-            Image.fromarray(al).save(al_out)
+            _Image.fromarray(al).save(al_out)
+        elif which == "fg":
+            fg = _np.asarray(_Image.open(fg_path).convert("RGB"))
+            fg_out = os.path.join(out_dir, "%s_fg_%04d.png" % (prefix, idx))
+            _Image.fromarray(fg).save(fg_out)
+        else:  # alpha
+            al = _np.asarray(_Image.open(al_path).convert("L"))
+            al_out = os.path.join(out_dir, "%s_alpha_%04d.png" % (prefix, idx))
+            _Image.fromarray(al).save(al_out)
         written.append((fg_out, al_out))
     return written
 

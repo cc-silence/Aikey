@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QLabel>
 #include <QPixmap>
@@ -52,6 +53,10 @@ struct MatteBoxProject {
     QString alphaPattern;   // alpha 序列，如 results/alpha_%04d.png
     QString outDir;         // 导出目录
     QString prefix = QStringLiteral("clip");
+    QString lastAlphaPath;  // 精修页：最近一次精修出的 alpha
+    QString undoAlphaPath;  // 精修页：精修前备份的旧 alpha（.bak），撤销用。
+                            // 放这里而不是 RefinePage 的成员里：切页会销毁
+                            // 页面，成员就丢了，备份文件还在磁盘上却没人认。
     double fps = 25.0;
     int width = 0;
     int height = 0;
@@ -133,6 +138,7 @@ private slots:
     void onClearPointsClicked();
     void onTrackClicked();
     void onResetClicked();
+    void onFrameChanged(int frame);
     void onBridgeRequestFinished(int id, bool ok, const QJsonObject &payload);
 
 private:
@@ -147,6 +153,7 @@ private:
     PreviewLabel *m_preview = nullptr;
     QComboBox *m_modelCombo = nullptr;
     QListWidget *m_pointsList = nullptr;
+    QSpinBox *m_frameSpin = nullptr;  // 打点帧：跟丢了在丢的那帧补点
     QSpinBox *m_pointX = nullptr;
     QSpinBox *m_pointY = nullptr;
     QSpinBox *m_boxX1 = nullptr;
@@ -178,15 +185,20 @@ private slots:
     void onPresetChanged(int index);
     void onMatteClicked();
     void onBridgeRequestFinished(int id, bool ok, const QJsonObject &payload);
+    void onBridgeEvent(const QString &name, const QJsonObject &data);
 
 private:
     void setBusy(bool busy);
     void loadParams();
     void saveParams();
     void refreshModels();
+    void loadPresets();
+    void applyPreset(const QJsonObject &preset);
     MatteboxBridgeClient *m_bridge = nullptr;
     MatteBoxProjectPtr m_project;
     QComboBox *m_presetCombo = nullptr;
+    QJsonArray m_presets;  // B7：从桥的 getDefaults 读来的预设，别在界面
+                           // 里另写一份硬编码，否则两边迟早漂移。
     QComboBox *m_modelCombo = nullptr;
     QSpinBox *m_warmup = nullptr;
     QSpinBox *m_erode = nullptr;
@@ -219,6 +231,7 @@ private slots:
     void onRefineClicked();
     void onUndoClicked();
     void onResetClicked();
+    void onApplyRefinedClicked();
     void onBridgeRequestFinished(int id, bool ok, const QJsonObject &payload);
 
 private:
@@ -241,9 +254,8 @@ private:
     ActionButton *m_refineButton = nullptr;
     ActionButton *m_undoButton = nullptr;
     ActionButton *m_resetButton = nullptr;
+    ActionButton *m_applyButton = nullptr;  // B1：把精修结果应用到导出
     QLabel *m_statusLabel = nullptr;
-    QString m_lastAlphaPath;
-    QString m_undoAlphaPath;
     int m_pendingRequest = -1;
     QString m_pendingAction;
 };

@@ -71,6 +71,11 @@ private:
     QProcess *m_process = nullptr;
     int m_nextId = 1;
     int m_pendingId = -1;
+    // B15：超时后桥还在跑旧任务（桥是单线程顺序处理，重发的请求排在
+    // stdin 里，等第一遍跑完再跑第二遍，第一遍结果还被丢弃）。
+    // 超时后先把这个 id 记下来：旧任务的回包到了才放行重发，
+    // 在此之前 sendRequest 直接拒掉并讲清楚，别让用户白跑一遍 60 分钟。
+    int m_timedOutId = -1;
     int m_pendingTimeoutMs = 30000;  // 当前等的那次请求的超时（报错里要写对秒数）
     QTimer m_timeoutTimer;
     QByteArray m_stdoutBuffer;

@@ -11,7 +11,7 @@ sam:
 
 matanyone2:
   model: "matanyone2"
-  max_size: 1080        # 1080p 用 1024，4K 代理用 1280，-1 不限
+  max_size: 1080        # 1080p 用 1080，4K 代理用 1280，-1 不限
   warmup: 10            # 预热帧数
   erode: 10             # 腐蚀
   dilate: 10            # 膨胀

@@ -56,10 +56,14 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
     // 下载进度条按模型 id 存一份，桥事件来了更新对应的那条。
     // shared_ptr：窗口关了、连接断了就一起释放，不留泄漏。
     auto bars = std::make_shared<QMap<QString, QProgressBar *>>();
+    // B9：状态 label 也按 id 存一份——下载完成要把“未安装”改成
+    // “已安装”，以前只推 bar 到 100%，状态永远停在“未安装”。
+    auto states = std::make_shared<QMap<QString, QLabel *>>();
+    auto installedMap = std::make_shared<QMap<QString, bool>>();
     auto reqId = std::make_shared<int>(-1);
     auto downloadReqId = std::make_shared<int>(-1);
     QObject::connect(bridge, &MatteboxBridgeClient::bridgeEvent, list,
-                     [bars, status](const QString &name, const QJsonObject &data) {
+                     [bars, states, installedMap, status](const QString &name, const QJsonObject &data) {
                          if (name != QStringLiteral("downloadProgress")) {
                              return;
                          }
@@ -71,11 +75,28 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                              status->setText(QStringLiteral("下载失败：%1")
                                                  .arg(data.value(QStringLiteral("error")).toString()));
                          }
+                         // B9：下载完成要刷新行状态——以前只推 bar 到 100%，
+                         // 状态 label 永远停在“未安装”，用户再点一次就
+                         // 完整重下 141MB（SAM3 是 3.45GB）。
+                         if (data.value(QStringLiteral("status")).toString() ==
+                             QStringLiteral("done")) {
+                             installedMap->insert(id, true);
+                             if (QLabel *stateLabel = states->value(id, nullptr)) {
+                                 stateLabel->setText(QStringLiteral("已安装"));
+                             }
+                             status->setText(QStringLiteral("下载完成：%1").arg(id));
+                         }
                          QProgressBar *bar = bars->value(id, nullptr);
                          if (bar) {
                              const double total = data.value(QStringLiteral("total")).toDouble();
                              const double downloaded = data.value(QStringLiteral("downloaded")).toDouble();
                              if (total > 0) {
+                                 // 总大小刚知道时（比如 Content-Length 到了）要把
+                                 // 区间从 (0,0) 恢复成 (0,100)：不确定进度条
+                                 // 会忽略 setValue，不恢复就永远转圈不显示百分比。
+                                 if (bar->minimum() == 0 && bar->maximum() == 0) {
+                                     bar->setRange(0, 100);
+                                 }
                                  bar->setValue(qBound(0, data.value(QStringLiteral("percent")).toInt(), 100));
                                  bar->setFormat(QStringLiteral("%1%  %2 MB/s")
                                                     .arg(data.value(QStringLiteral("percent")).toDouble(), 0, 'f', 1)
@@ -91,7 +112,7 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                          }
                      });
     QObject::connect(bridge, &MatteboxBridgeClient::requestFinished, list,
-                     [bridge, list, bars, status, reqId, downloadReqId](int id, bool ok, const QJsonObject &payload) {
+                     [bridge, list, bars, states, installedMap, status, reqId, downloadReqId](int id, bool ok, const QJsonObject &payload) {
                          // 下载请求的回包（比如 SAM3 没过门控）：以前没人接，
                          // 点了下载没反应，也不知道为什么。
                          if (id == *downloadReqId && !ok) {
@@ -110,8 +131,10 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                          const QJsonArray models = payload.value(QStringLiteral("models")).toArray();
                          // 先清 bars 再清列表：以前只清列表，bars 里留的是
                          // 已删 QProgressBar 的悬空指针，进度事件一来就
-                         // 解引用，随机崩溃。
+                         // 解引用，随机崩溃。状态 label 也一样要清。
                          bars->clear();
+                         states->clear();
+                         installedMap->clear();
                          list->clear();
                          for (const QJsonValue &v : models) {
                              const QJsonObject m = v.toObject();
@@ -138,6 +161,8 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                                                     : QStringLiteral("未安装，需手动下载"),
                                  rowWidget);
                              rowLayout->addWidget(stateLabel);
+                             states->insert(modelId, stateLabel);
+                             installedMap->insert(modelId, installed);
                              auto *bar = new QProgressBar(rowWidget);
                              bar->setRange(0, 100);
                              bar->setValue(installed ? 100 : 0);
@@ -158,9 +183,14 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
     auto *downloadButton = new ActionButton(
         new QAction(QStringLiteral("下载选中模型"), body), QString(), 0, body);
     downloadButton->setToolTip(QStringLiteral("下载列表里选中的那个模型。"));
-    QObject::connect(downloadButton, &ActionButton::clicked, list, [bridge, list, status, downloadReqId] {
+    QObject::connect(downloadButton, &ActionButton::clicked, list, [bridge, list, status, installedMap, downloadReqId] {
         QListWidgetItem *current = list->currentItem();
         if (!current) {
+            return;
+        }
+        // B9：已经装好了就别重下——以前点了就完整重下一次。
+        if (installedMap->value(current->data(Qt::UserRole).toString(), false)) {
+            status->setText(QStringLiteral("这个模型已经装好了，不用重下。"));
             return;
         }
         // 没有直接下载链接的模型（仓库主页不是文件链接，见模型目录）：
@@ -242,7 +272,15 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge, QWidget *pa
     auto startupReqId = std::make_shared<int>(-1);
     connect(m_bridge, &MatteboxBridgeClient::requestFinished, this,
             [this, startupReqId](int id, bool ok, const QJsonObject &payload) {
-                if (id != *startupReqId || !ok) {
+                if (id != *startupReqId) {
+                    return;
+                }
+                if (!ok) {
+                    // B4：以前 listModules 失败就静默 return，缺模块的页
+                    // 照常能进，到跑的时候才报错。现在明确提示。
+                    AppToast::show(this, tr("读模块列表失败：%1，缺模块的页可能没藏起来。")
+                                       .arg(payload.value(QStringLiteral("message")).toString()),
+                                   AppToast::Level::Error);
                     return;
                 }
                 const QJsonArray modules = payload.value(QStringLiteral("modules")).toArray();

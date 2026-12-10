@@ -17,6 +17,25 @@ from __future__ import annotations
 import numpy as np
 
 
+def _pillow_morph_filter(img, size, erode):
+    """Pillow Min/Max 滤波（size 已是奇数）：核每边收/扩 (size-1)//2 像素。
+    size <= 7 直接一次滤波；大核拆成多次 7 滤波近似（老版本 Pillow
+    的 Min/MaxFilter 只支持小核，直接传大核会报错）。
+    注意：以前这里是“先滤一次大核、再拿同一个大核滤波器多滤几遍”，
+    核 10 的腐蚀实际做了 10px/边而不是 5px/边，trimap 灰带宽了一倍。"""
+    from PIL import ImageFilter
+    if size <= 7:
+        filt = ImageFilter.MinFilter(size) if erode else ImageFilter.MaxFilter(size)
+        return img.filter(filt)
+    filt7 = ImageFilter.MinFilter(7) if erode else ImageFilter.MaxFilter(7)
+    half = size // 2  # 每边要收/扩的像素数
+    passes = -(-half // 3)  # 向上取整：7 核一次收/扩 3px/边
+    out = img
+    for _ in range(passes):
+        out = out.filter(filt7)
+    return out
+
+
 def _morph(mask, kernel, erode):
     """腐蚀/膨胀。优先用 cv2，没有就用 Pillow 的 Min/Max 滤波（C 实现，
     比逐像素循环快得多），再没有才用 numpy 逐像素兜底。"""
@@ -30,18 +49,10 @@ def _morph(mask, kernel, erode):
     except ImportError:
         pass
     try:
-        from PIL import Image, ImageFilter
+        from PIL import Image
         img = Image.fromarray(mask)
         size = kernel if kernel % 2 == 1 else kernel + 1
-        filt = ImageFilter.MinFilter(size) if erode else ImageFilter.MaxFilter(size)
-        out = img.filter(filt)
-        # Min/MaxFilter 一次只做 3/5/7…大小的核：核大于 7 时多做几遍凑近似。
-        # 5 和 7 是 Pillow 支持的常用尺寸；大核用多次 7 近似，误差只影响
-        # trimap 边界几个像素，不影响正确性。
-        while size > 7:
-            out = out.filter(filt)
-            size -= 6
-        return np.asarray(out)
+        return np.asarray(_pillow_morph_filter(img, size, erode))
     except ImportError:
         pass
     # 最后兜底：numpy 逐像素（1080p/4K 上非常慢，只保证不断）。
@@ -72,5 +83,9 @@ def make_trimap(mask, threshold=0.5, core_erode=10, outer_dilate=10):
 
 
 def trimap_band_width(core_erode, outer_dilate):
-    """未知带宽度（像素）：core_erode + outer_dilate，界面提示用。"""
-    return int(core_erode) + int(outer_dilate)
+    """未知带宽度（像素），界面提示用。
+    B17：以前直接返回 core_erode + outer_dilate，夸大近 2 倍——
+    k×k 的腐蚀/膨胀核每边实际只收/扩约 k//2 像素（k=10 时约 5px/边，
+    Pillow 拆分近似实测 6px/边），灰带总宽 ≈ 两边之和的一半。
+    默认 10+10 时实际灰带约 10px，不是 20px。"""
+    return int(core_erode) // 2 + int(outer_dilate) // 2

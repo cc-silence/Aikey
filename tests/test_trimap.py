@@ -23,9 +23,12 @@ class TestTrimap(unittest.TestCase):
         self.assertIn(128, vals, "未知带（灰色）必须存在")
 
     def test_band_width(self):
-        # 核心腐蚀 10 + 外扩 10 = 20 像素
-        self.assertEqual(trimap_band_width(10, 10), 20)
-        self.assertEqual(trimap_band_width(10, 32), 42)
+        # B17：第 9 轮实测：腐蚀/膨胀的核半径是 k//2，不是 k，
+        # 所以未知带宽是 core//2 + outer//2，不是 core + outer。
+        # 10/10 时实测约 10px（Pillow 约 6px/边，cv2 约 5px/边），
+        # 不是以前写的 20px。
+        self.assertEqual(trimap_band_width(10, 10), 10)
+        self.assertEqual(trimap_band_width(10, 32), 21)
 
     def test_wider_dilation_wider_band(self):
         t1 = make_trimap(self._mask(), core_erode=10, outer_dilate=10)

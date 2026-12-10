@@ -10,7 +10,7 @@
   {"ok": true, "fg": [".../fg_0000.png", ...], "alpha": [".../alpha_0000.png", ...]}
 参数含义（官方 CLI 同名参数）：
   warmup 预热帧数（默认 10）、erode 腐蚀（默认 10）、dilate 膨胀（默认 10）、
-  max_size 最大边（短边超过就降采样，-1 不限，1080p 建议 1024，4K 代理 1280）。
+  max_size 处理尺寸（短边超过就降采样，-1 不限，1080p 建议 1080，4K 代理 1280）。
   temporal_smooth 时间平滑：对 alpha 做相邻帧加权平均压闪烁，强度 0-1。
 依赖：matanyone2（pip install -e .，见 MatAnyone2 官方仓库）。
 RVM 不走这个文件：桥在 rvm_ 模型上直接拦下（Phase 2 未接通），
@@ -72,6 +72,9 @@ def main():
         fail("MatAnyone2 没装好：%s\n装法：git clone https://github.com/pq-yang/MatAnyone2，"
              "进目录 pip install -e .，再把 matanyone2 装进 modules/matanyone2/ 的环境里。" % e)
     processor = MatAnyone2.from_pretrained(model_path)
+    # process_video 是黑盒，一帧一帧的进度拿不到：只发开始和结束，
+    # 界面显示“正在抠像…”不定进度，别假装有逐帧进度。
+    print("PROGRESS 0 1 matanyone2", file=sys.stderr, flush=True)
     fg_path, alpha_path = processor.process_video(
         input_path=video,
         mask_path=mask,
@@ -95,32 +98,58 @@ def main():
     # 强度 0 = 不动，1 = 完全取前后帧平均。只动 alpha，不动前景。
     if payload.get("temporal_smooth", True) and smooth_strength > 0:
         _temporal_smooth(alpha, smooth_strength)
+    print("PROGRESS 1 1 matanyone2", file=sys.stderr, flush=True)
     print(json.dumps({"ok": True, "fg": fg, "alpha": alpha,
                       "fg_video": fg_path, "alpha_video": alpha_path},
                      ensure_ascii=False))
 
 
 def _temporal_smooth(alpha_files, strength):
-    """alpha 序列相邻帧加权平均。首尾帧只和邻居平均，中间帧取前后平均。"""
+    """alpha 序列相邻帧加权平均。首尾帧只和邻居平均，中间帧取前后平均。
+    只动 alpha，不动前景。
+    注意：以前是把全片 alpha 一次读进内存再算（10 秒 1080p 就要
+    2GB 以上 float32，4K/长片直接爆内存——跟第 5 轮第 20 条修掉的
+    导出内存问题是同一个毛病）。现在只留前后 3 帧在内存里滑动，
+    算完一帧立刻写回磁盘。"""
     import numpy as np
     from PIL import Image
-    frames = [np.asarray(Image.open(p).convert("L")).astype(np.float32)
-              for p in alpha_files]
-    n = len(frames)
+    n = len(alpha_files)
     if n < 2:
         return
-    out = []
-    for i in range(n):
-        if i == 0:
-            avg = (frames[0] + frames[1]) / 2
-        elif i == n - 1:
-            avg = (frames[-2] + frames[-1]) / 2
-        else:
-            avg = (frames[i - 1] + frames[i + 1]) / 2
-        out.append(((1 - strength) * frames[i] + strength * avg)
-                   .clip(0, 255).astype(np.uint8))
-    for path, arr in zip(alpha_files, out):
-        Image.fromarray(arr).save(path)
+
+    def load(i):
+        return np.asarray(Image.open(alpha_files[i]).convert("L")
+                          ).astype(np.float32)
+
+    def blend(cur, neighbours):
+        avg = sum(neighbours) / len(neighbours)
+        return ((1 - strength) * cur + strength * avg).clip(0, 255).astype(np.uint8)
+
+    # 先写临时文件、最后统一改名：以前是原地覆盖，中途崩了（断电、
+    # 磁盘满）会留下一半平滑一半没平滑的序列，还分不清哪些算过。
+    # 现在算完才换，崩了原文件还在，下次重跑就行。
+    import os
+    tmp_files = [p + ".smooth_tmp" for p in alpha_files]
+    try:
+        prev = load(0)
+        cur = load(1)
+        # 首尾帧：和唯一的邻居取平均——把自己也放进平均里，
+        # (自己+邻居)/2，跟中间帧 (前+后)/2 是一样的算法。
+        Image.fromarray(blend(prev, [prev, cur])).save(tmp_files[0])
+        for i in range(1, n - 1):
+            nxt = load(i + 1)
+            Image.fromarray(blend(cur, [prev, nxt])).save(tmp_files[i])
+            prev, cur = cur, nxt
+        Image.fromarray(blend(cur, [prev, cur])).save(tmp_files[n - 1])
+        for tmp, dst in zip(tmp_files, alpha_files):
+            os.replace(tmp, dst)
+    finally:
+        for tmp in tmp_files:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
 
 
 if __name__ == "__main__":

@@ -22,14 +22,16 @@
 方法清单（Phase 1 已实现；标 TODO 的不接，界面按钮置灰）：
   ping / listModules / getModelStatus / getDefaults / getPresets /
   listExrCompressions / importVideo / sam2Track / matanyone2Matte /
-  vitmatteRefine / export / downloadModel / getDownloadStatus /
+  vitmatteRefine / applyRefined / export / downloadModel / getDownloadStatus /
   pauseDownload / cancelDownload
   TODO(Phase 2)：批量队列、多目标并行抠像、LTX Alpha-Gen。
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -81,7 +83,7 @@ DEFAULTS = {
 # 预设：专业用户一键套参数，套完所有参数还能再单项改，不藏起来。
 PRESETS = [
     {"id": "1080p_fast", "name": "1080p 快速",
-     "remark": "先看效果：max-size 720，warmup 5，ViTMatte 只修关键帧",
+     "remark": "先看效果：max-size 720，warmup 5",
      "params": {"matanyone2": {"max_size": 720, "warmup": 5},
                 "export": {"format": "png_sequence"}}},
     {"id": "1080p_quality", "name": "1080p 画质",
@@ -131,6 +133,15 @@ def require_model(model_id):
     model = by_id(model_id)
     if model is None:
         raise BridgeError("MODEL_UNKNOWN", "不认识这个模型：%s" % model_id)
+    if not model_supported(model):
+        # B19：MEMatte / BiRefNet / EfficientTAM / SAM3 这些在 Phase 1
+        # 的 runner 里跑不了——别等进了 runner 才报“不认识这个权重文件”，
+        # 在这里就讲清楚，界面下拉里也不列它们。
+        raise BridgeError(
+            "MODEL_UNSUPPORTED",
+            "模型 %s 在 Phase 1 里还跑不了：%s\n"
+            "请换同模块里推荐的模型（下拉里只列能跑的）。"
+            % (model["name"], model["remark"]))
     path = model_path(model)
     if not os.path.isfile(path):
         raise BridgeError(
@@ -173,24 +184,128 @@ def _as_float(params, key, default, minimum, maximum, label):
     return value
 
 
+_emit_lock = threading.Lock()
+_current_runner = None  # 正在跑的 runner 子进程（关桥时要一起杀掉，别留孤儿占 GPU）
+_current_runner_lock = threading.Lock()
+
+
+def _kill_current_runner():
+    """桥退出/被杀时，把正在跑的 runner 也杀掉：以前只杀桥进程，
+    runner（torch/ffmpeg，最长 1 小时）会留下来继续占显存、继续写文件。"""
+    with _current_runner_lock:
+        proc = _current_runner
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        except Exception:
+            pass
+
+
+def _on_signal(signum, frame):  # noqa: ARG001
+    _kill_current_runner()
+    sys.exit(0)
+
+
+try:
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+except (ValueError, OSError, AttributeError):
+    pass
+atexit.register(_kill_current_runner)
+
+
 def run_runner(module, payload):
     """调 modules/<module>/runner.py 子进程，传 JSON，收 JSON。
     runner 说 ok:true 也要验：fg/alpha/mask 列表是空的就等于没跑成，
-    不能当成功回给界面。"""
+    不能当成功回给界面。
+    用 Popen 流式读输出：runner 在 stderr 打的 "PROGRESS <已跑> <总数> <任务>"
+    会实时转成 taskProgress 事件发给界面（进度条不再全程 0% 跑完跳 100%）；
+    stdout 里非 JSON 的行（库打的进度条之类）直接忽略，只取最后一行 JSON
+    当结果——以前 subprocess.run + splitlines()[-1] 遇到库往 stdout 打
+    进度条时，最后一行可能不是 JSON，会误报 RUNNER_BAD_OUTPUT。"""
     runner = os.path.join(module_dir(module), "runner.py")
-    proc = subprocess.run(
+    global _current_runner
+    proc = subprocess.Popen(
         [sys.executable, runner],
-        input=json.dumps(payload), capture_output=True, text=True, timeout=3600)
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True)
+    with _current_runner_lock:
+        _current_runner = proc
+    stdout_lines = []
+    stderr_tail = []
+
+    def _drain(stream, is_stderr):
+        for line in stream:
+            if is_stderr:
+                stderr_tail.append(line)
+                if len(stderr_tail) > 200:
+                    del stderr_tail[:-200]
+                # runner 进度：stderr 打 "PROGRESS 12 240 sam2" 这种行，
+                # 桥实时转成事件；库自己的日志行不转发，别刷爆界面。
+                if line.startswith("PROGRESS "):
+                    parts = line.split()
+                    try:
+                        done = int(parts[1])
+                        total = int(parts[2])
+                        task = parts[3] if len(parts) > 3 else module
+                        _emit({"event": "taskProgress", "data": {
+                            "task": task, "frame": done, "total": total,
+                            "percent": round(done / total * 100, 1) if total else 0,
+                        }})
+                    except (ValueError, IndexError):
+                        pass
+            else:
+                stdout_lines.append(line)
+
+    try:
+        proc.stdin.write(json.dumps(payload))
+        proc.stdin.close()
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, False), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, True), daemon=True)
+        t_out.start()
+        t_err.start()
+        try:
+            proc.wait(timeout=3600)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raise BridgeError("RUNNER_FAILED",
+                              "模块 %s 跑了 1 小时还没完，已停掉。\n"
+                              "换个小一点的 max-size 或切短一点再试。" % module)
+        t_out.join(timeout=5)
+        t_err.join(timeout=5)
+    finally:
+        with _current_runner_lock:
+            if _current_runner is proc:
+                _current_runner = None
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()[-800:]
+        err = "".join(stderr_tail).strip()[-800:] or "".join(stdout_lines).strip()[-800:]
         raise BridgeError("RUNNER_FAILED",
                           "模块 %s 跑失败了：\n%s" % (module, err or "没有报错信息"))
-    try:
-        result = json.loads(proc.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
+    result = None
+    for line in reversed(stdout_lines):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            result = json.loads(line)
+            break
+        except ValueError:
+            continue  # 不是 JSON 的行（库打的日志）直接跳过，别误报
+    if not isinstance(result, dict):
         raise BridgeError("RUNNER_BAD_OUTPUT",
                           "模块 %s 的输出不是合法 JSON，请看日志。" % module)
-    if isinstance(result, dict) and result.get("ok") is True:
+    if result.get("ok") is False:
+        # runner 明确说失败了（即使退出码是 0）：别包一层 ok:true 回给界面，
+        # 否则界面会当成功处理，后面全是错的。
+        raise BridgeError(
+            "RUNNER_FAILED",
+            "模块 %s 报错了：\n%s" % (module, result.get("error") or result))
+    if result.get("ok") is True:
         empty = False
         if module == "sam2":
             empty = not result.get("masks")
@@ -224,6 +339,28 @@ def do_list_modules(params):
     return {"modules": out}
 
 
+# B19：这个模块的 runner 实际能跑的权重（下拉里只列这些，跑不了的
+# 别放进下拉让用户下完才报错）。ViTMatte runner 只认两个 DIS .pth
+#（见 modules/vitmatte/runner.py 的 _PTH_TO_CONFIG）；SAM2 runner
+# 拦 EfficientTAM/SAM3；RVM 是 Phase 2 未接通。
+_RUNNABLE_FILES = {
+    "vitmatte": {"vitmatte_s_dis.pth", "vitmatte_b_dis.pth"},
+}
+
+
+def model_supported(model):
+    """这个模型在 Phase 1 里能不能跑（不只是能不能下）。"""
+    if model["module"] == "vitmatte":
+        return model["file"].lower() in _RUNNABLE_FILES["vitmatte"]
+    if model["module"] == "sam2":
+        return "efficienttam" not in model["id"] and "sam3" not in model["id"]
+    if model["module"] == "rvm":
+        return False
+    if model["id"] == "videomama":
+        return False
+    return True
+
+
 def do_get_model_status(params):
     out = []
     for model in MODELS:
@@ -236,6 +373,7 @@ def do_get_model_status(params):
             "url": model.get("url"), "mirror_url": model.get("mirror_url"),
             "gated": model.get("gated", False),
             "recommended": model.get("recommended", False),
+            "supported": model_supported(model),
             "installed": installed,
             "installed_bytes": os.path.getsize(path) if installed else 0,
             "module_installed": module_installed(model["module"]),
@@ -270,6 +408,9 @@ def do_import_video(params):
             stream = next(s for s in data["streams"] if s["codec_type"] == "video")
             num, den = stream["avg_frame_rate"].split("/")
             fps = float(num) / float(den) if float(den) else 0.0
+            # 有些手机 VFR 视频 avg_frame_rate 是 0/0：fps 算出来是 0，
+            # 后面不能拿它当“没有帧率”直接走 cv2（ffmpeg 明明在）。
+            # fps 为 0 只表示“读不到帧率”，解帧时按帧号走，不走 -ss 秒数。
             info = {
                 "path": path,
                 "width": int(stream["width"]), "height": int(stream["height"]),
@@ -278,7 +419,9 @@ def do_import_video(params):
                 "frames": int(stream.get("nb_frames") or 0),
                 "codec": stream.get("codec_name", ""),
             }
-    except (ValueError, StopIteration, OSError, subprocess.SubprocessError):
+    except (ValueError, KeyError, StopIteration, OSError, subprocess.SubprocessError):
+        # KeyError：ffprobe 的 JSON 里缺 streams / width / avg_frame_rate
+        # 这种字段——以前没抓，冒泡成含糊的 INTERNAL_ERROR，用户看不懂。
         info = None
     if info is None:
         try:
@@ -337,6 +480,16 @@ def _extract_frames(path, info, start_frame=0, end_frame=-1, proxy="none"):
     stem = os.path.splitext(os.path.basename(path))[0]
     frame_dir = os.path.join(os.path.dirname(path) or ".", stem + "_frames")
     os.makedirs(frame_dir, exist_ok=True)
+    # 重复导入会复用同一个帧文件夹：先清掉上次的 frame_*.png，
+    # 否则这次范围更短（比如只取前 10 帧）时，旧的多余帧还留在里面，
+    # 帧数数出来是错的，SAM2 还会去跟踪那些根本不存在的旧帧。
+    # 只删 frame_*.png，不动文件夹里别的东西。
+    import glob
+    for old in glob.glob(os.path.join(frame_dir, "frame_*.png")):
+        try:
+            os.remove(old)
+        except OSError:
+            pass
     pattern = os.path.join(frame_dir, "frame_%04d.png")
     if proxy not in ("none", "half", "quarter"):
         raise BridgeError("PARAM_INVALID",
@@ -351,13 +504,15 @@ def _extract_frames(path, info, start_frame=0, end_frame=-1, proxy="none"):
         count = end_frame - start_frame + 1
     elif total:
         count = total - start_frame
-    # 优先 ffmpeg（快，还能直接做代理缩放）；帧率未知时 -ss 算不出秒数，
-    # 直接走 cv2 兜底按帧号跳。
-    use_ffmpeg = bool(info.get("fps"))
+    # 优先 ffmpeg（快，还能直接做代理缩放）；帧率是 0（VFR 读不到）时
+    # -ss 算不出秒数，就不加 -ss，从头解、靠 -frames:v 截断。
+    # 以前 fps=0 直接走 cv2 兜底，没装 cv2 就报 NO_EXTRACT_TOOL，
+    # 尽管 ffmpeg 明明在。
+    use_ffmpeg = not (start_frame and not info.get("fps"))
     if use_ffmpeg:
         try:
             cmd = ["ffmpeg", "-y", "-v", "error"]
-            if start_frame:
+            if start_frame and info.get("fps"):
                 cmd += ["-ss", str(start_frame / info["fps"])]
             cmd += ["-i", path]
             vf = []
@@ -431,7 +586,36 @@ def do_sam2_track(params):
     payload = dict(params)
     payload["model_path"] = path
     payload["config"] = params.get("config", "")
-    return run_runner("sam2", payload)
+    result = run_runner("sam2", payload)
+    # 代理模式修掉（B6）：导入时若用了 1/2 或 1/4 代理，帧是半分辨率的，
+    # SAM2 出的 mask 也是半分辨率的；直接拿去抠像，全分辨率视频 +
+    # 半分辨率 mask 尺寸对不上。桥在这里把 mask 放大回原片尺寸
+    #（最近邻，不模糊边缘），再交给抠像页。界面发 video_width /
+    # video_height（导入时读到的原片尺寸）；没发就跳过，不猜。
+    target_w = params.get("video_width")
+    target_h = params.get("video_height")
+    try:
+        target_w = int(target_w) if target_w else 0
+        target_h = int(target_h) if target_h else 0
+    except (TypeError, ValueError):
+        target_w = target_h = 0
+    if target_w and target_h and result.get("masks"):
+        try:
+            from PIL import Image
+            first = Image.open(result["masks"][0])
+            if first.size != (target_w, target_h):
+                log("mask 是 %s，原片是 %dx%d，放大回原片尺寸"
+                    % (first.size, target_w, target_h))
+                for mask_path in result["masks"]:
+                    img = Image.open(mask_path)
+                    if img.size != (target_w, target_h):
+                        img.resize((target_w, target_h),
+                                   Image.NEAREST).save(mask_path)
+        except Exception as e:  # noqa: BLE001 - 放大失败不能静默出半尺寸 mask
+            raise BridgeError("RUNNER_FAILED",
+                              "mask 放大回原片尺寸失败了：%s\n"
+                              "重新导入时选“原片”代理再跟踪。" % e)
+    return result
 
 
 def do_matanyone2_matte(params):
@@ -459,10 +643,44 @@ def do_matanyone2_matte(params):
     _as_float(params, "temporal_smooth_strength", 0.55, 0.0, 1.0, "时间平滑强度")
     require_module("matanyone2")
     model, path = require_model(model_id)
+    # 尺寸守门（B6 的后备）：mask 和视频第一帧尺寸必须一致，
+    # 否则 MatAnyone2 轻则报错、重则错位出坏片。代理 mask 已在
+    # sam2Track 里放大回原片尺寸，这里再拦一道，别让错配溜过去。
+    _check_mask_video_size(params.get("video", ""), params.get("mask", ""))
     payload = dict(params)
     payload["model_path"] = path
     payload["module"] = "matanyone2"
     return run_runner("matanyone2", payload)
+
+
+def _check_mask_video_size(video, mask):
+    """mask 尺寸 vs 视频第一帧尺寸：不一样就报错，别硬跑。"""
+    if not video or not mask:
+        return
+    try:
+        from PIL import Image
+        mw, mh = Image.open(mask).size
+    except Exception:
+        return  # mask 读不出来由 runner 去报，这里不抢
+    vw = vh = 0
+    try:
+        import tempfile
+        tmp = os.path.join(tempfile.gettempdir(), "mattebox_size_check.png")
+        proc = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", video,
+             "-frames:v", "1", tmp],
+            capture_output=True, text=True, timeout=60)
+        if proc.returncode == 0 and os.path.isfile(tmp):
+            from PIL import Image as _Image
+            vw, vh = _Image.open(tmp).size
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if vw and vh and (mw, mh) != (vw, vh):
+        raise BridgeError(
+            "MASK_VIDEO_SIZE_MISMATCH",
+            "mask 是 %dx%d，视频是 %dx%d，尺寸对不上，不能抠。\n"
+            "一般是导入时用了代理模式：重新导入时选“原片”再跟踪，"
+            "或者检查第一帧 mask 是不是别的视频的。" % (mw, mh, vw, vh))
 
 
 def do_vitmatte_refine(params):
@@ -480,6 +698,56 @@ def do_vitmatte_refine(params):
     payload = dict(params)
     payload["model_path"] = path
     return run_runner("vitmatte", payload)
+
+
+def do_apply_refined(params):
+    """把精修结果应用到导出（B1）：精修页只修了几帧关键帧，精修出的
+    alpha 在 <outDir>/refined/alpha_%04d.png；导出页读的是抠像出的
+    alpha 序列，两边没连起来，精修白做、全程没提示。
+    这个方法把抠像 alpha 全拷一份到 <out>/refined_merged/，再用精修过
+    的帧按帧号覆盖，返回合并后的 pattern；导出页改用这个 pattern。
+    没精修过的帧仍用原 alpha，不丢帧。"""
+    import glob
+    import re
+    import shutil
+    alpha_pattern = params.get("alpha_pattern", "")
+    refined_dir = params.get("refined_dir", "")
+    out_dir = params.get("out_dir", "")
+    if not alpha_pattern or not refined_dir or not out_dir:
+        raise BridgeError("PARAM_INVALID",
+                          "应用精修要给 alpha_pattern / refined_dir / out_dir，"
+                          "缺了一个。先跑完抠像和精修再点。")
+    matte_files = _expand_pattern(alpha_pattern)
+    if not matte_files:
+        raise BridgeError("EXPORT_NO_FRAMES",
+                          "没找到抠像出的 alpha 序列：%s" % alpha_pattern)
+    refined_files = sorted(glob.glob(os.path.join(refined_dir, "alpha_*.png")))
+    if not refined_files:
+        raise BridgeError("PARAM_INVALID",
+                          "精修目录里一帧精修结果都没有：%s\n"
+                          "先在精修页修至少一帧再点“应用到导出”。" % refined_dir)
+
+    def _frame_no(path):
+        m = re.search(r"(\d+)\.png$", os.path.basename(path))
+        return int(m.group(1)) if m else -1
+
+    merged_dir = os.path.join(out_dir, "refined_merged")
+    os.makedirs(merged_dir, exist_ok=True)
+    refined_by_no = {_frame_no(p): p for p in refined_files}
+    merged = []
+    for src in matte_files:
+        no = _frame_no(src)
+        dst = os.path.join(merged_dir, "alpha_%04d.png" % no if no >= 0
+                           else os.path.basename(src))
+        if no in refined_by_no:
+            shutil.copyfile(refined_by_no[no], dst)
+        else:
+            shutil.copyfile(src, dst)
+        merged.append(dst)
+    pattern = os.path.join(merged_dir, "alpha_%04d.png")
+    return {"alpha_pattern": pattern, "frames": len(merged),
+            "refined_frames": len(refined_by_no),
+            "merged_dir": merged_dir}
 
 
 def _expand_pattern(pattern):
@@ -514,8 +782,14 @@ def _validate_export_params(params):
                           "文件名前缀不能用：%r\n前缀只能用字母、数字、中文、"
                           "下划线、横杠、空格，不能带 / \\ : * ? \" < > |，"
                           "也不能是 ..。" % prefix)
+    raw_fps = params.get("fps", 25)
+    # 25.9 这种小数以前 int() 直接截成 25，静默改了用户的帧率：
+    # 必须是整数，小数就报错，别猜。
+    if isinstance(raw_fps, float) and raw_fps != int(raw_fps):
+        raise BridgeError("PARAM_INVALID",
+                          "参数 帧率 必须是整数，收到的是：%s。" % (raw_fps,))
     try:
-        fps = int(params.get("fps", 25))
+        fps = int(raw_fps)
     except (TypeError, ValueError):
         raise BridgeError("PARAM_INVALID",
                           "参数 帧率 不是数字：%r。" % (params.get("fps"),))
@@ -572,13 +846,28 @@ def do_export(params):
     os.makedirs(out_dir, exist_ok=True)
     if fmt == "prores4444":
         out_path = os.path.join(out_dir, prefix + "_prores4444.mov")
+        fg_files = _expand_pattern(fg_pattern)
+        al_files = _expand_pattern(alpha_pattern)
+        # 以前 ProRes 只查“文件存在”，不查两路帧数一样：帧数不一样时
+        # ffmpeg 的 alphamerge 会静默按短的那路截断/错位，出坏片。
+        _check_sequences(fg_files, al_files, fg_pattern, alpha_pattern)
         exporters.export_prores4444(fg_pattern, alpha_pattern, out_path, fps=fps)
-        result = {"files": [out_path], "frames": _count_pattern(fg_pattern),
+        result = {"files": [out_path], "frames": len(fg_files),
                   "out_path": out_path}
     elif fmt == "png_sequence":
         fg_files = _expand_pattern(fg_pattern)
         al_files = _expand_pattern(alpha_pattern)
-        _check_sequences(fg_files, al_files, fg_pattern, alpha_pattern)
+        # B20：只导一边时别查另一边——以前 _check_sequences 要求两路
+        # 都在，alpha 损坏/尺寸不对也会让“只导前景”失败，违背单导承诺。
+        if export_fg:
+            _check_one_side(fg_files, fg_pattern, "前景")
+        if export_alpha:
+            _check_one_side(al_files, alpha_pattern, "alpha")
+        if export_fg and export_alpha and len(fg_files) != len(al_files):
+            raise BridgeError(
+                "EXPORT_FRAME_MISMATCH",
+                "前景和 alpha 帧数不一样：前景 %d 帧，alpha %d 帧，"
+                "先检查抠像输出，别硬转。" % (len(fg_files), len(al_files)))
         which = ("both" if export_fg and export_alpha
                  else "fg" if export_fg else "alpha")
         written = exporters.write_png_sequence(
@@ -586,7 +875,7 @@ def do_export(params):
         files = []
         for pair in written:
             files.extend([p for p in pair if p])
-        result = {"files": files, "frames": len(written)}
+        result = {"files": files, "frames": len(written), "out_path": out_dir}
     else:  # exr_sequence
         fg_files = _expand_pattern(fg_pattern)
         al_files = _expand_pattern(alpha_pattern)
@@ -594,7 +883,7 @@ def do_export(params):
         written = exporters.write_exr_sequence(
             fg_files, al_files, out_dir, prefix,
             bit_depth=bit_depth, compression=compression, dwa_quality=dwa)
-        result = {"files": written, "frames": len(written)}
+        result = {"files": written, "frames": len(written), "out_path": out_dir}
     # MP4 预览（导出页勾选时才出）：黑底合成，只看效果，不当正式输出。
     preview_mp4 = params.get("preview_mp4", False)
     if isinstance(preview_mp4, str):
@@ -608,8 +897,11 @@ def do_export(params):
     return result
 
 
-def _count_pattern(pattern):
-    return len(_expand_pattern(pattern))
+def _check_one_side(files, pattern, name):
+    if not files:
+        raise BridgeError(
+            "EXPORT_NO_FRAMES",
+            "没找到%s序列文件：%s（0 帧）" % (name, pattern))
 
 
 def _check_sequences(fg_files, al_files, fg_pattern, alpha_pattern):
@@ -641,8 +933,11 @@ def _manager():
 
 
 def _emit(obj):
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    # 多线程都会调（下载回调 + runner 进度转发）：加锁，别让两行 JSON
+    # 交错写坏一行，界面解析不到就丢事件。
+    with _emit_lock:
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
 
 
 def _on_download_progress(task):
@@ -663,10 +958,15 @@ def do_download_model(params):
     if model is None:
         raise BridgeError("MODEL_UNKNOWN", "不认识这个模型：%s" % params.get("model_id"))
     if model.get("gated"):
+        # B10：以前说“批了之后 hf auth login 登录一次再回来下载”——
+        # 是假承诺。下载器是 urllib 裸请求，没有任何 Authorization /
+        # token 逻辑，批了权限也照样 401，只能手动下载。
         raise BridgeError(
             "MODEL_GATED",
-            "模型 %s 要先在 Hugging Face 申请权限并登录（facebook/sam3 是门控仓库），"
-            "批了之后用 hf auth login 登录一次，再回来下载。" % model["name"])
+            "模型 %s 是门控模型，应用内下不了：要先在 Hugging Face 申请权限，"
+            "批了之后手动去仓库页面下载 %s，放到 models/%s/ 里。\n"
+            "应用内下载不支持登录/token，别在这里等。" % (
+                model["name"], model["file"], model["module"]))
     _manager().start(model)
     return {"model_id": model["id"], "status": "started"}
 
@@ -695,6 +995,7 @@ METHODS = {
     "sam2Track": do_sam2_track,
     "matanyone2Matte": do_matanyone2_matte,
     "vitmatteRefine": do_vitmatte_refine,
+    "applyRefined": do_apply_refined,
     "export": do_export,
     "downloadModel": do_download_model,
     "getDownloadStatus": do_get_download_status,

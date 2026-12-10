@@ -1,6 +1,6 @@
 # 测试报告（Phase 1）
 
-最后更新：2026-12-10（第 4-6 轮人工复查后）。跑测试：`python3 tests/run_tests.py`（52 个测试）。
+最后更新：2026-12-10（第 7-9 轮人工复查后）。跑测试：`python3 tests/run_tests.py`（52 个测试）。
 
 > 读法：自动测试只是参考。CC 在第 4-6 轮明确要求以**人工检查**为主：
 > 逐文件读代码找逻辑 bug，测试只作辅助。下面分开写——自动测试过了多少、
@@ -242,6 +242,297 @@ max-size 1080（产品默认，官方默认是 -1）、trimap 阈值 0.5、DWAA 
   已删除，models_catalog.py 是唯一事实来源。
 - 测试中发现并修好的真问题（2 个）：EXR 写出 `OpenEXR.Header()` 必须传宽高；
   EXR 通道 `Imath.PixelType.HALF` 是 int 常量，要包一层 `Imath.PixelType(...)`。
+
+## 人工检查（第 7-9 轮，2026-12-10）
+
+CC 的要求：人工读代码找 bug 为主，自动测试只是辅助，不要只跑测试就说没问题。
+WiKey Mint 版本就是自动测试过了、实际还是一堆 bug，所以这三轮更慢、更细。
+
+### 第 7 轮：回归复查第 4-6 轮的 28 处修复
+
+逐个打开上一轮修过的文件和行，人工复查每处修复：修对了吗？修出新 bug 了吗？
+还有边界情况没考虑到吗？结论：27 处修对了，1 处修出了新问题，另发现 15 个新问题。
+
+修出新问题的是第 28 项（trimap 的 Pillow 兜底）：上一轮把“erode/dilate 为 0
+强制改成 1”改成 0 表示不做，同时把 cv2 缺失时的逐像素循环改成 Pillow
+Min/Max 滤波——但滤波核半径写错了，erode k=10 实测每边腐蚀 10px，
+应该是 5px（核半径是 k//2）。修法：`bridge/trimap.py` 新增
+`_pillow_morph_filter`，核半径按 k//2 算，k=10 时每边 5px。
+
+第 7 轮另外修的 14 个问题：
+
+1. `_extract_frames` 换视频后旧帧不清：50 帧的片子换成 10 帧，帧文件夹里还剩
+   40 帧旧帧。现在导入前先清空帧文件夹；0 帧视频报 `VIDEO_EXTRACT_FAILED`。
+2. SAM2 tiny 的 config 猜成 `"s"`：现在 tiny 对应 `"t"`。
+3. MatAnyone2 的 `_temporal_smooth` 把全片读进内存（10 秒 1080p 约 2GB）：
+   改成 3 帧滑动窗口，数值验证过和原来一模一样。
+4. DownloadManager 暂停后排队死锁：pause 把任务从队列里踢掉，resume 时
+   线程已死就不再启动。现在 resume 发现线程死了就重新入队。
+5. ExportPage 切格式时把用户存好的“只导前景”清掉：现在只有切到 EXR/ProRes
+   时才强制两路都勾。
+6. 模型管理进度条总大小未知时一直转圈：总大小一知道就恢复 0-100 的范围。
+7. `run_runner` 在 runner 返回 `ok:false` 但 exit code 0 时当成功：
+   现在按 `ok` 字段判，exit code 0 但 `ok:false` 也报 `RUNNER_FAILED`。
+8. ProRes 导出不校验帧数：现在导出前 `_check_sequences` 先数帧。
+9. PNG/EXR 导出回包里没 `out_path`：补上；删了没用的 `_count_pattern`。
+10. ViTMatte 的 `load_state_dict` 没包 try：加载失败会抛 traceback，
+    现在包进 `fail()`。
+11. 目录里还有旧字符串：SVD “2.5GB”、SAM2 small “180MB”→184MB。
+12. RefinePage 的撤销状态切页就丢：`lastAlphaPath`/`undoAlphaPath` 移进共享的
+    `MatteBoxProject`。
+13. `refreshModels`/`refreshCompressions` 在桥忙时没有重试：现在
+    `sendWithRetry`/`sendWithRetry2`（500ms × 最多 10 次），lambda 自引用
+    用 weak_ptr 断开。
+14. MatAnyone2 旧输出文件没清：重新跑之前先清掉上次的输出 glob。
+
+第 7 轮复查后仍留下的残留（未修，原因写在第 8 轮里）：
+MEMatte / BiRefNet 在 ViTMatte 下拉里但 runner 拒收；取消后立刻重下可能
+两个线程写同一个 `.part`；`_temporal_smooth` 就地写文件，中途崩了会留
+半平滑的序列；SelectPage 的阈值 spinbox 范围 0-1 而桥允许 -10 到 10；
+`fps` 25.9 会被静默截成 25；MatAnyone2 输出文件名格式假设
+`fg_%04d.png` 平铺在 out_dir，要真跑一次才确认。
+
+### 第 8 轮：新一轮人工找 bug（换角度，重点查之前没重点查的地方）
+
+第 8 轮只找、不修，共 23 个（B1-B23）。其中 13 个在复查时发现第 7 轮
+已经修过（trimap Pillow 大核失控、`_temporal_smooth` 全片内存、MatAnyone2
+旧输出、换视频旧帧不清、ProRes 不校验帧数、SAM2 tiny config、runner
+ok:false 透传、下载排队暂停死锁、导出切格式清掉单导、模型管理进度条转圈、
+精修撤销切页丢失、目录旧字符串、SAM2 out_dir 晚建 / ViTMatte
+load_state_dict 抛 traceback / `_morph_alpha` 大核 Pillow 报错），
+其余 10 个是新发现的。第 9 轮全部修了（见下）。
+
+1. **B1 精修结果到不了导出**：精修出的 alpha 只在 `<outDir>/refined/` 里，
+   导出页读的是抠像出的 alpha，精修白做还不提示。
+2. **B2 换视频后旧工程状态不清**：maskPath / fgPattern / alphaPattern 和
+   settings 里的打点还留着上一个片子的，抠像页直接点“开始抠像”会拿 A 的
+   mask 抠 B 的片。
+3. **B3 导入超时只有 30 秒**：桥的解帧超时是 3600 秒，界面默认 30 秒，
+   长片 / 4K 导入“假失败”，桥还在后台解，重导一次等于解两遍。
+4. **B4 单请求槽 + 启动 `listModules` 失败静默**：主窗口启动问桥失败就
+   return，缺模块的页照常能进，到跑的时候才报错。
+5. **B5 导出帧率写死默认 25**：30/60fps 的片子导出会变慢速，
+   SPEC 写的是“帧率跟原片”。
+6. **B6 代理模式尺寸对不上**：SAM2 跟的是半分辨率帧，半分辨率 mask 喂给
+   MatAnyone2 时桥/runner 只查文件在不在，不查尺寸。
+7. **B7 预设“存档”什么都不干**：只是注释；`getDefaults`/`ping` 从没在
+   C++ 里调过，桥的 PRESETS（4k_proxy 是 EXR+ZIP，archive 是 EXR 16f+PIZ）
+   到不了界面，C++ 预设是另写的一份硬编码，预设选择也不保存/还原。
+8. **B8 抠像进度条是假的**：全程 0%，跑完跳 100%；`taskProgress` 事件只在
+   桥的 docstring 里，没人发也没人接。
+9. **B9 下载完成不刷新行状态**：label 永远停在“未安装”，已装好的模型再点
+   一次就完整重下（SAM3 是 3.45GB）。
+10. **B10 门控模型应用内永远下不了**：下载器没有 Authorization/token 逻辑，
+    裸 urllib 拿 401，但界面文案说“hf auth login 登录一次再回来下载”，
+    是假承诺。
+11. **B11 下载校验是空的**：17 个模型只有 1 个有 SHA256，`_verify()` 没 SHA
+    就返回 True；大小误差 max(5MB, 10%)，3.1GB 的 SAM3 下到一半也能当成下完了；
+    416 分支 + 没 SHA 时截断文件会变成“官方权重”。
+12. **B12 取消后立刻重下可能两个线程写同一个 `.part`**：旧线程卡在
+    `resp.read()` 里，socket 超时 60 秒才出来。
+13. **B13 下载进度事件太多**：每 256KB 一个 NDJSON 事件，3.45GB 的 SAM3
+    约 13,800 个事件，刷界面。
+14. **B14 关窗口留孤儿 runner 进程**：桥客户端 stop() 只杀桥的 Python 进程，
+    不杀它 `subprocess.run` 起的 runner 子进程（还占着 GPU）。
+15. **B15 C++ 超时后桥还在跑**：重发一次等于排队跑第二个 60 分钟任务，
+    第一个的结果回来时 id 对不上就丢了。
+16. **B16 `docs/ARCHITECTURE.md` 错码表对不上桥**：`EXPORT_NO_PILLOW` 从没发过；
+    缺 `VIDEO_UNREADABLE`、`NO_PROBE_TOOL`；`listModules` 只查模块文件夹，
+    不查权重；“置灰”但 `setPageAvailable` 实际是隐藏。
+17. **B17 trimap 带宽夸大 ~2 倍**：`trimap_band_width(10,10)=20`，实测
+    Pillow 约 6px/边、cv2 约 5px/边，真实带宽约 10-12px。
+18. **B18 文档与代码多处不一致**：README/TESTING 写模型管理“下拉选版本”
+    但没有下拉；EXPORT.md 写 DWAA 滑杆“选了之后才显示”但它一直可见，
+    只是启用/禁用；SPEC 1.1 写行上显示大小/版本/来源/协议但只显示
+    名字/备注/状态/进度；SPEC 2.1 “重新导入、清除”按钮、2.2 预览三模式切换/
+    多目标管理/锚点帧列表、2.4 trimap 橙色 overlay/笔刷/前后对比、2.5
+    “按镜头名建子文件夹”和“帧率跟原片”、§3“每次跑任务记一条日志存 logs/”
+    全都没实现且没单独标注；USAGE.md “跟丢了在丢的那帧补一个点”但
+    SelectPage 没有帧选择器，`frame_idx` 写死 0；SPEC 2.3 “mask 可换”没有 UI；
+    USAGE.md 精修“重置这帧”只重置 spin 值，不删文件；`config.yaml:14`
+    “1080p 用 1024”与桥默认 max-size 1080 和 runner 注释“1080p 建议 1024”
+    对不上；抠像 max-size 提示“最大边（max-size）：短边超过就降采样”自相矛盾。
+19. **B19 ViTMatte 下拉里有跑不了的模型**：MEMatte ViT-S/ViT-B、BiRefNet，
+    runner 的 `_PTH_TO_CONFIG` 只认 `ViTMatte_S_DIS.pth`/`ViTMatte_B_DIS.pth`
+    或目录，下拉里却没有“Phase 2 未接通”的标记（RVM 有，ViTMatte 没有）。
+20. **B20 PNG 单边导出还读另一边**：`write_png_sequence` 两边都读，
+    桥的 `_check_sequences` 要求两边文件都在。
+21. **B21 ffprobe 异常分支漏 `KeyError`**：`data["streams"]`/`stream["width"]`
+    缺失时会冒泡成含糊的 `INTERNAL_ERROR`；fps=0 的视频（avg_frame_rate 0/0，
+    部分手机 VFR）会被误判成没工具，报 `NO_EXTRACT_TOOL`。
+22. **B22 重置不重置模型下拉、框坐标，点 X/Y 输入框从不保存**，
+    却提示“已重置为默认值”。
+23. **B23 拖放没扩展名检查**：文件对话框有过滤，拖放没有，拖个音频/图片
+    进来也要等桥走完 ffprobe 才报错。
+
+第 8 轮还复核确认没问题的（写下来，免得下轮重复查）：py_compile 全过；
+协议字段基本对得上（B6/B7 除外）；参数保存/还原有保护；桥的校验顺序和
+错码基本与 ARCHITECTURE.md 对得上（B16 除外）；导出逐帧流式读写带尺寸校验；
+下载有 HTML 检查、镜像回退、Range 续传、真排队（B12 除外）；模型管理
+`bars->clear()` 在 `list->clear()` 之前；桥客户端超时报错用实际 timeoutMs，
+忙时返回 -1 弹提示，最多重启一次，stop() 关 stdin 后 2 秒→terminate→kill；
+精修撤销是精修前备份旧 alpha、经临时文件还原；导入 ffprobe 优先、cv2 兜底，
+`frameDir` 只在导入时定；新 C++ 文件里没有直接 `new QPushButton/QTextEdit/QMenu`，
+模型管理用 ChildWindowHost。
+
+### 第 9 轮：修第 8 轮的 B1-B23（本轮主角）
+
+23 个全部修了。文件+行号见 git diff（本地提交，未推）。
+
+**Python 桥（`bridge/mattebox_bridge.py`）**
+
+- B1：新增 `do_apply_refined`：把抠像 alpha 全拷一份到 `refined_merged/`，
+  再按帧号用 refined/ 里的精修版覆盖，返回合并后的 `alpha_pattern`；
+  方法加进方法一览。
+- B6：`sam2Track` 收 `video_width`/`video_height`，mask 尺寸和原片不一致时
+  用 Pillow/cv2 放大回原片尺寸；再加 `_check_mask_video_size` 兜底，
+  尺寸对不上报 `MASK_VIDEO_SIZE_MISMATCH`。
+- B8：`run_runner` 改成 Popen 流式读，runner 的 `PROGRESS` 行（stderr）
+  实时转成 `taskProgress` 事件；`_emit` 加锁；`_current_runner` 跟踪当前
+  runner，SIGTERM/SIGINT 处理器 + atexit 杀掉它（B14 的桥侧部分）。
+- B15 相关：桥超时后重发的问题在 C++ 侧修（见下）。
+- B10：门控模型报错文案改成“应用内下不了，HF 申请权限后在浏览器里手动下载，
+  放到 `models/sam2/`（或 `models/sam3/`）”。
+- B21：ffprobe 解析补 `KeyError` 捕获；fps=0 的视频不走 cv2 兜底误判，
+  直接用 ffmpeg 解帧，`-ss` 参数加保护。
+- B5 相关：`_validate_export_params` 拒绝非整数 fps（25.9 不再静默截成 25）。
+- B19/B7 相关：`MODEL_UNSUPPORTED` 提前拦截 + `model_supported()` +
+  `getModelStatus` 回包加 `supported` 字段；PRESETS 里 “1080p 快速”的备注
+  删掉“ViTMatte 只修关键帧”（没有这个动作）。
+- B20：PNG 单边导出用 `_check_one_side`，只查要导的那边。
+- 方法一览补上 `applyRefined`。
+
+**`bridge/exporters.py`**：B20 单边 PNG 只读要导的那边；“两边都导”时仍校验
+尺寸一致。
+
+**`bridge/trimap.py`**：B17 `trimap_band_width` 改成 `core//2 + outer//2`；
+测试 `tests/test_trimap.py::test_band_width` 同步改过来（旧测试断言的 20
+就是错的那个数）。
+
+**`bridge/download_manager.py`**
+
+- B12：取消加代号计数器 `_gen`，旧线程写完一块发现代号变了就停，
+  不再和新线程同时写同一个 `.part`。
+- B13：进度事件节流到 0.5 秒一发（3.45GB 的 SAM3 从约 13,800 个事件
+  降到约几百个）。
+- B11：大小误差从 max(5MB, 10%) 收紧到 max(1MB, 2%)；`sha256_verified`
+  只有真对上 SHA 才置 True。
+- B9：`start()` 对“已完成且文件在”幂等，不再完整重下。
+
+**`modules/matanyone2/runner.py`**：B8 每跑完一帧发 `PROGRESS` 到 stderr；
+B14 相关：`_temporal_smooth` 先写临时文件再 rename，中途崩了不留半平滑序列。
+
+**`modules/sam2/runner.py`**：B8 每传播一帧发 `PROGRESS` 到 stderr。
+
+**C++ 桥客户端（`ui_runtime/cpp/runtime/mattebox_bridge_client.h/.cpp`）**
+
+- B15：加 `m_timedOutId`：超时的任务 id 记下来，重发时先拒绝（“上一个任务
+  还在桥里跑，等它回包或关窗口”），等它的回包到了或 stop() 时清掉。
+  B14 的 C++ 侧：stop() 时桥进程被杀，桥的 atexit/SIGTERM 处理器杀 runner 子进程。
+
+**导入页（`ui_runtime/cpp/ui/pages/mattebox_pages.cpp`）**
+
+- B23：拖放加扩展名检查（MP4/MOV/AVI/MKV），不是视频先拦下来。
+- B3：importVideo 传 timeout 3600000（跟桥的解帧超时对齐）。
+- B2：导入成功时清掉旧工程状态（maskPath/fgPattern/alphaPattern、
+  lastAlphaPath/undoAlphaPath、settings 里的打点）。
+
+**粗选页（同上）**
+
+- B18：新增“打点帧”输入框 + `onFrameChanged`：改帧号切预览到那帧；
+  跟踪发 `frame_idx`（以前写死 0）和 `video_width`/`video_height`（B6）。
+- 阈值 spinbox 范围 0-1 改成 -10 到 10（跟桥对齐，B17 残留）。
+- B22：点 X/Y 输入框现在保存/还原；重置时连模型下拉（回 base_plus）、
+  框坐标、点 X/Y、打点帧一起重置。
+- B19：模型下拉跳过 `supported=false` 的模型（EfficientTAM/SAM3 不再出现）。
+
+**抠像页（`ui_runtime/cpp/ui/pages/mattebox_pages_matte.cpp`）**
+
+- B7：预设从桥的 `getDefaults` 读（`loadPresets`，模型读回来后接着问），
+  不再用界面里的硬编码；“存档”预设按桥的版本套用（EXR 16f + PIZ，
+  写进 settings 给导出页读）；预设选择保存/还原。
+- B8：接 `bridgeEvent` 的 `taskProgress`，进度条和状态实时更新
+  （SAM2 逐帧报，MatAnyone2 只报开始/结束——黑盒，只能这样）。
+- B18：max-size 标签“最大边”改成“处理尺寸（max-size）”，提示改成
+  “短边超过这个值就降采样”。
+
+**精修页（同上）**
+
+- B1：新增“应用到导出”按钮，调桥的 `applyRefined`，导出页改用合并后的
+  `alpha_pattern`；精修完成提示加一句“修完点‘应用到导出’”。
+- B18：重置这帧现在真删这帧的精修 alpha 和它的备份（以前只重置 spin 值）。
+- B19：ViTMatte 下拉跳过 `supported=false`（MEMatte/BiRefNet 不再出现）。
+
+**导出页（同上）**
+
+- B5：帧率跟原片走——用户没改过就用导入时读到的原片 fps，没读到才默认 25；
+  用户改过就用改过的值。
+- B18：没选输出目录时默认按镜头名建子文件夹 `<outDir>/<视频文件名>/`。
+
+**主窗口（`ui_runtime/cpp/ui/windows/mattebox_main_window.cpp`）**
+
+- B9：模型管理每行状态 label 按 id 存一份，下载完成事件把“未安装”改成
+  “已安装”；已装好的模型再点下载先提示，不重下。
+- B4：启动 `listModules` 失败弹 toast，不再静默 return。
+
+**文档（B16/B18/B10/B17）**
+
+- `docs/ARCHITECTURE.md`：方法一览补 `applyRefined` 和事件一览
+  （downloadProgress/taskProgress）；错码表删掉不存在的 `EXPORT_NO_PILLOW`，
+  补 `VIDEO_UNREADABLE`、`NO_PROBE_TOOL`、`MASK_VIDEO_SIZE_MISMATCH`、
+  `MODEL_UNSUPPORTED`；`listModules` 只查模块文件夹不查权重（权重是
+  `getModelStatus` 的事）；缺模块时页面是“藏起来”不是“置灰”，并标注
+  AGENTS.md 里“灰掉那一页”的措辞和代码行为不一致，待 CC 定。
+- `docs/SPEC-界面与模型.md`：顶部加“实现状态”一节，逐条列出 SPEC 写了但
+  Phase 1 没做的（模型管理行上不显示大小/版本/来源/协议、并行数改不了、
+  没有下载源下拉、SHA256 只有 EfficientTAM 有、暂停/继续/取消是 Phase 2、
+  多目标管理/导出 mask 按钮/预览三模式/关键帧列表/mask 可换/trimap overlay/
+  笔刷/前后对比/重新导入清除按钮/10 秒提示/logs 日志/设置窗口里的项）；
+  1.1 “下拉选版本”改成版本在各页下拉里选；SAM3 门控改成手动下载；
+  1.2 SHA/并行数/下载源按实际改；阈值范围改成 -10 到 10；max-size 标签改成
+  “处理尺寸”；trimap 带宽改成实测约 core//2 + outer//2。
+- `docs/MODEL_MANAGER.md`、`README.md`：SAM3 门控改成手动下载；
+  “下拉选版本”改成版本在各页下拉里选。
+- `docs/EXPORT.md`：DWAA 滑杆“选了之后才显示”改成“一直在界面上，
+  只有选 DWAA/DWAB 时才启用”。
+- `docs/USAGE.md`：“重置这帧”补一句会删除这帧的精修结果；加一句
+  “修完点‘应用到导出’”。
+- `config.yaml:14`：“1080p 用 1024”改成“1080p 用 1080”；
+  `modules/matanyone2/runner.py` 注释“1080p 建议 1024”同步改成 1080。
+
+### 第 9 轮自动测试（参考，不作为“没 bug”的证据）
+
+| 环境 | 结果 |
+|---|---|
+| 系统 Python | 52 个测试，52 通过，0 失败，3 跳过（没装 OpenEXR，跳过 EXR 相关 3 个） |
+| 全新 venv（OpenEXR 3.5.5） | 没重跑（第 4-6 轮已在 venv 里 52/52；本轮只改了 trimap 带宽断言和导出单边逻辑，系统 Python 的 52 个已全过） |
+
+注意：本轮修 B17 时 `tests/test_trimap.py::test_band_width` 一度失败
+（旧测试断言带宽 20，新实现返回 10）。旧测试断言的就是错的那个数，
+不是实现写错了——实测 Pillow 约 6px/边、cv2 约 5px/边，带宽约 10px。
+测试已同步改成断言 10（和 10/32 时的 21）。
+
+### 第 9 轮没修的（写清原因和位置）
+
+1. **切页丢弃进行中的请求回包**（第 4-6 轮遗留，仍未修）：同前，需要取消协议，
+   Phase 2。B15 只修了“超时后重发排队跑第二个任务”这一半——超时任务的回包
+   现在会被接住并清掉 `m_timedOutId`，但切页销毁旧页时回包还是没人收。
+2. **C++ 没编译过**（仍未修）：本机没有 Qt6 开发包，本轮所有 C++ 改动只做了
+   人工复查（括号平衡、符号、Qt 信号槽写法逐项对过），没编过、没跑过。
+   Windows 上按 `docs/TESTING.md` 先编译再测。
+3. **AGENTS.md “缺模块只灰掉那一页” vs 代码“藏起来”**（B16 残留）：
+   `setPageAvailable` 是模板共享控件的行为（隐藏导航项），改它会影响模板
+   其他页；是改模板行为还是改 AGENTS.md 的措辞，待 CC 定。
+   （`docs/ARCHITECTURE.md` 已标注，`ui_runtime/cpp/ui/controls/side_navigation.cpp:169`）
+4. **B6 的真实行为没验证**：桥现在会把代理 mask 放大回原片尺寸，但真实
+   MatAnyone2 拿到尺寸不一致的 mask 时是报错、对齐还是自动缩放，
+   只能在 Windows 上真跑一次才知道。
+5. **B13 节流后的进度粒度**：0.5 秒一发是经验值，没在真实大文件下载上测过。
+6. **runner 的 stdout 干净程度没验证**：`run_runner` 取 stdout 最后一行当 JSON，
+   如果某个库把进度打到 stdout，成功任务也可能报 `RUNNER_BAD_OUTPUT`。
+   只能在 Windows 上真跑模型时看。
+7. **MatAnyone2 输出文件名格式假设**：桥假设 runner 在 out_dir 平铺写
+   `fg_%04d.png` / `alpha_%04d.png`，要真跑一次才确认。
 
 ## 没测过的（只能在 Windows 上测）
 

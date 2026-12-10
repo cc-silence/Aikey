@@ -25,8 +25,8 @@
   之前写 400MB 是错的，已更正。MatAnyone v1 matanyone.pth 141MB。
   ViTMatte .pth 按 lcolok/ViTMatte 文件页：S_DIS 103MB，B_DIS 387MB。
   EfficientTAM s_512x512 136.4MB（sha256 已核对，见下）。
-  VideoMaMa 还要另下 SVD 基础模型（约 2.5GB，仅 VAE+编码器），
-  原生显存需求很高，5060 Ti 上未验证，只当备选。
+  VideoMaMa 还要另下 SVD 基础模型（约 20GB），VideoMaMa UNet 约 3GB，
+  合计约 23GB，下载要预留 25GB 磁盘。
   MEMatte mam2_matter.pth 116,874,309 字节（Chenyi007/Matting-Anything-2）。
   SAM3 sam3.pt 3.45GB，SAM3.1 sam3.1_multiplex.pt（facebook/sam3.1）。
 """
@@ -52,7 +52,7 @@ MODELS = [
         "id": "sam2.1_hiera_small", "module": "sam2",
         "name": "sam2.1_hiera_small",
         "file": "sam2.1_hiera_small.pt", "size_mb": 184,
-        "remark": "约180MB，轻，速度快，日常够用",
+        "remark": "约184MB，轻，速度快，日常够用",
         "license": "Apache-2.0",
         "url": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_small.pt",
         "mirror_url": None, "sha256": None, "gated": False,

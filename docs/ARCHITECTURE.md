@@ -53,8 +53,14 @@ docs/  tests/  dev/
 ```
 
 方法一览：ping、listModules、getModelStatus、getDefaults、listExrCompressions、
-importVideo、sam2Track、matanyone2Matte、vitmatteRefine、export、
+importVideo、sam2Track、matanyone2Matte、vitmatteRefine、applyRefined、export、
 downloadModel、getDownloadStatus、pauseDownload、cancelDownload。
+
+事件一览（桥主动推）：downloadProgress（下载进度/完成/失败）、
+taskProgress（任务进度：SAM2 逐帧报，MatAnyone2 只报开始/结束）。
+
+注意：`listModules` 只看模块文件夹在不在（`installed`），不看权重；
+权重状态是 `getModelStatus` 的事（`installed`/`supported`/`path`）。
 
 流程关键点：`importVideo` 不只读视频信息，还会把视频解成帧
 （`frame_dir`，视频旁边的 `<视频名>_frames` 文件夹），`sam2Track`
@@ -75,8 +81,13 @@ EXPORT_FRAME_MISMATCH（前景和 alpha 帧数不一样）、
 EXPORT_UNKNOWN_FORMAT（不支持的导出格式）、EXPORT_NO_OUT_DIR（没给导出目录）、
 EXPORT_BAD_PREFIX（文件名前缀不能用）、EXPORT_NOTHING_SELECTED（前景和
 alpha 都没勾）、EXPORT_NEEDS_BOTH（EXR/ProRes 必须同时有前景和 alpha）、
-EXPORT_NO_PILLOW（没装 Pillow）、BRIDGE_GONE（桥退出了）、
+MASK_VIDEO_SIZE_MISMATCH（代理 mask 尺寸和原片对不上）、
+MODEL_UNSUPPORTED（模型在 Phase 1 跑不了，如 MEMatte / BiRefNet）、
+VIDEO_UNREADABLE（视频读不到信息）、NO_PROBE_TOOL（既没有 ffprobe
+也没有 OpenCV，读不到视频信息）、BRIDGE_GONE（桥退出了，C++ 侧）、
 INTERNAL_ERROR（内部错误，看桥日志）、BAD_JSON（请求不是合法 JSON）。
+注意：EXPORT_NO_PILLOW 不存在——桥不发这个错码（Pillow 缺失时
+trimap 的 erode/dilate 0 会报错 PARAM_INVALID，见 bridge 实现）。
 
 ## 进程管理
 
@@ -92,8 +103,12 @@ INTERNAL_ERROR（内部错误，看桥日志）、BAD_JSON（请求不是合法 
 
 ## 模型检测
 
-启动时 `listModules` 扫一遍：模块文件夹在不在、权重在不在。
-缺哪个，哪个页置灰，tooltip 写清缺什么、去哪下。缺模块不影响打开软件。
+启动时 `listModules` 扫一遍模块文件夹在不在：缺 sam2 就藏起“粗选”页，
+缺 matanyone2 藏“抠像”页，缺 vitmatte 藏“精修”页（`setPageAvailable`
+是把导航项隐藏，不是置灰——AGENTS.md 里写的“灰掉那一页”和代码行为
+不一致，待 CC 定：要改成置灰还是改 AGENTS.md 的措辞）。权重状态另外
+由 `getModelStatus` 查，模型管理窗口里按模型显示“已安装/未安装”。
+缺模块不影响打开软件。
 
 ## 模板规矩
 
