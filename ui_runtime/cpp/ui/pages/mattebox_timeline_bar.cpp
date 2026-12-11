@@ -45,9 +45,11 @@ public:
 protected:
     void paintEvent(QPaintEvent *) override {
         QPainter painter(this);
-        painter.fillRect(rect(), QColor(26, 26, 30));
+        // 标尺底色跟主题走：深色保持现在的 (26,26,30)，浅色用模板 surface 色。
+        painter.fillRect(rect(), Theme::dark ? QColor(26, 26, 30) : Theme::surface);
         if (m_total <= 0) {
-            painter.setPen(QColor(140, 140, 140));
+            painter.setPen(Theme::dark ? QColor(140, 140, 140)
+                                       : Theme::secondaryTextColor());
             painter.drawText(rect(), Qt::AlignCenter, tr("没有帧"));
             return;
         }
@@ -72,7 +74,8 @@ protected:
                 break;
             }
         }
-        painter.setPen(QColor(150, 150, 150));
+        painter.setPen(Theme::dark ? QColor(150, 150, 150)
+                                   : Theme::secondaryTextColor());
         QFont font = painter.font();
         font.setPixelSize(11);
         painter.setFont(font);
@@ -81,7 +84,8 @@ protected:
             // 标尺刻度、入/出点线、播放头都走 PixelPaint::line：
             // 页面不准自己写 QPen/drawLine。
             PixelPaint::line(painter, QPointF(x, h - 8), QPointF(x, h),
-                             QColor(150, 150, 150), 1);
+                             Theme::dark ? QColor(150, 150, 150)
+                                         : Theme::secondaryTextColor(), 1);
             painter.drawText(QRect(x + 3, 2, 60, 14), Qt::AlignLeft | Qt::AlignTop,
                              QString::number(f));
         }
@@ -94,7 +98,8 @@ protected:
         const int px = frameToX(qBound(0, m_frame, m_total - 1));
         PixelPaint::line(painter, QPointF(px, 0), QPointF(px, h),
                          QColor(80, 160, 255), 2);
-        painter.setPen(Qt::white);
+        // 播放头帧号：深色底白字，浅色底深色字（白字在浅底上看不见）。
+        painter.setPen(Theme::dark ? Qt::white : Theme::text);
         painter.drawText(QRect(qBound(0, px - 24, w - 48), 2, 48, 14),
                          Qt::AlignCenter, QString::number(m_frame));
     }

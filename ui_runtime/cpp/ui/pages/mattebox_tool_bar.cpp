@@ -2,7 +2,7 @@
 //
 // 样式说明：胶囊条宽 60dp（CC 2026-12-11 14:05：72dp 有点大，收小一档；
 // 原来 v6 是 48dp 窄条，72dp 是按参考图放大的，现在 60dp 取中间），
-// 按钮 48dp、图标约 27dp、间距 10dp、上下留白 8dp。48dp 的按钮
+// 按钮 48dp 圆形、图标约 27dp、间距 10dp、上下留白 8dp。48dp 的按钮
 // 手指/鼠标都点得中，图标和按钮之间留白协调。选中态 = 模板 Primary
 // 外观（蓝色），未选中 = Plain；禁用置灰是 ActionButton 自带的。
 // 胶囊底在 paintEvent 里走 PixelPaint::roundedSurface 画（和查看器
@@ -88,6 +88,16 @@ void MatteBoxToolBar::setTools(const QList<MatteBoxToolItem> &tools) {
                                         ActionButton::Appearance::Plain,
                                         ActionButton::Density::Compact);
         button->setIconOnly(true);
+        // 圆形按钮（CC 2026-12-11：方形按钮的四个角会伸出胶囊的圆角边、
+        // 看着像被切掉一块；圆形贴着胶囊圆角就不会被切）。
+        // 几何上能放下：胶囊宽 60dp、顶端是半径 30dp 的半圆，48dp 圆
+        // 按钮圆心离半圆圆心只有 2dp（8dp 上留白 + 24dp 半径 - 30dp），
+        // 2 + 24 < 30，整圆都在胶囊里面；底部同理。
+        // 注意：模板 ActionButton 的圆形模式只认颜色样本当底色
+        // （不设样本就是透明），选中态的蓝色圆底靠 syncSelection 里
+        // 的 setColorSwatch 给；只调 setCircular 不给样本，选中态
+        // 的蓝底会丢（已实测踩过一次）。
+        button->setCircular(true);
         // 图标模式的按钮 sizeHint 是 (高, 高)，宽参数不起作用：
         // 必须再定高 48dp，按钮才是 48dp 见方的（参考图里那种方块），
         // 不然按钮只有 28dp 高、图标会溢出。
@@ -158,8 +168,12 @@ void MatteBoxToolBar::syncSelection() {
         auto *action = m_actions[i];
         action->setChecked(action->data().toString() == m_currentId);
         // 选中态 = 模板 Primary（蓝色高亮），未选中 = Plain。
+        // 圆形模式的底色只认颜色样本：选中给模板 accent 蓝圆底，
+        // 未选中清掉样本（透明底，只剩图标）；悬停时模板自己描边。
         m_buttons[i]->setAppearance(
             action->isChecked() ? ActionButton::Appearance::Primary
                                 : ActionButton::Appearance::Plain);
+        m_buttons[i]->setColorSwatch(action->isChecked() ? Theme::accent
+                                                         : QColor());
     }
 }

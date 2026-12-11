@@ -1841,3 +1841,45 @@ PNG + .ico；`icons/ui/light|dark` 建空目录（glob 找不到文件也能编�
 - 截图（1920×1080，Xvfb + picom）：50-matte-scrollbar-visible.png、
   51-matte-scrollbar-hidden.png、52-mainwindow-light.png、
   53-model-manager-light.png。
+
+## 2026-12-11 15:22 轮（badd2b7 之后，CC 定：浅色主题下查看器也变浅 + 悬浮工具栏按钮改圆形）
+
+- 浅色主题下查看器画布 + 时间轴标尺跟主题走（只动这两处底色和相关文字色）：
+  `mattebox_compare_viewer.cpp` 画布底深色保持 (20,20,24)、浅色用
+  Theme::background；“还没有视频”深色保持 (180,180,180)、浅色用
+  Theme::secondaryTextColor()；双窗口/擦除模式下 B 缺结果的空槽底深色
+  保持 (16,16,18)、浅色用 Theme::hover，文字同理。
+  `mattebox_timeline_bar.cpp` 标尺底深色保持 (26,26,30)、浅色用
+  Theme::surface；“没有帧”/刻度数字/刻度线深色保持原灰、浅色用
+  Theme::secondaryTextColor()；播放头帧号深色白字、浅色用 Theme::text
+  （白字在浅底上看不见，必须换）。
+  颜色全取模板 Theme 角色，没自己挑灰、没手写 QSS；深色像素值经
+  像素采样核对，和改前一模一样。
+- 悬浮工具栏按钮改圆形（CC 补充：上下两头按钮被胶囊圆角切掉一块）：
+  根因是 48dp 方形按钮在胶囊顶端半圆（半径 30dp）处，按钮半宽 24dp
+  大于该高度胶囊半宽约 20.4dp，四个角伸出胶囊轮廓。
+  改法用模板 ActionButton 自带的 setCircular(true)（不是新控件），
+  几何验算：圆心离半圆圆心 2dp，2 + 24 < 30，整圆在胶囊内，上下同理；
+  按钮 48dp、图标、间距 10dp、上下留白 8dp、胶囊圆角（宽一半）都不用动。
+  踩过的坑：模板圆形模式只认颜色样本当底色，不设样本就是透明，
+  只调 setCircular 会丢掉选中态蓝底（第一版实拍已确认丢了）；
+  所以 syncSelection 里选中时 setColorSwatch(Theme::accent)、未选中
+  清掉样本（QColor()），悬停时模板自己描边。实拍确认选中蓝圆回来了。
+- 实测（Xvfb + picom，1920×1080，真点标题栏太阳按钮切主题）：
+  浅色下画布变浅（像素采样 (216,226,238)，模板 background 经
+  applyColors 的 accent  tint，不是纯白）、标尺变浅
+  ((242,244,245))、“还没有视频”“没有帧”都是深灰字、看得清；
+  工具栏胶囊变浅、顶部蓝圆白图标、其余图标深色，上下两头按钮完整、
+  没有裁切。切回深色后画布 (20,20,24)、标尺 (26,26,30)、蓝圆原样，
+  默认仍留在深色。
+- 门禁：control / interaction 五个在干净 HEAD（badd2b7）上同样失败，
+  本轮改动与干净 HEAD 的违规集合排序后逐项相同，零新增（输出只是
+  顺序不同）；paint 契约通过；本地构建时临时把五个 check 换成
+  `cmake -E true`，构建完已用 `git checkout` 还原 CMakeLists，
+  提交里没有绕过（第一次替换时误吞了 `VERBATIM)` 导致 CMake 解析
+  失败，已还原重做，构建日志可查）。
+- Python 测试 107 过、3 跳过；Qt 6.8.2 编译通过，产物 15.5MB。
+- 截图（1920×1080，Xvfb + picom）：54-matte-toolbar-round-dark.png、
+  55-mainwindow-light.png、56-matte-toolbar-round-dark-back.png。
+- CC 15:24 说改完直接推：本轮本地提交后直接推，把 71e1634、3f41b4a、
+  badd2b7 和本轮提交一起推上去了，远程 HEAD 已核对一致。

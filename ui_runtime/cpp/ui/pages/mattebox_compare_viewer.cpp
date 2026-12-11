@@ -87,11 +87,13 @@ public:
 protected:
     void paintEvent(QPaintEvent *) override {
         QPainter painter(this);
-        painter.fillRect(rect(), QColor(20, 20, 24));
+        // 画布底色跟主题走：深色保持现在的 (20,20,24)，浅色用模板背景色。
+        painter.fillRect(rect(), Theme::dark ? QColor(20, 20, 24) : Theme::background);
         const QPixmap &a = source;
         const QPixmap &b = result;
         if (a.isNull() && b.isNull()) {
-            painter.setPen(QColor(180, 180, 180));
+            painter.setPen(Theme::dark ? QColor(180, 180, 180)
+                                       : Theme::secondaryTextColor());
             painter.drawText(rect(), Qt::AlignCenter,
                              tr("还没有视频：先在导入页拖入视频"));
             return;
@@ -122,7 +124,8 @@ protected:
                 }
             } else {
                 // B 缺结果：只把右边那格填暗 + 底部小 pill，不盖 A。
-                painter.fillRect(right, QColor(16, 16, 18));
+                // 浅色主题下用模板 hover 色当空槽底，不再是黑块。
+                painter.fillRect(right, Theme::dark ? QColor(16, 16, 18) : Theme::hover);
                 if (showLabels) {
                     drawPill(painter, right, tr("还没有结果：先跑一遍"), true, true);
                 }
@@ -190,8 +193,9 @@ protected:
                                 area.right() - qMax(splitX, area.left()) + 1,
                                 area.height());
             if (!bRegion.isEmpty()) {
-                painter.fillRect(bRegion, QColor(16, 16, 18));
-                painter.setPen(QColor(235, 235, 235));
+                painter.fillRect(bRegion, Theme::dark ? QColor(16, 16, 18) : Theme::hover);
+                painter.setPen(Theme::dark ? QColor(235, 235, 235)
+                                           : Theme::secondaryTextColor());
                 QFont font = painter.font();
                 font.setPixelSize(15);
                 painter.setFont(font);
