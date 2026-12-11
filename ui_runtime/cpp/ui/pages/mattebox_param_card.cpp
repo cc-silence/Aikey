@@ -5,12 +5,31 @@
 #include "mattebox_page_switch.h"
 #include "../controls/action_button.h"
 #include "../controls/scale_slider.h"
+#include "../controls/surface.h"
+#include "../theme/theme.h"
 #include <QAction>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QScrollArea>
 #include <QSlider>
 
 namespace PageShared {
+
+namespace {
+
+// 折叠动画要保住的滚动视口：卡在哪个滚动区里，就用那个滚动区
+// 的内容 widget（控制台页传自己同款）。找不到滚动区就传卡自己，
+// 和控制台页的用法一致。
+QWidget *scrollContentFor(QWidget *card) {
+    for (QWidget *w = card->parentWidget(); w; w = w->parentWidget()) {
+        if (auto *area = qobject_cast<QScrollArea *>(w)) {
+            return area->widget() ? area->widget() : card;
+        }
+    }
+    return card;
+}
+
+}  // namespace
 
 
 
@@ -19,24 +38,26 @@ namespace PageShared {
 // （CC 2026-12-10 晚上批准）：画面最大、参数进卡片、A/B 擦除是默认查看方式。
 // 实现放在第二个 namespace PageShared 块里，和上面第一个块是同一个命名空间。
 
-QGroupBox *makeParamCard(const QString &title, QWidget *parent,
-                         QVBoxLayout **contentOut) {
-    // 一张卡 = 一个 QGroupBox（标题栏 + 圆角边框，模板主题自带样式，
-    // 这里不写私有 QSS）。标题行是一整个 ActionButton（小箭头 + 标题字），
-    // 点哪都收起/展开卡身：展开是向下箭头（chevron），收起是向右箭头
-    // （chevron-right），和文件收藏夹的折叠箭头是同一套模板图标。
+Surface *makeParamCard(const QString &title, QWidget *parent,
+                       QVBoxLayout **contentOut) {
+    // 一张卡 = 一个模板 Surface（Kind::Settings，组件库里的 Default card，
+    // 圆角 + 描边 + 模板内边距，控制台页就是拿它当卡片用的）。
+    // 模板里没有带标题/折叠的现成参数卡片控件：UpdateCard 是更新专用
+    // （绑 UpdateController），ProxySettingsCard 是代理设置专用，
+    // 都不能直接当参数卡使；Surface 是模板的卡片底子，标题和折叠
+    // 按控制台页的做法自己拼——标题行是模板 ActionButton，折叠走
+    // 模板 Surface::setSectionExpanded。以前的 QGroupBox 版已经换掉。
+    // 标题行是一整个 ActionButton（小箭头 + 标题字），点哪都收起/展开
+    // 卡身：展开是向下箭头（chevron），收起是向右箭头（chevron-right），
+    // 和文件收藏夹的折叠箭头是同一套模板图标。
     // 以前标题前那个 ✓ 是 QGroupBox 的 checkable，看着像启用/禁用开关，
     // 容易误会成“关掉这张卡的功能”，已经拿掉了。
     // 折叠只是隐藏卡身，不改参数值，不禁用功能。
-    auto *card = new QGroupBox(parent);
-    auto *cardLayout = new QVBoxLayout(card);
-    // 第 4 轮（CC 2026-12-10 20:57：第 3 轮右面板太松了）：卡内边距
-    // 收到 12/10/12/12、卡身行距 8，按参考图密度收紧；第 3 轮的
-    // 20/16/20/20 + 行距 16 太稀，v2 的 8/6 又太挤，都不对。
-    // 标题现在是卡里面的一行（不是 QGroupBox 自带的框上标题），
-    // 上边距收到 8，标题行和卡身之间只留 4，卡才不显空。
-    cardLayout->setContentsMargins(12, 8, 12, 12);
-    cardLayout->setSpacing(4);
+    auto *card = new Surface(Surface::Kind::Settings, parent);
+    // 模板卡片默认内边距 16/14，太松：收紧到 12/12、行距 4，
+    // 和原来 QGroupBox 版的密度一致。
+    card->setContentInset(12);
+    card->setContentSpacing(4);
     auto *body = new QWidget(card);
     auto *bodyLayout = new QVBoxLayout(body);
     bodyLayout->setContentsMargins(0, 0, 0, 0);
@@ -52,11 +73,12 @@ QGroupBox *makeParamCard(const QString &title, QWidget *parent,
     headerRow->setContentsMargins(0, 0, 0, 0);
     headerRow->addWidget(toggle);
     headerRow->addStretch();
-    cardLayout->addLayout(headerRow);
-    cardLayout->addWidget(body);
-    QObject::connect(toggle, &ActionButton::clicked, card, [toggle, body, toggleAction] {
+    card->contentLayout()->addLayout(headerRow);
+    card->contentLayout()->addWidget(body);
+    QObject::connect(toggle, &ActionButton::clicked, card, [card, toggle, body, toggleAction] {
         const bool expanded = body->isVisible();
-        body->setVisible(!expanded);
+        // 模板的折叠动画（180ms，控制台页同款）：收起只剩标题行。
+        card->setSectionExpanded(body, scrollContentFor(card), !expanded);
         toggle->setGlyph(expanded ? QStringLiteral("chevron-right")
                                   : QStringLiteral("chevron"));
         toggleAction->setToolTip(
@@ -67,6 +89,27 @@ QGroupBox *makeParamCard(const QString &title, QWidget *parent,
         *contentOut = bodyLayout;
     }
     return card;
+}
+
+void styleHintLabel(QLabel *label) {
+    if (!label) {
+        return;
+    }
+    label->setWordWrap(true);
+    label->setFont(Theme::font(12));
+    label->setProperty("themeTextRole", QStringLiteral("secondary"));
+}
+
+QLabel *makeHintLabel(const QString &text, QWidget *parent) {
+    auto *label = new QLabel(parent);
+    styleHintLabel(label);
+    // 行距拉到 160%：富文本段落样式（不是 QSS），悬浮提示不受影响。
+    label->setTextFormat(Qt::RichText);
+    label->setText(QStringLiteral("<p style=\"line-height: 160%; margin: 0;\">") +
+                   text.toHtmlEscaped().replace(QLatin1Char('\n'),
+                                                QStringLiteral("<br>")) +
+                   QStringLiteral("</p>"));
+    return label;
 }
 
 

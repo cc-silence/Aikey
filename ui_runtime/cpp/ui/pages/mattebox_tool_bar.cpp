@@ -1,9 +1,10 @@
 // 竖工具栏实现。见 mattebox_tool_bar.h。
 //
-// 样式说明：胶囊条宽 72dp（参考图里浮在画面右侧的那条，按钮 56dp、
-// 图标约 32dp、间距 12dp、上下留白 8dp，比 v6 的 48dp 窄条大一圈，
-// 图标和间距都按参考图放大放宽）。选中态 = 模板 Primary 外观
-// （蓝色），未选中 = Plain；禁用置灰是 ActionButton 自带的。
+// 样式说明：胶囊条宽 60dp（CC 2026-12-11 14:05：72dp 有点大，收小一档；
+// 原来 v6 是 48dp 窄条，72dp 是按参考图放大的，现在 60dp 取中间），
+// 按钮 48dp、图标约 27dp、间距 10dp、上下留白 8dp。48dp 的按钮
+// 手指/鼠标都点得中，图标和按钮之间留白协调。选中态 = 模板 Primary
+// 外观（蓝色），未选中 = Plain；禁用置灰是 ActionButton 自带的。
 // 胶囊底在 paintEvent 里走 PixelPaint::roundedSurface 画（和查看器
 // 里 A/B 角标同一个画法），没有手写 QSS。
 
@@ -17,9 +18,9 @@
 #include <QVBoxLayout>
 
 namespace {
-constexpr int kBarWidthDp = 72;
-constexpr int kButtonSizeDp = 56;
-constexpr int kSpacingDp = 12;
+constexpr int kBarWidthDp = 60;
+constexpr int kButtonSizeDp = 48;
+constexpr int kSpacingDp = 10;
 constexpr int kPaddingDp = 8;
 }  // namespace
 
@@ -88,10 +89,10 @@ void MatteBoxToolBar::setTools(const QList<MatteBoxToolItem> &tools) {
                                         ActionButton::Density::Compact);
         button->setIconOnly(true);
         // 图标模式的按钮 sizeHint 是 (高, 高)，宽参数不起作用：
-        // 必须再定高 56dp，按钮才是 56dp 见方的（参考图里那种方块），
-        // 不然按钮只有 28dp 高、图标 32dp 会溢出。
+        // 必须再定高 48dp，按钮才是 48dp 见方的（参考图里那种方块），
+        // 不然按钮只有 28dp 高、图标会溢出。
         button->setDesignHeight(kButtonSizeDp);
-        button->setGlyphScale(160);  // 图标约 32dp：56dp 按钮里的字形放大
+        button->setGlyphScale(140);  // 图标约 28dp：48dp 按钮里的字形放大
         button->setToolTip(tip);
         m_layout->addWidget(button);
         m_buttons.append(button);

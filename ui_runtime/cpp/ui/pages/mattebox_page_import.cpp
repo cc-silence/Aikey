@@ -92,8 +92,9 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
             &ImportPage::onExportLogClicked);
     // 导入信息只占一行小字 + 一个按钮：以前的大信息框（MarkdownView）
     // 大半是空白，浪费画面，拿掉了。失败原因也写进这一行，不另开框。
-    m_importLine = new QLabel(tr("还没有导入视频：把视频拖进来，或点时间轴最右“▶ 选择视频”。"), this);
-    m_importLine->setWordWrap(true);
+    // 和“视频”卡里的提示一样走公用 makeHintLabel（12px、行距 160%）。
+    m_importLine = PageShared::makeHintLabel(
+        tr("还没有导入视频：把视频拖进来，或点时间轴最右“▶ 选择视频”。"), this);
     m_goSelectButton = PageShared::makeButton(
         nullptr, tr("去粗选页打点"),
         tr("视频已导入，去粗选页给第一帧打点、跟踪出 mask。"), false, this);
@@ -138,16 +139,20 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
 
     QVBoxLayout *videoCard = nullptr;
     auto *videoCardBox = PageShared::makeParamCard(tr("视频"), this, &videoCard);
-    auto *videoTip = new QLabel(tr("把视频拖进来，或点时间轴最右“▶ 选择视频”。\n"
-                                   "支持 MP4 / MOV / AVI / MKV 视频，"
-                                   "也支持 PNG / JPG / EXR 图片序列。"), this);
-    videoTip->setWordWrap(true);  // 不换行会被卡片裁掉（只剩“选”字）
+    // 提示文字统一走公用 makeHintLabel：12px、次要色、行距 160%，
+    // 别再各处自己 new QLabel 写说明（CC 2026-12-11 14:05：
+    // 以前 14px、行距紧，看着拥挤不舒适）。
+    auto *videoTip = PageShared::makeHintLabel(
+        tr("把视频拖进来，或点时间轴最右“▶ 选择视频”。\n"
+           "支持 MP4 / MOV / AVI / MKV 视频，"
+           "也支持 PNG / JPG / EXR 图片序列。"),
+        this);
     videoCard->addWidget(videoTip);
     m_videoInfo = new QLabel(this);
-    m_videoInfo->setWordWrap(true);
+    PageShared::styleHintLabel(m_videoInfo);
     videoCard->addWidget(m_videoInfo);
     m_sequenceInfo = new QLabel(this);
-    m_sequenceInfo->setWordWrap(true);
+    PageShared::styleHintLabel(m_sequenceInfo);
     videoCard->addWidget(m_sequenceInfo);
     shell.rightContent->addWidget(videoCardBox);
     QVBoxLayout *proxyCard = nullptr;
