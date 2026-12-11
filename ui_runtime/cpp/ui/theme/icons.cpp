@@ -94,7 +94,7 @@ QStringList Icons::names(){
     result.append(file.chopped(4));
   result.append({"check","chevron","chevron-up","chevron-down","chevron-left","sort","menu","cut","rename","back","forward","up","refresh","account",
                  "folder-artwork","file-artwork","archive-artwork","archive","star-filled","paste","lock","unlock",
-                 "server","import","terminal","play","stop","deployment","save",
+                 "server","import","terminal","play","pause","stop","deployment","save",
                  // MatteBox 的图标（竖工具栏 + 导航 + 动作）：Lucide 画的
                  // PNG 光栅，见 resources/icons/ui/，Icons::paint 里走
                  // RasterIcons::symbol，不再手画矢量分支。
@@ -127,6 +127,11 @@ void Icons::paint(QPainter &p, const QRectF &rect, const QString &name,
     QPainterPath outline;outline.moveTo(-7,-8);outline.lineTo(4,-8);outline.lineTo(7,-5);
     outline.lineTo(7,8);outline.lineTo(-7,8);outline.closeSubpath();p.drawPath(outline);
     p.drawRect(QRectF(-4,-8,7,5));p.drawRoundedRect(QRectF(-4,2,8,6),.5,.5);
+  }else if(name=="pause"){
+    // Lucide pause：两根竖条（模型管理每行下载的暂停小按钮用）。
+    p.setPen(QPen(color,1.2,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+    p.drawRoundedRect(QRectF(-6.5,-7,4.5,14),1.,1.);
+    p.drawRoundedRect(QRectF(2,-7,4.5,14),1.,1.);
   }else if(name=="stop"||name=="deployment"){
     p.setPen(QPen(color,1.2,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
     if(name=="stop")p.drawRoundedRect(QRectF(-6.5,-6.5,13,13),2.,2.);

@@ -893,11 +893,24 @@ void FramelessWindow::setPinned(bool pinned){
 #endif
     if(m_presentedSize==size())syncShadowPresentation();
 }
+#if !defined(Q_OS_WIN) && defined(FRAMELESS_NATIVE_HAS_X11_SHAPE)
+static bool x11CompositorRunning();
+#endif
 int FramelessWindow::shadowInset() const{
 #ifdef Q_OS_WIN
     return 0;
 #else
-    return m_customChrome&&!isMaximized()&&!isFullScreen()?38:0;
+    if(!m_customChrome||isMaximized()||isFullScreen())return 0;
+#if defined(FRAMELESS_NATIVE_HAS_X11_SHAPE)
+    // 没合成器时（Xvfb、无合成器的 X11）半透明阴影没地方合成：
+    // 以前留着 38px inset 不画阴影、整窗填底色，结果弹窗外面围着
+    // 一圈实心深色黑框（CC 2026-12-11 两次截图指出）。现在 inset
+    // 直接给 0，窗口就等于内容本身大小，边缘就是内容边缘，后面
+    // 主窗口正常露出来。真实 Linux 桌面有合成器，阴影照常；
+    // Windows 上 inset 本来就是 0，不受影响。
+    if(!x11CompositorRunning())return 0;
+#endif
+    return 38;
 #endif
 }
 void FramelessWindow::ensureNativeWindow(){
@@ -1231,14 +1244,9 @@ void FramelessWindow::paintEvent(QPaintEvent *){
     Theme::paintField(p,rect(),this);
 #else
     const int inset=shadowInset();
-    if(inset>0&&!x11CompositorRunning()){
-        // 没合成器时（Xvfb、无合成器的 X11），窗口的半透明阴影没有
-        // 地方合成，直接渲成纯黑：弹窗外面就多一圈黑框。阴影不画，
-        // 整窗按底色不透明填满，内容还在 inset 里面，位置不动。
-        // Windows 上 inset 本来就是 0，走不到这里；真实 Linux 桌面
-        //（GNOME/KDE/XFCE 都默认开合成）阴影照常画，不受影响。
-        p.fillRect(rect(),Theme::background);
-    }else if(inset>0){
+    // 没合成器时 shadowInset() 已经是 0（见上），这里 inset>0 只剩
+    // 有合成器的情况，阴影照常画。
+    if(inset>0){
         WindowShadowPaint::paint(p,QRectF(rect()),inset,Theme::windowCornerRadius);
     }
     Theme::paintField(p,rect().adjusted(inset,inset,-inset,-inset),this);
