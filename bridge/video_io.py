@@ -11,8 +11,8 @@ import os
 import subprocess
 
 from common import (
-    BridgeError, _as_float, _as_int, _expand_pattern, log, module_dir,
-    require_model, require_module,
+    BridgeError, _as_float, _as_int, _check_str, _expand_pattern, log,
+    module_dir, require_model, require_module,
 )
 from process_tools import _pid_alive, _remove_quiet
 from task_control import _check_stop, _run_interruptible, _set_partial
@@ -57,6 +57,49 @@ def _copy_sequence_frame_proxy(src, dest, proxy):
             "EXR 帧 Pillow 读不了，要装 ffmpeg 才能用代理。" % (src, e))
 
 
+def _natural_key(name):
+    """自然排序键：frame_1 < frame_2 < frame_10。
+    以前纯字典序，frame_10 排在 frame_2 前面，没补零的序列
+    导进来帧序是乱的，抠出来全程跳帧还不报错（第二轮实测）。"""
+    import re
+    return [int(part) if part.isdigit() else part
+            for part in re.split(r"(\d+)", name)]
+
+
+def _validate_sequence_frames(chosen):
+    """序列帧真验一遍再拷：坏 PNG（文本改名）以前直接拷进帧文件夹
+    当导入成功，后面跟踪才炸；尺寸不一致的帧混进来也一样。
+    Pillow 读得了的（PNG/JPG）逐帧验完整性 + 尺寸一致；
+    EXR Pillow 读不了，靠后面 ffmpeg 转 PNG 时验。
+    没装 Pillow 就跳过（拷 PNG 本身不需要它），不拦正常导入。"""
+    try:
+        from PIL import Image
+    except ImportError:
+        return
+    size = None
+    for src in chosen:
+        if src.lower().endswith(".exr"):
+            continue
+        try:
+            with Image.open(src) as img:
+                img.verify()
+            with Image.open(src) as img:
+                cur = img.size
+        except Exception:
+            raise BridgeError(
+                "SEQUENCE_FRAME_CORRUPT",
+                "这帧图片读不出来，文件可能坏了：%s\n"
+                "换一帧好文件再导入；PNG/JPG 改名冒充的也不行。" % src)
+        if size is None:
+            size = cur
+        elif cur != size:
+            raise BridgeError(
+                "SEQUENCE_FRAME_MISMATCH",
+                "序列帧尺寸不一致：%s 是 %dx%d，前面的是 %dx%d。\n"
+                "一个序列所有帧必须同尺寸，先检查是不是混进了别的片子的帧。"
+                % (src, cur[0], cur[1], size[0], size[1]))
+
+
 def _import_image_sequence(params, seq_files, path):
     """图片序列当素材导入：返回和视频导入一样的 info（frame_dir /
     frame_count / first_frame / fps / frames），界面不用分两路。
@@ -65,6 +108,17 @@ def _import_image_sequence(params, seq_files, path):
     import tempfile
 
     if seq_files:
+        if not isinstance(seq_files, list) or not all(
+                isinstance(f, str) for f in seq_files):
+            raise BridgeError(
+                "PARAM_INVALID",
+                "sequence_files 必须是图片文件路径的列表，收到的是：%r。"
+                % (seq_files,))
+        if len(set(seq_files)) != len(seq_files):
+            raise BridgeError(
+                "PARAM_INVALID",
+                "序列里有重复的文件：同一帧选了两次，帧数会多算，"
+                "去掉重复的再导入。")
         # 不存在的文件/不是图片的文件要报出来，别静默丢弃或拷成
         # frame_*.png 假成功（核心实测 P1）。
         missing = [f for f in seq_files if not os.path.isfile(f)]
@@ -78,7 +132,7 @@ def _import_image_sequence(params, seq_files, path):
             raise BridgeError(
                 "NOT_A_SEQUENCE",
                 "序列里混了不是图片的文件：%s\n只认 PNG / JPG / EXR。" % bad[0])
-        files = sorted(seq_files)
+        files = sorted(seq_files, key=lambda f: _natural_key(os.path.basename(f)))
         base_dir = os.path.dirname(files[0]) if files else ""
         stem = os.path.basename(base_dir) if base_dir else "sequence"
     else:
@@ -86,7 +140,7 @@ def _import_image_sequence(params, seq_files, path):
         stem = os.path.basename(os.path.normpath(path)) or "sequence"
         files = []
         try:
-            names = sorted(os.listdir(path))
+            names = sorted(os.listdir(path), key=_natural_key)
         except OSError:
             raise BridgeError("FILE_NOT_FOUND", "打不开这个文件夹：%s" % path)
         for name in names:
@@ -98,7 +152,10 @@ def _import_image_sequence(params, seq_files, path):
             "NOT_A_SEQUENCE",
             "这里面没有图片序列帧：%s\n只认 PNG / JPG / EXR，文件名按顺序排"
             "（比如 frame_0001.png、frame_0002.png……）。" % (path or base_dir))
-    fps = _as_float(params, "fps", 25.0, 0.1, 240.0, "帧率") if params.get("fps") else 25.0
+    # fps 给了就必须合法：以前 fps=0 被当成没给、静默按 25 算，
+    # 时长和导出帧率全错位还不提示。
+    fps = _as_float(params, "fps", 25.0, 0.1, 240.0, "帧率") \
+        if params.get("fps") is not None else 25.0
     # 代理对图片序列同样生效（以前序列导入根本不看 proxy，选了 1/2
     # 还是原尺寸拷进来，界面不提示、显存照样爆）。先校验再动文件。
     proxy = params.get("proxy", "none")
@@ -118,9 +175,12 @@ def _import_image_sequence(params, seq_files, path):
             "PARAM_INVALID",
             "起始帧 %d 超出范围：这个序列总共只有 %d 帧（0 到 %d）。"
             % (start0, len(files), len(files) - 1))
+    end_clamped = False
     if end0 >= len(files):
         end0 = len(files) - 1
+        end_clamped = True
     chosen = files[start0:] if end0 < 0 else files[start0:end0 + 1]
+    _validate_sequence_frames(chosen)
     frame_dir = os.path.join(os.path.dirname(base_dir) or ".", stem + "_frames")
     os.makedirs(frame_dir, exist_ok=True)
     _set_partial(video=path or base_dir, frame_dir=frame_dir)
@@ -185,9 +245,13 @@ def _import_image_sequence(params, seq_files, path):
         "codec": "sequence",
         "proxy": proxy,
     }
+    if end_clamped:
+        info["warning"] = "结束帧超过总帧数，已按最后一帧处理。"
     if fps and len(chosen) / fps > 10:
-        info["warning"] = ("这段序列 %.1f 秒，超过 10 秒：建议先切成 5-10 秒一段跑，"
-                           "显存和稳定性都好很多。" % (len(chosen) / fps))
+        _warn = ("这段序列 %.1f 秒，超过 10 秒：建议先切成 5-10 秒一段跑，"
+                 "显存和稳定性都好很多。" % (len(chosen) / fps))
+        info["warning"] = (info["warning"] + " " + _warn
+                           if info.get("warning") else _warn)
     return info
 
 
@@ -195,9 +259,14 @@ def _parse_frame_rate(text):
     """ffprobe 的 "30000/1001" → 29.97；"0/0"/缺失/坏值回 0.0。"""
     try:
         num, den = str(text).split("/")
-        return float(num) / float(den) if float(den) else 0.0
-    except (TypeError, ValueError, ZeroDivisionError):
+        value = float(num) / float(den) if float(den) else 0.0
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
         return 0.0
+    # "nan/1"、"inf/1" 这种坏值以前原样进回包，JSON 里写出 NaN
+    # 字面量，C++ 解析整行失败。
+    if value != value or abs(value) == float("inf") or value < 0:
+        return 0.0
+    return value
 
 
 def _parse_duration(*values):
@@ -229,6 +298,16 @@ def _parse_nb_frames(nb_frames, duration, fps):
 
 def do_import_video(params):
     path = params.get("path", "")
+    if path is not None:
+        _check_str(path, "视频路径", code="FILE_NOT_FOUND")
+    # 帧范围/代理先验再探文件：以前探完、抽完预览才在解帧里验，
+    # 参数写错也要白等一轮 ffprobe。
+    _as_int(params, "start_frame", 0, 0, 10 ** 9, "起始帧")
+    _as_int(params, "end_frame", -1, -1, 10 ** 9, "结束帧")
+    if params.get("proxy", "none") not in ("none", "half", "quarter"):
+        raise BridgeError("PARAM_INVALID",
+                          "代理模式只能是 none / half / quarter，收到的是：%s"
+                          % params.get("proxy"))
     # 图片序列（序列帧）导入：拖进来的是一个文件夹，或一串图片文件，
     # 不是视频。帧按文件名排序拷进帧文件夹（frame_%04d.png），
     # 时间轴按帧数走；帧率默认 25（界面没给就按 25 算，时长 = 帧数/帧率）。

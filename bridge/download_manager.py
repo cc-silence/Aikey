@@ -178,8 +178,19 @@ class DownloadTask:
             else:
                 mode = "ab"
             content_length = resp.headers.get("Content-Length")
+            expected_total = None
             if content_length:
-                self.total = resume_from + int(content_length)
+                try:
+                    expected_total = resume_from + int(content_length)
+                    if expected_total < resume_from:
+                        expected_total = None
+                except (TypeError, ValueError):
+                    # 服务器回了个坏 Content-Length（非数字）：以前
+                    # int() 抛 ValueError 打崩下载线程，状态永远卡在
+                    # downloading、并行名额也不释放（第二轮实测）。
+                    expected_total = None
+            if expected_total:
+                self.total = expected_total
             self.downloaded = resume_from
             last_time = time.time()
             last_bytes = resume_from
@@ -210,6 +221,11 @@ class DownloadTask:
                     # 不再查一次就把这块写进去——旧线程写完这 256KB 才退，
                     # 新任务又从断点续传，文件中间就多一块垃圾，
                     # 大小校验的 1MB 容差还发现不了（见 R11-1）。
+                    # 暂停同理：read 卡住期间点了暂停，这块先攥在手里
+                    # 等继续再写，不然界面说暂停了进度还在涨。
+                    while self._pause.is_set() and not self._stop.is_set() \
+                            and self._gen == gen:
+                        time.sleep(0.2)
                     if self._stop.is_set() or self._gen != gen:
                         break
                     f.write(chunk)
@@ -225,7 +241,23 @@ class DownloadTask:
                         last_report = now
                         self._report()
             self._report()  # 结束时补报一次，别让进度停在 99%
-        return not self._stop.is_set() and self._gen == gen
+        if self._stop.is_set() or self._gen != gen:
+            return False
+        # 服务器中途断开（Content-Length 说 500KB、只给了 1KB 就关）：
+        # read() 回空和正常下完长得一模一样，以前直接当下完，
+        # 没 size_mb/sha 的模型就把截断文件当权重装上（第二轮实测）。
+        # .part 留着，换下一个源/重试时从断点续。
+        got = os.path.getsize(self.part) if os.path.exists(self.part) else 0
+        if got == 0:
+            raise DownloadError(
+                "这个源下回来的是空文件：%s\n换下一个源试，或者检查链接。"
+                % url)
+        if expected_total and got < expected_total:
+            raise DownloadError(
+                "下载中途断了：应该有 %.1f MB，只下到 %.1f MB。"
+                "已下的部分留着，换源/重试会从断点接着下。"
+                % (expected_total / 1000000, got / 1000000))
+        return True
 
     def _verify(self):
         sha = self.model.get("sha256")
@@ -236,6 +268,14 @@ class DownloadTask:
     def _run(self):
         try:
             self._run_inner()
+        except Exception as e:  # noqa: BLE001 - 线程崩了状态不能卡死
+            # 没预料到的异常（坏响应头、磁盘错误等）以前直接打崩
+            # 线程：状态永远 downloading、队列名额不释放、界面无提示。
+            if self.status not in ("done", "cancelled"):
+                self.status = "error"
+                self.error = ("下载失败：%s\n检查网络和磁盘后重试；"
+                              "已下的部分留着，能断点续传。" % e)
+                self._report()
         finally:
             if self.on_done:
                 self.on_done(self)
@@ -385,6 +425,12 @@ class DownloadTask:
             has_next = index + 1 < len(urls)
             try:
                 if self._download_from(url):
+                    _got0 = (os.path.getsize(self.part)
+                             if os.path.exists(self.part) else 0)
+                    if _got0 == 0:
+                        errors.append("%s下回来的是空文件。" % label)
+                        self._note_switch(errors[-1], has_next, index, len(urls))
+                        continue
                     expected = self.model.get("size_mb")
                     if expected:
                         got = os.path.getsize(self.part) if os.path.exists(self.part) else 0
@@ -406,10 +452,16 @@ class DownloadTask:
                         # B11：没 SHA 的模型不要谎称“已校验”。
                         self.sha256_verified = bool(self.model.get("sha256"))
                         os.replace(self.part, self.dest)
+                        if self.sha256_verified:
+                            _check_note = "，SHA256 校验通过"
+                        elif expected:
+                            _check_note = ("，大小校验通过，目录里没有 "
+                                           "SHA256 没法验哈希")
+                        else:
+                            _check_note = ("，目录里没写大小和 SHA256，"
+                                           "只能确认下到了非空文件")
                         self.message = ("下载完成（%s）%s。" % (
-                            label,
-                            "，SHA256 校验通过" if self.sha256_verified
-                            else "，大小校验通过，目录里没有 SHA256 没法验哈希"))
+                            label, _check_note))
                         self.error = ""
                         self.status = "done"
                         self._report()
@@ -579,6 +631,8 @@ class DownloadManager:
         return result
 
     def pause(self, model_id):
+        if not isinstance(model_id, str):
+            return None
         task = self._tasks.get(model_id)
         if task:
             # 还在排队、线程还没起：先从队列里拿掉再暂停。
@@ -593,6 +647,8 @@ class DownloadManager:
         return task
 
     def cancel(self, model_id):
+        if not isinstance(model_id, str):
+            return None
         task = self._tasks.get(model_id)
         if task:
             # 还在排队、线程还没起：直接从队列里拿掉，否则空位永远等不到它。
@@ -603,7 +659,7 @@ class DownloadManager:
         return task
 
     def status(self, model_id):
-        task = self._tasks.get(model_id)
+        task = self._tasks.get(model_id) if isinstance(model_id, str) else None
         if task is None:
             return {"status": "idle", "downloaded": 0, "total": 0,
                     "speed_bps": 0, "error": "", "message": "",

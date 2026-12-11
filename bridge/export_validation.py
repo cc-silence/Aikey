@@ -10,7 +10,7 @@ import os
 
 import exporters
 from common import (
-    BridgeError, _expand_pattern,
+    BridgeError, _as_bool, _check_str, _expand_pattern,
 )
 from process_tools import _pid_alive  # noqa: F401  (_pid_alive 供测试/兼容保留)
 from task_control import _set_partial, _task_paused, current_stop_event
@@ -58,11 +58,17 @@ def _validate_export_params(params):
                           "文件名前缀不是文字：%r，前缀只能用字母、数字、中文、"
                           "下划线、横杠、空格。" % (prefix,))
     if (not prefix or prefix in (".", "..") or ".." in prefix.split(os.sep)
-            or any(c in _PREFIX_BAD for c in prefix)):
+            or any(c in _PREFIX_BAD for c in prefix)
+            or any(ord(c) < 32 or ord(c) == 127 for c in prefix)
+            or prefix != prefix.strip() or prefix.endswith(".")
+            or len(prefix.encode("utf-8")) > 100):
+        # 控制字符/换行、首尾空格、结尾的点在 Windows 上会被系统
+        # 改名或直接拒绝；前缀太长写文件时才炸 ENAMETOOLONG。
         raise BridgeError("EXPORT_BAD_PREFIX",
                           "文件名前缀不能用：%r\n前缀只能用字母、数字、中文、"
                           "下划线、横杠、空格，不能带 / \\ : * ? \" < > |，"
-                          "也不能是 ..。" % prefix)
+                          "也不能是 ..、不能带换行/控制字符、不能以空格或点结尾，"
+                          "长度别超过 100 字节。" % prefix)
     raw_fps = params.get("fps", 25)
     # 帧率支持小数（23.976 / 29.97 这种广播帧率）：以前只认整数，
     # 23.976 直接被拦、或被 int() 截成 23，导出来音画就对不上了。
@@ -120,6 +126,10 @@ def _validate_export_params(params):
 def do_export(params):
     fg_pattern = params.get("fg_pattern", "")
     alpha_pattern = params.get("alpha_pattern", "")
+    if fg_pattern is not None:
+        _check_str(fg_pattern, "前景序列路径", code="EXPORT_NO_INPUT")
+    if alpha_pattern is not None:
+        _check_str(alpha_pattern, "alpha 序列路径", code="EXPORT_NO_INPUT")
     if not fg_pattern or not alpha_pattern:
         raise BridgeError("EXPORT_NO_INPUT",
                           "导出没有输入：先在抠像页跑出前景 + alpha 序列再导出。")
@@ -128,12 +138,8 @@ def do_export(params):
     _set_partial(out_dir=out_dir, format=fmt, prefix=prefix)
     # 前景/alpha 勾选：只对 PNG 序列有意义（能单导一边）；
     # EXR 是前景+alpha 合成的一个文件、ProRes 必须两路都有，缺一边就报错。
-    export_fg = params.get("export_fg", True)
-    export_alpha = params.get("export_alpha", True)
-    if isinstance(export_fg, str):
-        export_fg = export_fg.lower() in ("1", "true", "yes")
-    if isinstance(export_alpha, str):
-        export_alpha = export_alpha.lower() in ("1", "true", "yes")
+    export_fg = _as_bool(params, "export_fg", True, "导出前景开关")
+    export_alpha = _as_bool(params, "export_alpha", True, "导出 alpha 开关")
     if not export_fg and not export_alpha:
         raise BridgeError("EXPORT_NOTHING_SELECTED",
                           "前景和 alpha 都没勾：至少勾一个再导出。")
@@ -144,7 +150,13 @@ def do_export(params):
             "写不出来；只想导一边请换 PNG 序列。"
             % ("EXR" if fmt == "exr_sequence" else "ProRes 4444",
                "EXR" if fmt == "exr_sequence" else "ProRes 4444"))
-    os.makedirs(out_dir, exist_ok=True)
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError as e:
+        raise BridgeError(
+            "EXPORT_NO_OUT_DIR",
+            "导出目录建不出来：%s\n%s\n换个能写的文件夹再导出。"
+            % (out_dir, e))
     # 导出范围：只导时间轴入/出点那段（段内帧号，默认整段）。
     # in_frame/out_frame 是导出页时间轴的范围，记在工程 rangeIn/rangeOut。
     in_frame = params.get("in_frame", 0)
@@ -191,6 +203,8 @@ def do_export(params):
             code = "EXPORT_TOOL_MISSING"
         elif "尺寸不一致" in msg:
             code = "EXPORT_FRAME_MISMATCH"
+        elif "读不出来" in msg or "文件可能坏了" in msg:
+            code = "EXPORT_FRAME_CORRUPT"
         elif "没找到" in msg and "序列" in msg:
             code = "EXPORT_NO_FRAMES"
         else:
@@ -208,6 +222,13 @@ def _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
     def _slice(files):
         if not files:
             return files
+        if in_frame >= len(files):
+            # 文件明明在、只是入点超出段尾：以前报“没找到序列文件
+            # （0 帧）”，用户会去查抠像输出，白查。
+            raise BridgeError(
+                "PARAM_INVALID",
+                "导出入点第 %d 帧超出范围：这段只有 %d 帧（0 到 %d），"
+                "把入点往前挪。" % (in_frame, len(files), len(files) - 1))
         end = len(files) if out_frame < 0 else min(out_frame + 1, len(files))
         return files[in_frame:end]
 
@@ -269,11 +290,9 @@ def _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
         result = {"files": written, "frames": len(written), "fps": fps, "out_path": out_dir}
     # MP4 预览（导出页勾选时才出）：黑底合成，只看效果，不当正式输出。
     # 格式本身就是 MP4 预览时不再重复出一份。
-    preview_mp4 = params.get("preview_mp4", False)
     if fmt == "mp4_preview":
         return result
-    if isinstance(preview_mp4, str):
-        preview_mp4 = preview_mp4.lower() in ("1", "true", "yes")
+    preview_mp4 = _as_bool(params, "preview_mp4", False, "MP4 预览开关")
     if preview_mp4:
         # B-M4/C-S5：MP4 预览只是“看效果”，它失败不能把已经导好的
         # PNG/EXR/ProRes 也算失败——以前预览一炸整个导出回包都是错，

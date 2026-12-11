@@ -185,20 +185,35 @@ def _check_pair_sizes(fg_files, alpha_files):
     写的时候 _load_pair 还会再验一遍，以防中途文件被换掉。"""
     from PIL import Image
     for fg_path, al_path in zip(fg_files, alpha_files):
-        with Image.open(fg_path) as fg_img, Image.open(al_path) as al_img:
-            if fg_img.size != al_img.size:
-                raise ValueError(
-                    "前景和 alpha 尺寸不一致：%s 是 %s，%s 是 %s，"
-                    "先检查抠像输出，别硬转。"
-                    % (fg_path, fg_img.size, al_path, al_img.size))
+        try:
+            with Image.open(fg_path) as fg_img:
+                fg_size = fg_img.size
+                fg_img.verify()  # 头对、身子截断的坏帧也要在这里拦
+            with Image.open(al_path) as al_img:
+                al_size = al_img.size
+                al_img.verify()
+        except Exception:
+            raise ValueError(
+                "有一帧读不出来，文件可能坏了：%s / %s\n"
+                "先检查抠像输出，坏帧重跑那一段再导出。" % (fg_path, al_path))
+        if fg_size != al_size:
+            raise ValueError(
+                "前景和 alpha 尺寸不一致：%s 是 %s，%s 是 %s，"
+                "先检查抠像输出，别硬转。"
+                % (fg_path, fg_size, al_path, al_size))
 
 
 def _load_pair(fg_path, al_path):
     """读一对前景/alpha 图。尺寸不一致直接报错，不写半截文件。"""
     from PIL import Image
     import numpy as np
-    fg = np.asarray(Image.open(fg_path).convert("RGB"))
-    al = np.asarray(Image.open(al_path).convert("L"))
+    try:
+        fg = np.asarray(Image.open(fg_path).convert("RGB"))
+        al = np.asarray(Image.open(al_path).convert("L"))
+    except Exception:
+        raise ValueError(
+            "有一帧读不出来，文件可能坏了：%s / %s\n"
+            "先检查抠像输出，坏帧重跑那一段再导出。" % (fg_path, al_path))
     if fg.shape[:2] != al.shape[:2]:
         raise ValueError("前景和 alpha 尺寸不一致：%s 是 %s，%s 是 %s，"
                          "先检查抠像输出，别硬转。"
@@ -247,11 +262,17 @@ def write_png_sequence(fg_files, alpha_files, out_dir, prefix, start=0,
             al_out = os.path.join(out_dir, "%s_alpha_%04d.png" % (prefix, idx))
             _Image.fromarray(al).save(al_out)
         elif which == "fg":
-            fg = _np.asarray(_Image.open(fg_path).convert("RGB"))
+            try:
+                fg = _np.asarray(_Image.open(fg_path).convert("RGB"))
+            except Exception:
+                raise ValueError("有一帧读不出来，文件可能坏了：%s" % fg_path)
             fg_out = os.path.join(out_dir, "%s_fg_%04d.png" % (prefix, idx))
             _Image.fromarray(fg).save(fg_out)
         else:  # alpha
-            al = _np.asarray(_Image.open(al_path).convert("L"))
+            try:
+                al = _np.asarray(_Image.open(al_path).convert("L"))
+            except Exception:
+                raise ValueError("有一帧读不出来，文件可能坏了：%s" % al_path)
             al_out = os.path.join(out_dir, "%s_alpha_%04d.png" % (prefix, idx))
             _Image.fromarray(al).save(al_out)
         written.append((fg_out, al_out))

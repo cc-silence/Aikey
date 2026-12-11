@@ -216,14 +216,53 @@ def _as_float(params, key, default, minimum, maximum, label):
 
 
 
+def _as_bool(params, key, default, label):
+    """取布尔参数：只认 true/false、0/1、"true"/"false"/"1"/"0"/
+    "yes"/"no"。以前 "banana" 这类字符串被当成 False 静默吞掉——
+    用户勾了前景却导不出，还不知道为什么。认不出来就报 PARAM_INVALID。"""
+    raw = params.get(key, default)
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str) and raw.strip().lower() in (
+            "1", "true", "yes", "0", "false", "no"):
+        return raw.strip().lower() in ("1", "true", "yes")
+    raise BridgeError("PARAM_INVALID",
+                      "参数 %s 必须是开/关（true/false），收到的是：%s。"
+                      % (label, _short(raw)))
+
+
+def _check_str(value, label, code="PARAM_INVALID"):
+    """路径/名字类参数必须是字符串：列表/数字传进来时 os.path.*
+    会抛英文 TypeError 冒泡成 INTERNAL_ERROR，先在这里讲清楚。"""
+    if not isinstance(value, str):
+        raise BridgeError(code, "%s 必须是文字路径，收到的是：%s。"
+                          % (label, _short(value)))
+    return value
+
+
 _emit_lock = threading.Lock()
+
+
+def _sanitize_json(obj):
+    """NaN/Infinity 不是合法 JSON：json.dumps 默认会写出 NaN 字面量，
+    C++ 侧解析整行失败、回包丢失。非有限浮点一律换成 None。"""
+    if isinstance(obj, float):
+        return obj if (obj == obj and abs(obj) != float("inf")) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
 
 
 def _emit(obj):
     # 多线程都会调（下载回调 + runner 进度转发）：加锁，别让两行 JSON
     # 交错写坏一行，界面解析不到就丢事件。
     with _emit_lock:
-        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        sys.stdout.write(json.dumps(_sanitize_json(obj), ensure_ascii=False,
+                                    allow_nan=False) + "\n")
         sys.stdout.flush()
 
 

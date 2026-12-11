@@ -207,6 +207,15 @@ def _error_response(req_id, method, params, e, task=None):
             "路径太长了，写不进去：%s\n"
             "Windows 路径上限是 260 个字符，把视频/输出目录挪到"
             "磁盘根目录下短路径再试。" % e)
+    elif isinstance(e, OSError) and e.errno in (
+            errno.ENOTDIR, errno.EISDIR, errno.EROFS, errno.ELOOP,
+            errno.EINVAL, errno.ENOENT):
+        # 路径不对类（输出目录填在文件下面、目录是只读的……）：
+        # 以前冒泡成英文 INTERNAL_ERROR，用户看不懂哪错了。
+        code, message = "PATH_INVALID", (
+            "路径用不了：%s\n"
+            "检查一下选的文件夹对不对：是不是选到了文件下面、"
+            "只读目录，或者路径里有不存在的上级文件夹。" % e)
     else:
         log("method %s failed: %r" % (method, e))
         code, message = "INTERNAL_ERROR", "内部错误：%s（看桥日志）" % e
@@ -319,6 +328,14 @@ def dispatch_request(req):
                          "message": "请求 id 必须是整数，收到的是：%r" % (req_id,)}})
         return
     method = req.get("method", "")
+    if not isinstance(method, str):
+        # method 是列表/对象时 METHODS.get() 抛 unhashable，
+        # 以前直接打崩整个桥进程，界面跟着断连（第二轮实测）。
+        _emit({"id": req_id, "ok": False,
+               "error": {"code": "BAD_JSON",
+                         "message": "请求 method 必须是文字，收到的是：%s"
+                         % type(method).__name__}})
+        return
     params = req.get("params") or {}
     if not isinstance(params, dict):
         _emit({"id": req_id, "ok": False,
@@ -369,7 +386,17 @@ def main():
             _emit({"id": None, "ok": False,
                    "error": {"code": "BAD_JSON", "message": "请求不是合法 JSON"}})
             continue
-        dispatch_request(req)
+        try:
+            dispatch_request(req)
+        except Exception as e:  # noqa: BLE001 - 一行坏请求不能打崩桥
+            log("dispatch failed: %r" % (e,))
+            try:
+                _emit({"id": req.get("id") if isinstance(req, dict) else None,
+                       "ok": False,
+                       "error": {"code": "INTERNAL_ERROR",
+                                 "message": "内部错误：%s（看桥日志）" % e}})
+            except Exception:
+                pass
     log("MatteBox bridge exiting (stdin closed)")
 
 

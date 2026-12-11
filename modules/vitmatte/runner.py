@@ -32,6 +32,8 @@ def main():
         payload = json.load(sys.stdin)
     except ValueError:
         fail("输入不是合法 JSON。")
+    if not isinstance(payload, dict):
+        fail("输入必须是一个 JSON 对象，收到的是：%s" % type(payload).__name__)
     model_path = payload.get("model_path", "")
     if not os.path.isfile(model_path) and not os.path.isdir(model_path):
         fail("ViTMatte 权重不存在：%s\n去模型管理里下载对应模型再试。" % model_path)

@@ -78,7 +78,24 @@ def _morph(mask, kernel, erode):
 
 
 def make_trimap(mask, threshold=0.5, core_erode=10, outer_dilate=10):
-    """mask：0-1 浮点或 0-255 uint8 的粗 mask。返回 uint8 trimap。"""
+    """mask：0-1 浮点或 0-255 uint8 的粗 mask。返回 uint8 trimap。
+    参数先验：NaN 阈值以前炸英文 ValueError、负数腐蚀被静默当
+    不做、10^6 的核在 Pillow 兜底里循环十几万次把界面卡死、
+    三维 mask 返回三维 trimap 悄悄错下去（第二轮实测）。"""
+    mask = np.asarray(mask)
+    if mask.ndim != 2:
+        raise ValueError("mask 必须是二维灰度图，收到的是 %d 维。" % mask.ndim)
+    try:
+        threshold = float(threshold)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("trimap 阈值不是数字：%r" % (threshold,))
+    if threshold != threshold or abs(threshold) == float("inf") \
+            or not 0.0 <= threshold <= 1.0:
+        raise ValueError("trimap 阈值只能在 0 到 1 之间，收到的是：%s" % threshold)
+    for _name, _v in (("core_erode", core_erode), ("outer_dilate", outer_dilate)):
+        if isinstance(_v, bool) or int(_v) != _v or not 0 <= int(_v) <= 512:
+            raise ValueError("%s 只能是 0 到 512 之间的整数，收到的是：%r"
+                             % (_name, _v))
     if mask.dtype != np.uint8:
         binary = (mask >= threshold).astype(np.uint8) * 255
     else:

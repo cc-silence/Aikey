@@ -10,7 +10,7 @@ import os
 import re
 import shutil
 
-from common import BridgeError, _expand_pattern
+from common import BridgeError, _check_str, _expand_pattern
 from task_control import _check_stop, _set_partial
 
 
@@ -40,10 +40,19 @@ def do_apply_refined(params):
     alpha_pattern = params.get("alpha_pattern", "")
     refined_dir = params.get("refined_dir", "")
     out_dir = params.get("out_dir", "")
+    for _v, _label in ((alpha_pattern, "alpha 序列路径"),
+                       (refined_dir, "精修目录"), (out_dir, "合并输出目录")):
+        if _v is not None:
+            _check_str(_v, _label)
+    if params.get("fg_pattern") is not None:
+        _check_str(params.get("fg_pattern"), "前景序列路径")
     if not alpha_pattern or not refined_dir or not out_dir:
         raise BridgeError("PARAM_INVALID",
                           "应用精修要给 alpha_pattern / refined_dir / out_dir，"
                           "缺了一个。先跑完抠像和精修再点。")
+    if os.path.isfile(out_dir):
+        raise BridgeError("PARAM_INVALID",
+                          "合并输出目录不是文件夹，是一个文件：%s" % out_dir)
     matte_files = _expand_pattern(alpha_pattern)
     if not matte_files:
         raise BridgeError("EXPORT_NO_FRAMES",
@@ -57,7 +66,11 @@ def do_apply_refined(params):
                           "先在精修页修至少一帧再点“应用到导出”。" % refined_dir)
 
     merged_dir = os.path.join(out_dir, "refined_merged")
-    os.makedirs(merged_dir, exist_ok=True)
+    try:
+        os.makedirs(merged_dir, exist_ok=True)
+    except OSError as e:
+        raise BridgeError("PARAM_INVALID",
+                          "合并输出目录建不出来：%s\n%s" % (merged_dir, e))
     # 上次合并的旧帧要先清掉：换个更短的片子再点“应用到导出”，
     # 旧的多余帧还留在目录里，导出按 pattern 展开时会把它们也算进去，
     # 帧数就对不上了。只清纯数字帧号的 alpha 文件，别的东西不动。
@@ -79,6 +92,13 @@ def do_apply_refined(params):
             continue  # 不在抠像序列里的旧精修帧，丢弃，不计数
         size_m = _image_size(matte_by_no[no])
         size_r = _image_size(p)
+        if size_r is None:
+            # 坏精修帧（文本改名等）以前直接拷进合并序列当成功，
+            # 导出才炸。尺寸读不出来就当坏帧拦下。
+            raise BridgeError(
+                "PARAM_INVALID",
+                "第 %d 帧的精修 alpha 读不出来，文件可能坏了：%s\n"
+                "重新精修这一帧再点“应用到导出”。" % (no, p))
         if size_m and size_r and size_m != size_r:
             raise BridgeError(
                 "PARAM_INVALID",
@@ -143,6 +163,12 @@ def do_apply_refined(params):
                     os.remove(_old)
                 except OSError:
                     pass
+            for _no, _p in despilled_by_no.items():
+                if _no in fg_by_no and _image_size(_p) is None:
+                    raise BridgeError(
+                        "PARAM_INVALID",
+                        "第 %d 帧的去溢色图读不出来，文件可能坏了：%s\n"
+                        "重新精修这一帧再点“应用到导出”。" % (_no, _p))
             used_despill = 0
             for src in fg_files:
                 _check_stop("应用到导出")

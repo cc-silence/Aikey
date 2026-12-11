@@ -14,8 +14,8 @@ import os
 import subprocess
 
 from common import (
-    BridgeError, _as_float, _as_int, _expand_pattern, log,
-    require_model, require_module,
+    BridgeError, _as_bool, _as_float, _as_int, _check_str,
+    _expand_pattern, log, require_model, require_module,
 )
 from process_tools import _remove_quiet
 from task_control import _check_stop, _run_interruptible, _set_partial, run_runner
@@ -29,7 +29,8 @@ def _frame_size(frame_dir, frame_idx=0):
         path = os.path.join(frame_dir, "frame_%04d.png" % frame_idx)
         if not os.path.isfile(path):
             return None
-        return Image.open(path).size
+        with Image.open(path) as img:
+            return img.size
     except Exception:
         return None
 
@@ -46,12 +47,24 @@ def _check_points_labels_box(params, frame_dir):
     if points is not None:
         if not isinstance(points, list) or not points:
             raise BridgeError("PARAM_INVALID", "打点 points 必须是至少一个点的列表。")
-        if labels is not None and len(labels) != len(points):
-            raise BridgeError(
-                "PARAM_INVALID",
-                "打点 points 有 %d 个，labels 只有 %d 个，数量对不上："
-                "每个点都要配一个标签（1=前景，0=背景）。"
-                % (len(points), len(labels)))
+        if labels is not None:
+            if not isinstance(labels, list):
+                raise BridgeError(
+                    "PARAM_INVALID",
+                    "labels 必须是 0/1 的列表（1=前景，0=背景），收到的是：%r。"
+                    % (labels,))
+            if len(labels) != len(points):
+                raise BridgeError(
+                    "PARAM_INVALID",
+                    "打点 points 有 %d 个，labels 只有 %d 个，数量对不上："
+                    "每个点都要配一个标签（1=前景，0=背景）。"
+                    % (len(points), len(labels)))
+            for i, lab in enumerate(labels):
+                if isinstance(lab, bool) or lab not in (0, 1):
+                    raise BridgeError(
+                        "PARAM_INVALID",
+                        "第 %d 个标签不对：%r，只能是 1（前景）或 0（背景）。"
+                        % (i, lab))
         for i, pt in enumerate(points):
             if (not isinstance(pt, (list, tuple)) or len(pt) != 2
                     or isinstance(pt[0], bool) or isinstance(pt[1], bool)):
@@ -96,23 +109,21 @@ def do_sam2_track(params):
     model_id = params.get("model", "sam2.1_hiera_base_plus")
     # A-L9：video_width/height 负数/bool 在这里先拦——参数错要先报，
     # 别让“没有帧文件夹”“缺模型”把它盖住。
-    _vw, _vh = params.get("video_width"), params.get("video_height")
-    if isinstance(_vw, bool) or isinstance(_vh, bool):
-        raise BridgeError("PARAM_INVALID", "video_width / video_height 不能是布尔值。")
-    try:
-        if _vw is not None and int(_vw) < 0:
-            raise BridgeError("PARAM_INVALID",
-                              "video_width 不能是负数：%s。" % (_vw,))
-        if _vh is not None and int(_vh) < 0:
-            raise BridgeError("PARAM_INVALID",
-                              "video_height 不能是负数：%s。" % (_vh,))
-    except (TypeError, ValueError, OverflowError):
-        raise BridgeError("PARAM_INVALID",
-                          "video_width / video_height 不是数字：%s x %s。"
-                          % (_vw, _vh))
+    # 原片尺寸严格验：小数以前 int() 静默截断、10 亿这种极值
+    # 要等跟踪跑完放大 mask 时才爆（还可能吃光内存）。
+    for _k, _label in (("video_width", "原片宽度"), ("video_height", "原片高度")):
+        if params.get(_k) is not None:
+            _as_int(params, _k, 0, 0, 32768, _label)
+    if params.get("out_dir") is not None:
+        _check_str(params.get("out_dir"), "mask 输出目录")
+    if not params.get("points") and not params.get("box"):
+        raise BridgeError(
+            "PARAM_INVALID",
+            "没给提示：至少要在打点帧点一个前景点，或拖一个框，再点跟踪。")
     # 校验放前面：参数错了先报参数错，别让“缺模型”把它盖住。
     frame_dir = params.get("frame_dir", "")
-    if not frame_dir or not os.path.isdir(frame_dir):
+    if not isinstance(frame_dir, str) or not frame_dir \
+            or not os.path.isdir(frame_dir):
         raise BridgeError(
             "NO_FRAME_DIR",
             "没有帧文件夹：先在导入页导入视频（导入时会把视频解成帧），"
@@ -150,22 +161,9 @@ def do_sam2_track(params):
     # video_height（导入时读到的原片尺寸）；没发就跳过，不猜。
     # A-L9：video_width/height 是原片尺寸，负数没有意义，别让它
     # 悄悄当成“没发”跳过放大。
-    target_w = params.get("video_width")
-    target_h = params.get("video_height")
-    if isinstance(target_w, bool) or isinstance(target_h, bool):
-        raise BridgeError("PARAM_INVALID", "video_width / video_height 不能是布尔值。")
-    try:
-        target_w = int(target_w) if target_w else 0
-        target_h = int(target_h) if target_h else 0
-    except (TypeError, ValueError, OverflowError):
-        raise BridgeError("PARAM_INVALID",
-                          "video_width / video_height 不是数字：%s x %s。"
-                          % (params.get("video_width"),
-                             params.get("video_height")))
-    if target_w < 0 or target_h < 0:
-        raise BridgeError("PARAM_INVALID",
-                          "video_width / video_height 不能是负数：%s x %s。"
-                          % (params.get("video_width"), params.get("video_height")))
+    # 尺寸已在进 runner 前严格验过（见函数开头），这里直接用。
+    target_w = int(params.get("video_width") or 0)
+    target_h = int(params.get("video_height") or 0)
     # A-S2 桥侧兜底：runner 必须交出覆盖全片的 mask，第一项必须是
     # 第 0 帧——打点帧>0 时只向后跟踪会交错帧，这里是最后一道。
     _masks = result.get("masks") or []
@@ -324,6 +322,8 @@ def _synth_matte_input_video(frame_dir, video, fps):
 
 def do_matanyone2_matte(params):
     model_id = params.get("model", "matanyone2")
+    if not isinstance(model_id, str):
+        raise BridgeError("MODEL_UNKNOWN", "不认识这个模型：%r" % (model_id,))
     if model_id.startswith("rvm_"):
         # RVM 还没接通：桥在这里直接拦下来，别等进了 runner 才报，
         # 也别让界面以为点了就能跑。
@@ -344,16 +344,28 @@ def do_matanyone2_matte(params):
         max_size = int(max_size)
     except (TypeError, ValueError, OverflowError):
         raise BridgeError("PARAM_INVALID", "参数 最大边 不是数字：%r。" % (max_size,))
-    if max_size != -1 and max_size < 64:
+    if max_size != -1 and not 64 <= max_size <= 16384:
         raise BridgeError("PARAM_INVALID",
-                          "参数 最大边 超出范围：%d，只能是 -1（不限）或不小于 64。"
+                          "参数 最大边 超出范围：%d，只能是 -1（不限）或 64 到 16384 之间。"
                           % max_size)
+    for _k, _label in (("video", "输入视频"), ("mask", "第一帧 mask"),
+                       ("out_dir", "输出目录"), ("frame_dir", "帧文件夹")):
+        if params.get(_k) is not None:
+            _check_str(params.get(_k), _label)
+    if params.get("temporal_smooth") is not None:
+        _as_bool(params, "temporal_smooth", True, "时间平滑开关")
+    if params.get("fps") is not None:
+        _as_float(params, "fps", 25.0, 0.1, 240.0, "帧率")
     _as_float(params, "temporal_smooth_strength", 0.55, 0.0, 1.0, "时间平滑强度")
     # A-M4：start_frame/end_frame 不是数字就报 PARAM_INVALID——
     # 以前 try/except 吞掉当成整段（0/-1），用户截错了范围也不知道。
     # 校验放 require_model 前面：参数错先报，别让“缺模型”盖住。
     start_frame = _as_int(params, "start_frame", 0, 0, 10 ** 9, "起始帧")
     end_frame = _as_int(params, "end_frame", -1, -1, 10 ** 9, "结束帧")
+    if end_frame >= 0 and end_frame < start_frame:
+        raise BridgeError("PARAM_INVALID",
+                          "帧范围不对：结束帧 %d 比起始帧 %d 还小。"
+                          % (end_frame, start_frame))
     require_module("matanyone2")
     model, path = require_model(model_id)
     # R13-2：导入截了范围（start_frame>0 或 end_frame>=0）时，抠像
@@ -455,6 +467,13 @@ def do_vitmatte_refine(params):
     _as_int(params, "feather", 0, 0, 64, "羽化")
     _as_int(params, "blur_radius", 0, 0, 64, "模糊半径")
     _as_int(params, "shrink_expand", 0, -64, 64, "收缩/扩张")
+    for _k, _label in (("image", "关键帧图片"), ("mask", "粗 mask"),
+                       ("out", "精修输出"), ("out_dir", "输出目录"),
+                       ("trimap_overlay", "画笔遮罩")):
+        if params.get(_k) is not None:
+            _check_str(params.get(_k), _label)
+    if params.get("despill") is not None:
+        _as_bool(params, "despill", False, "去溢色开关")
     require_module("vitmatte")
     model, path = require_model(model_id)
     _set_partial(out_dir=params.get("out_dir", ""))

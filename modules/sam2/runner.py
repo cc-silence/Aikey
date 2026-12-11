@@ -31,6 +31,8 @@ def main():
         payload = json.load(sys.stdin)
     except ValueError:
         fail("输入不是合法 JSON。")
+    if not isinstance(payload, dict):
+        fail("输入必须是一个 JSON 对象，收到的是：%s" % type(payload).__name__)
     video = payload.get("video", "")
     frame_dir = payload.get("frame_dir", "")
     model_path = payload.get("model_path", "")
