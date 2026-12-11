@@ -733,8 +733,15 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
     // 关闭 = 关掉这个窗口，下载还在后台跑，不会断。
     // 注意：CC 2026-12-10 定过“每个窗口都要有导出日志按钮”，
     // 这一版按参考图只留取消/关闭——导出日志的去留等 CC 定。
+    // 底部：提示文字单独占一行（两行完整显示，不裁切），
+    // “取消”“关闭”两个按钮单独放下一行右对齐。
+    // 以前提示文字和两个按钮挤在同一行横向布局里，行高由按钮定，
+    // 只够一行半，第二行“跑。”被切掉一半——CC 2026-12-11 截图指出。
+    // status 还是同一块 QLabel（动态状态消息也写在这里），
+    // 只是不再和按钮挤一行；文字内容不改。
+    layout->addWidget(status);
     auto *bottomRow = new QHBoxLayout();
-    bottomRow->addWidget(status, 1);
+    bottomRow->addStretch(1);
     auto *cancelAllButton = PageShared::makeButton(
         nullptr, QStringLiteral("取消"),
         QStringLiteral("取消全部正在下载的模型（已下完的不动，窗口不关）。"),
