@@ -152,8 +152,8 @@ MODELS = [
     {
         "id": "rvm_mobilenetv3", "module": "rvm",
         "name": "RVM mobilenetv3",
-        "file": "rvm_mobilenetv3_fp32.torchscript", "size_mb": 16,
-        "remark": "16MB，超轻，速度最快，画质差一点",
+        "file": "rvm_mobilenetv3_fp32.torchscript", "size_mb": 15.5,
+        "remark": "15.5MB，超轻，速度最快，画质差一点",
         "license": "GPL-3.0",
         "url": "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.torchscript",
         "mirror_url": None, "sha256": None, "gated": False,
