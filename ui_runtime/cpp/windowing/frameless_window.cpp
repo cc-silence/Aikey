@@ -1193,6 +1193,26 @@ bool FramelessWindow::eventFilter(QObject *object,QEvent *event){
         m_cornerClip->raise();
     return QWidget::eventFilter(object,event);
 }
+#if !defined(Q_OS_WIN) && defined(FRAMELESS_NATIVE_HAS_X11_SHAPE)
+// X11 合成器在不在：查 _NET_WM_CM_S<屏> 有没有人认领（和 launcher
+// 那边同一个办法）。只查一次：合成器开关不会在软件跑着的时候变。
+// 不是 X11（Wayland 自带合成）时按“有合成器”算，别乱改阴影。
+static bool x11CompositorRunning() {
+    static const bool running = [] {
+        Display *display = sharedXDisplay();
+        if (!display) {
+            return true;
+        }
+        const QString name =
+            QStringLiteral("_NET_WM_CM_S%1").arg(DefaultScreen(display));
+        const Atom selection =
+            XInternAtom(display, name.toLatin1().constData(), True);
+        return selection != None &&
+               XGetSelectionOwner(display, selection) != None;
+    }();
+    return running;
+}
+#endif
 void FramelessWindow::paintEvent(QPaintEvent *){
     if(m_resourceSettlementPending&&!m_resourceSettlementQueued&&windowHandle()&&windowHandle()->isExposed()){
         m_resourceSettlementQueued=true;
@@ -1210,8 +1230,17 @@ void FramelessWindow::paintEvent(QPaintEvent *){
 #ifdef Q_OS_WIN
     Theme::paintField(p,rect(),this);
 #else
-    if(shadowInset())WindowShadowPaint::paint(p,QRectF(rect()),shadowInset(),Theme::windowCornerRadius);
     const int inset=shadowInset();
+    if(inset>0&&!x11CompositorRunning()){
+        // 没合成器时（Xvfb、无合成器的 X11），窗口的半透明阴影没有
+        // 地方合成，直接渲成纯黑：弹窗外面就多一圈黑框。阴影不画，
+        // 整窗按底色不透明填满，内容还在 inset 里面，位置不动。
+        // Windows 上 inset 本来就是 0，走不到这里；真实 Linux 桌面
+        //（GNOME/KDE/XFCE 都默认开合成）阴影照常画，不受影响。
+        p.fillRect(rect(),Theme::background);
+    }else if(inset>0){
+        WindowShadowPaint::paint(p,QRectF(rect()),inset,Theme::windowCornerRadius);
+    }
     Theme::paintField(p,rect().adjusted(inset,inset,-inset,-inset),this);
 #endif
 }

@@ -157,7 +157,12 @@ private:
         m_visibility.stop();m_visibility.setDuration(visible?140:260);
         m_visibility.setStartValue(current);m_visibility.setEndValue(target);m_visibility.start();
     }
-    void scheduleRetirement(){m_idle.stop();m_idle.start();}
+    void scheduleRetirement(){
+        // 常驻滑条（scrollPersistent，比如模型管理卡片区）：不淡出，
+        // 一直看得见，用户才知道下面还有内容能往下滚。
+        if(m_bar->property("scrollPersistent").toBool())return;
+        m_idle.stop();m_idle.start();
+    }
     QScrollBar *m_bar;
     QVariantAnimation m_animation;
     QVariantAnimation m_visibility;
@@ -311,7 +316,9 @@ void ScrollStyle::drawComplexControl(ComplexControl control,const QStyleOptionCo
     if(control!=CC_ScrollBar||!slider){QProxyStyle::drawComplexControl(control,option,p,widget);return;}
     if(slider->maximum<=slider->minimum)return;
     const qreal expanded=widget?std::clamp(widget->property("scrollExpansion").toReal(),0.0,1.0):0;
-    const qreal visible=widget?std::clamp(widget->property("scrollVisibility").toReal(),0.0,1.0):0;
+    // 常驻滑条（scrollPersistent）：不管淡出动画现在是多少，都按
+    // 完全可见画，滑条从一开始就看得见，不用等悬停/滚动才出现。
+    const qreal visible=(widget&&widget->property("scrollPersistent").toBool())?1.0:(widget?std::clamp(widget->property("scrollVisibility").toReal(),0.0,1.0):0);
     if(visible<=0)return;
     const qreal thickness=Theme::dp(5)+(Theme::scrollThumbWidth()-Theme::dp(5))*expanded;
     QRectF thumb=subControlRect(control,option,SC_ScrollBarSlider,widget);

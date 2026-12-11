@@ -433,12 +433,14 @@ void MatteBoxMainWindow::openModelManagerWindow() {
     // 模板规矩：独立窗口走 ChildWindowHost + layout factory，不另造窗口壳；
     // 激活复用已开窗口，关闭销毁内容。
     // 弹窗要够宽：里面 3 张卡并排，每张最少 340 像素，加间距和边距
-    // 要约 1100 宽；17 行模型竖着放不下时卡片区自己纵向滚动，
-    // 弹窗本身不用再加高。
+    // 要约 1100 宽；17 行模型竖着放不下时卡片区自己纵向滚动。
+    // 高 860（原来 780）：1080 的屏放得下，一次多看两三行，最后一行
+    // 也不用滚到底才看得见。restoreAtLeastPreferred=true：以前存过的
+    // 780 高几何也按 860 取大，不然老用户下次打开还是 780。
     ChildWindowHost::forOwner(this)->open(
         "model-manager", tr("模型管理"),
         [this] { return buildModelManagerBody(m_bridge, this); },
-        QSize(1290, 780), QSize(1000, 480));
+        QSize(1290, 860), QSize(1000, 480), true);
 }
 
 void MatteBoxMainWindow::openShortcutSettingsWindow() {

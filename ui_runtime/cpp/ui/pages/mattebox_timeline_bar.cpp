@@ -44,15 +44,15 @@ public:
 
 protected:
     void paintEvent(QPaintEvent *) override {
+        if (m_total <= 0) {
+            // 没导入视频：标尺留位不画（不画底、不画“没有帧”），
+            // widget 还在布局里占 30px 高，界面不上下跳；导入视频
+            // 后 m_total > 0，帧号刻度照常画出来（CC 2026-12-11）。
+            return;
+        }
         QPainter painter(this);
         // 标尺底色跟主题走：深色保持现在的 (26,26,30)，浅色用模板 surface 色。
         painter.fillRect(rect(), Theme::dark ? QColor(26, 26, 30) : Theme::surface);
-        if (m_total <= 0) {
-            painter.setPen(Theme::dark ? QColor(140, 140, 140)
-                                       : Theme::secondaryTextColor());
-            painter.drawText(rect(), Qt::AlignCenter, tr("没有帧"));
-            return;
-        }
         const int w = width();
         const int h = height();
         auto frameToX = [this, w](int frame) {

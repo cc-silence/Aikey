@@ -39,6 +39,7 @@
 #include <QAction>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QScrollBar>
 #include <QSet>
 #include <QLabel>
 #include <QScrollArea>
@@ -163,7 +164,11 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
     auto *scroll = new QScrollArea(body);
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->setWidgetResizable(true);
-    scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+    // 卡片区内容多时滑条要让人看得见：模板滑条平时 2 秒就淡出藏起来，
+    // 用户看不出下面还有内容，还以为最后一行被切掉了。这根滑条常驻
+    // 显示（scrollPersistent，见 ScrollStyle），不用等悬停才出现。
+    scroll->verticalScrollBar()->setProperty("scrollPersistent", true);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     // 黑方块修复（见文件头注释）：滚动区和视口都不填底。
     scroll->setAutoFillBackground(false);
@@ -171,7 +176,9 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
     auto *cardsBody = new QWidget(scroll);
     cardsBody->setAutoFillBackground(false);
     auto *cardsLayout = new QHBoxLayout(cardsBody);
-    cardsLayout->setContentsMargins(0, 0, 0, 0);
+    // 底部留白：滚到底最后一行下面还有 16px 空，不贴底边，
+    // 不然最后一行看着像被弹窗底边切掉一半。
+    cardsLayout->setContentsMargins(0, 0, 0, Theme::dp(16));
     cardsLayout->setSpacing(12);
     cardsLayout->setAlignment(Qt::AlignTop);
     struct CardSlot {
