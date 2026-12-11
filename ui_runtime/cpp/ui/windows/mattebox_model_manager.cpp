@@ -3,56 +3,80 @@
 //
 // 界面重设计（CC 2026-12-10 晚上批准）：模型管理是一个单独的弹窗，
 // 不在左导航里，也不在每个功能页里。顶部菜单栏“模型管理”点开它。
-// 弹窗里按功能分卡片，一张卡就是一个功能要用的模型：
-// 粗选模型卡（SAM2.1 各档）、抠像模型卡（MatAnyone 2 / MatAnyone / RVM）、
-// 精修模型卡（ViTMatte 各档），其他模型（SAM3、EfficientTAM 等）放“其他模型”卡。
-// 每行一个模型：名字、大小、备注、装没装、进度条 + 百分比 + 已下/共多少 +
-// 速度，右边是自己的“下载”按钮，可以同时下多个。
+// 按参考图做成干净弹窗：上面只留一行“每个功能一张卡片，点下载即可”，
+// 下面三张卡：粗选模型 / 抠像模型 / 精修模型（RVM 也算抠像，
+// 和 MatAnyone 放一张卡；没有第四张“其他模型”卡）。
+// 每行模型就一行：名字 + 大小，右边是蓝色“下载”按钮或绿色“已安装”标；
+// 下面是进度条 + 百分比 + 已下多少/总量，未开始显示“等待下载 · 0MB/总量”。
+// 底部只有“取消”“关闭”两个按钮。长介绍文字全部拿掉，说明放进
+// 每行模型 / 每个按钮的鼠标悬浮提示里。
 // 关了弹窗下载还在后台跑：下载在 Python 桥进程里，不在界面里，
 // 关窗口只销毁界面，不停下载。
+//
+// 黑方块修复：滚动区视口默认按调色板底色（近黑）填底，和弹窗的
+// 深灰底对不上，窗口下面就多一块黑色方形。视口和滚动区本身都
+// 不填底，透出弹窗底色，打开/关闭后背景干净。
 
 #include "mattebox_model_manager.h"
 
 #include "../controls/action_button.h"
-#include "../controls/app_toast.h"
+#include "../controls/elided_label.h"
+#include "../controls/status_badge.h"
 #include "../pages/mattebox_param_card.h"
 #include "../pages/mattebox_page_utils.h"
 #include "../../runtime/mattebox_bridge_client.h"
 #include "../../runtime/mattebox_error_log.h"
-#include "../theme/icons.h"
 #include "../theme/theme.h"
 
 #include "../controls/task_progress.h"
 #include <QAction>
-#include <QGroupBox>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QLabel>
 #include <QScrollArea>
-#include <QTimer>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <memory>
 
 namespace {
 
-// 一张功能卡里的一行模型：名字 + 状态 + 进度 + 自己的下载按钮。
+// 一张功能卡里的一行模型：名字 + 大小一行，右边是下载按钮或已安装标，
+// 下面是进度条 + 百分比/已下多少/速度。
 struct ModelRow {
     QString id;
-    QString url;
     QString module;
-    QLabel *remarkLabel = nullptr;
-    QLabel *stateLabel = nullptr;
-    QLabel *progressLabel = nullptr;
+    QString file;
+    double sizeMb = 0;  // 0 = 大小未知（以仓库页面为准）
+    ElidedLabel *nameLabel = nullptr;
     TaskProgress *bar = nullptr;
+    QLabel *progressLabel = nullptr;
     ActionButton *downloadButton = nullptr;
     QAction *downloadAction = nullptr;
+    StatusBadge *installedBadge = nullptr;
     bool installed = false;
     bool downloading = false;
+    bool gated = false;
+    bool hasUrl = false;
 };
 
-QString formatSizeMb(double bytes) {
-    return QStringLiteral("%1MB").arg(bytes / 1000000.0, 0, 'f', 1);
+// 大小统一按十进制算（和桥的 size_mb 一致：字节数 / 1,000,000，
+// 不是 MiB）：1GB 以上写“3.45GB”，以下写整数 MB（“141MB”，
+// RVM mobilenetv3 的 15.5MB 写“16MB”）。
+QString formatSizeBytes(double bytes) {
+    if (bytes >= 1000000000.0) {
+        return QStringLiteral("%1GB").arg(bytes / 1000000000.0, 0, 'f', 2);
+    }
+    return QStringLiteral("%1MB").arg(qRound(bytes / 1000000.0));
+}
+
+// 未开始下载时的进度行：总量已知写“等待下载 · 0MB/总量”，
+// 总量未知写“等待下载 · 大小未知”。
+QString waitingText(double sizeMb) {
+    if (sizeMb > 0) {
+        return QStringLiteral("等待下载 · 0MB/%1")
+            .arg(formatSizeBytes(sizeMb * 1000000.0));
+    }
+    return QStringLiteral("等待下载 · 大小未知");
 }
 
 }  // namespace
@@ -62,28 +86,29 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
     auto *layout = new QVBoxLayout(body);
     layout->setContentsMargins(Theme::dp(16), Theme::dp(16), Theme::dp(16), Theme::dp(16));
     // 开头不写“模型管理”四个字：弹窗标题栏已经是“模型管理”，再写
-    // 一遍就是重复标题。
-    auto *title = new QLabel(
-        QStringLiteral("每个功能一张卡片，点“下载”就下，可以同时下多个，"
-                       "进度条显示百分比、已下多少和速度。\n"
-                       "先走国外直链（GitHub / Hugging Face 官方），不通自动换国内镜像。\n"
-                       "下完放在 models/<模块>/ 里；SAM3 要先在 Hugging Face 申请权限并登录。\n"
-                       "关了这个窗口，下载还在后台跑，不会断。"));
-    title->setWordWrap(true);
-    layout->addWidget(title);
+    // 一遍就是重复标题。参考图里上面只留这一行说明。
+    auto *subtitle = new QLabel(QStringLiteral("每个功能一张卡片，点下载即可。"), body);
+    subtitle->setWordWrap(true);
+    subtitle->setToolTip(QStringLiteral(
+        "先走国外直链（GitHub / Hugging Face 官方），不通自动换国内镜像。\n"
+        "下完放在 models/<模块>/ 里；SAM3 要先在 Hugging Face 申请权限并登录。\n"
+        "关了这个窗口，下载还在后台跑，不会断。"));
+    layout->addWidget(subtitle);
 
     auto *status = new QLabel(QStringLiteral("正在读模型列表…"), body);
     status->setWordWrap(true);  // 状态文字长，窄窗口时换行，别被裁掉。
 
-    // 四张功能卡并排（窄窗口时横向滚动，别把卡挤扁）。
+    // 三张功能卡并排（窄窗口时横向滚动，别把卡挤扁）。
     auto *scroll = new QScrollArea(body);
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->setWidgetResizable(true);
-    scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
-    // 纵向滚动条常驻：17 个模型肯定超高，滚动条后出现会把视口挤窄
-    // 约 14 像素，换行高度却是按没滚动条的宽度算的，备注每行最后
-    // 一个字会被裁掉（截图里“只适合快速试”少了个“试”）。
+    scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    // 黑方块修复（见文件头注释）：滚动区和视口都不填底。
+    scroll->setAutoFillBackground(false);
+    scroll->viewport()->setAutoFillBackground(false);
     auto *cardsBody = new QWidget(scroll);
+    cardsBody->setAutoFillBackground(false);
     auto *cardsLayout = new QHBoxLayout(cardsBody);
     cardsLayout->setContentsMargins(0, 0, 0, 0);
     cardsLayout->setSpacing(12);
@@ -92,22 +117,19 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
         QString module;
         QVBoxLayout *content = nullptr;
     };
-    // 卡的顺序就是用的顺序：粗选 → 抠像 → 精修 → 其他。
+    // 卡的顺序就是用的顺序：粗选 → 抠像 → 精修。
     QList<CardSlot> cards;
     const QList<QPair<QString, QString>> cardDefs = {
         {QStringLiteral("sam2"), QStringLiteral("粗选模型")},
         {QStringLiteral("matanyone2"), QStringLiteral("抠像模型")},
         {QStringLiteral("vitmatte"), QStringLiteral("精修模型")},
-        {QStringLiteral("other"), QStringLiteral("其他模型")},
     };
     for (const auto &def : cardDefs) {
         QVBoxLayout *content = nullptr;
         auto *card = PageShared::makeParamCard(def.second, cardsBody, &content);
-        // 卡最少 270 宽：4 张 + 间距 = 1116，弹窗内容区约 1164 宽刚好
-        // 放得下。原来 300 宽要 1236，放不下，最后一张卡被横向挤出
-        // 弹窗，名字也被裁掉一半（截图里其他模型卡只剩一半）。
-        card->setMinimumWidth(270);
-        cardsLayout->addWidget(card);
+        // 卡最少 340 宽：3 张 + 间距 + 边距约 1090，弹窗内容区约 1226 宽放得下。
+        card->setMinimumWidth(340);
+        cardsLayout->addWidget(card, 1);
         cards.append({def.first, content});
     }
     cardsLayout->addStretch();
@@ -123,6 +145,76 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
     // 进行中的下载会显示成“0% · 等待下载”，直到下一个 downloadProgress
     // 事件才恢复——现在重开就问一次，把状态补回来。
     auto dlReqId = std::make_shared<int>(-1);
+    // 点“下载”发出去、还没回包的请求：id → 模型 id。桥拒绝（比如
+    // 网络不通）时回包里带错，这里按它把那行恢复成“下载”，别让
+    // 按钮一直卡在“停止”上。
+    auto startReqs = std::make_shared<QMap<int, QString>>();
+    // “取消”按钮的排队：桥一次只等一个请求，多个取消要一个一个发。
+    // 队首发出去、在等回包时 cancelReqId 是它的请求 id，-1 表示没在发。
+    auto cancelQueue = std::make_shared<QStringList>();
+    auto cancelReqId = std::make_shared<int>(-1);
+    auto cancelModelId = std::make_shared<QString>();
+    auto pumpCancelQueue = std::make_shared<std::function<void()>>();
+
+    auto setRowDownloading = [rows](const QString &modelId, bool downloading) {
+        auto it = rows->find(modelId);
+        if (it == rows->end()) {
+            return;
+        }
+        ModelRow &row = *it;
+        row.downloading = downloading;
+        if (row.downloadAction) {
+            row.downloadAction->setText(downloading ? QStringLiteral("停止")
+                                                    : QStringLiteral("下载"));
+        }
+        if (row.downloadButton) {
+            row.downloadButton->setAppearance(
+                downloading ? ActionButton::Appearance::Danger
+                            : ActionButton::Appearance::Primary);
+        }
+    };
+    auto resetRowToWaiting = [rows](const QString &modelId) {
+        auto it = rows->find(modelId);
+        if (it == rows->end()) {
+            return;
+        }
+        ModelRow &row = *it;
+        row.downloading = false;
+        if (row.downloadAction) {
+            row.downloadAction->setText(QStringLiteral("下载"));
+        }
+        if (row.downloadButton) {
+            row.downloadButton->setAppearance(ActionButton::Appearance::Primary);
+        }
+        if (row.bar) {
+            row.bar->setProgress(0, 100);
+        }
+        if (row.progressLabel) {
+            row.progressLabel->setText(waitingText(row.sizeMb));
+        }
+    };
+
+    *pumpCancelQueue = [bridge, rows, status, cancelQueue, cancelReqId,
+                        cancelModelId, pumpCancelQueue, resetRowToWaiting] {
+        if (*cancelReqId != -1 || cancelQueue->isEmpty()) {
+            return;
+        }
+        const QString modelId = cancelQueue->takeFirst();
+        QJsonObject params;
+        params[QStringLiteral("window")] = QStringLiteral("模型管理");
+        params[QStringLiteral("model_id")] = modelId;
+        const int id = bridge->sendRequest(QStringLiteral("cancelDownload"), params);
+        if (id == -1) {
+            // 桥正忙（比如正在回模型列表）：放回队首，这次先不取消，
+            // 状态栏明说，等用户再点一次“取消”。
+            cancelQueue->prepend(modelId);
+            status->setText(QStringLiteral("桥正忙，取消没发出去：等一下再点“取消”。"));
+            return;
+        }
+        *cancelReqId = id;
+        *cancelModelId = modelId;
+        resetRowToWaiting(modelId);
+    };
 
     QObject::connect(bridge, &MatteboxBridgeClient::bridgeEvent, body,
                      [rows, status](const QString &name, const QJsonObject &data) {
@@ -140,7 +232,10 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                              row.downloading = false;
                              if (row.downloadAction) {
                                  row.downloadAction->setText(QStringLiteral("下载"));
-                                 row.downloadAction->setEnabled(true);
+                             }
+                             if (row.downloadButton) {
+                                 row.downloadButton->setAppearance(
+                                     ActionButton::Appearance::Primary);
                              }
                              status->setText(QStringLiteral("下载失败：%1")
                                                  .arg(data.value(QStringLiteral("error")).toString()));
@@ -156,27 +251,48 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                          // 注意：桥发来的 percent 是小数（44.1 这种），
                         // QJsonValue::toInt() 碰上小数直接返回 0（不转换），
                         // 所以进度一直卡在 0%。必须先 toDouble 再转 int。
-                        const int percent = qBound(
+                         const int percent = qBound(
                             0, static_cast<int>(data.value(QStringLiteral("percent")).toDouble()), 100);
                          if (state == QStringLiteral("done")) {
                              row.installed = true;
                              row.downloading = false;
-                             if (row.stateLabel) {
-                                 row.stateLabel->setText(QStringLiteral("已安装"));
+                             if (row.downloadButton) {
+                                 row.downloadButton->hide();
                              }
-                             if (row.downloadAction) {
-                                 row.downloadAction->setText(QStringLiteral("已安装"));
-                                 row.downloadAction->setEnabled(false);
+                             if (row.installedBadge) {
+                                 row.installedBadge->show();
                              }
                              if (row.bar) {
                                  row.bar->setProgress(100, 100);
                              }
                              if (row.progressLabel) {
                                  row.progressLabel->setText(
-                                     QStringLiteral("100% · %1/%2").arg(formatSizeMb(downloaded))
-                                                                   .arg(formatSizeMb(total)));
+                                     QStringLiteral("100% · 已安装"));
                              }
                              status->setText(QStringLiteral("下载完成：%1").arg(id));
+                             return;
+                         }
+                         if (state == QStringLiteral("cancelled")) {
+                             // 停下来的 .part 文件留着，下次点“下载”能断点续传。
+                             row.downloading = false;
+                             if (row.downloadAction) {
+                                 row.downloadAction->setText(QStringLiteral("下载"));
+                             }
+                             if (row.downloadButton) {
+                                 row.downloadButton->setAppearance(
+                                     ActionButton::Appearance::Primary);
+                             }
+                             if (row.bar) {
+                                 row.bar->setProgress(0, 100);
+                             }
+                             if (row.progressLabel) {
+                                 row.progressLabel->setText(
+                                     downloaded > 0
+                                         ? QStringLiteral("已取消 · 已下 %1，下次断点续传")
+                                               .arg(formatSizeBytes(downloaded))
+                                         : waitingText(row.sizeMb));
+                             }
+                             status->setText(QStringLiteral("已取消下载：%1").arg(id));
                              return;
                          }
                          if (row.bar) {
@@ -185,7 +301,7 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                              } else {
                                  row.bar->setPendingText(
                                      QStringLiteral("已下 %1 · %2 MB/s")
-                                         .arg(formatSizeMb(downloaded)).arg(speed, 0, 'f', 1));
+                                         .arg(formatSizeBytes(downloaded)).arg(speed, 0, 'f', 1));
                                  row.bar->setProgress(0, 0);
                              }
                          }
@@ -194,20 +310,53 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                                  row.progressLabel->setText(
                                      QStringLiteral("%1% · %2/%3 · %4 MB/s")
                                          .arg(percent)
-                                         .arg(formatSizeMb(downloaded))
-                                         .arg(formatSizeMb(total))
+                                         .arg(formatSizeBytes(downloaded))
+                                         .arg(formatSizeBytes(total))
                                          .arg(speed, 0, 'f', 1));
                              } else {
                                  row.progressLabel->setText(
                                      QStringLiteral("已下 %1 · %2 MB/s")
-                                         .arg(formatSizeMb(downloaded))
+                                         .arg(formatSizeBytes(downloaded))
                                          .arg(speed, 0, 'f', 1));
                              }
                          }
                      });
 
     QObject::connect(bridge, &MatteboxBridgeClient::requestFinished, body,
-                     [bridge, body, cards, rows, status, reqId, dlReqId](int id, bool ok, const QJsonObject &payload) {
+                     [bridge, body, cards, rows, status, reqId, dlReqId, startReqs,
+                      cancelQueue, cancelReqId, cancelModelId, pumpCancelQueue,
+                      resetRowToWaiting, setRowDownloading]
+                     (int id, bool ok, const QJsonObject &payload) {
+                         // “取消”队列：这一条停完了，发下一条。
+                         if (id == *cancelReqId) {
+                             *cancelReqId = -1;
+                             if (!ok) {
+                                 // 取消没发出去：那行还在下，把按钮恢复成“停止”，
+                                 // 别让用户以为已经停了。
+                                 setRowDownloading(*cancelModelId, true);
+                                 status->setText(QStringLiteral("取消失败：%1")
+                                                     .arg(PageShared::bridgeErrorText(payload)));
+                                 MatteBoxErrorLog::recordError(
+                                     QStringLiteral("model"), QStringLiteral("取消下载"),
+                                     payload);
+                             }
+                             (*pumpCancelQueue)();
+                             return;
+                         }
+                         // 点“下载”发出去、桥拒绝了（比如网络不通）：
+                         // 把那行恢复成“下载”，别让按钮卡在“停止”上。
+                         if (startReqs->contains(id)) {
+                             const QString modelId = startReqs->take(id);
+                             if (!ok) {
+                                 resetRowToWaiting(modelId);
+                                 status->setText(QStringLiteral("下载没开始：%1")
+                                                     .arg(PageShared::bridgeErrorText(payload)));
+                                 MatteBoxErrorLog::recordError(
+                                     QStringLiteral("model"), QStringLiteral("下载模型"),
+                                     payload);
+                             }
+                             return;
+                         }
                          if (id == *dlReqId) {
                              // 重开弹窗恢复进行中的下载：每行按状态补回进度和按钮。
                              if (!ok) {
@@ -232,13 +381,12 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                                  const double speed = st.value(QStringLiteral("speed_bps")).toDouble() / 1000000.0;
                                  const int percent = total > 0
                                      ? qBound(0, static_cast<int>(downloaded * 100 / total), 100) : 0;
-                                 if (row.stateLabel) {
-                                     row.stateLabel->setText(dlState == QStringLiteral("queued")
-                                         ? QStringLiteral("排队中") : QStringLiteral("下载中"));
-                                 }
                                  if (row.downloadAction) {
                                      row.downloadAction->setText(QStringLiteral("停止"));
-                                     row.downloadAction->setEnabled(true);
+                                 }
+                                 if (row.downloadButton) {
+                                     row.downloadButton->setAppearance(
+                                         ActionButton::Appearance::Danger);
                                  }
                                  if (row.bar) {
                                      if (total > 0) {
@@ -246,7 +394,7 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                                      } else {
                                          row.bar->setPendingText(
                                              QStringLiteral("已下 %1 · %2 MB/s")
-                                                 .arg(formatSizeMb(downloaded)).arg(speed, 0, 'f', 1));
+                                                 .arg(formatSizeBytes(downloaded)).arg(speed, 0, 'f', 1));
                                          row.bar->setProgress(0, 0);
                                      }
                                  }
@@ -255,11 +403,11 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                                          total > 0
                                              ? QStringLiteral("%1% · %2/%3 · %4 MB/s")
                                                    .arg(percent)
-                                                   .arg(formatSizeMb(downloaded))
-                                                   .arg(formatSizeMb(total))
+                                                   .arg(formatSizeBytes(downloaded))
+                                                   .arg(formatSizeBytes(total))
                                                    .arg(speed, 0, 'f', 1)
                                              : QStringLiteral("已下 %1 · %2 MB/s")
-                                                   .arg(formatSizeMb(downloaded))
+                                                   .arg(formatSizeBytes(downloaded))
                                                    .arg(speed, 0, 'f', 1));
                                  }
                              }
@@ -289,126 +437,187 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                              }
                          }
                          auto cardFor = [&cards](const QString &module) {
-                             for (const CardSlot &slot : cards) {
-                                 if (slot.module == module) {
-                                     return slot.content;
-                                 }
+                             // 粗选卡：sam2（含 SAM3、EfficientTAM）；
+                             // 抠像卡：matanyone2 + rvm；精修卡：vitmatte。
+                             if (module == QStringLiteral("sam2")) {
+                                 return cards.at(0).content;
                              }
-                             return cards.last().content;  // 其他模型卡
+                             if (module == QStringLiteral("matanyone2") ||
+                                 module == QStringLiteral("rvm")) {
+                                 return cards.at(1).content;
+                             }
+                             if (module == QStringLiteral("vitmatte")) {
+                                 return cards.at(2).content;
+                             }
+                             return cards.last().content;  // 未知模块先放精修卡，不丢行
                          };
                          for (const QJsonValue &v : models) {
                              const QJsonObject m = v.toObject();
                              const QString modelId = m.value(QStringLiteral("id")).toString();
+                             const QString name = m.value(QStringLiteral("name")).toString();
+                             const QString module = m.value(QStringLiteral("module")).toString();
+                             const QString file = m.value(QStringLiteral("file")).toString();
+                             const QString remark = m.value(QStringLiteral("remark")).toString();
+                             const QString license = m.value(QStringLiteral("license")).toString();
                              const bool installed = m.value(QStringLiteral("installed")).toBool();
+                             const bool gated = m.value(QStringLiteral("gated")).toBool();
                              const bool hasUrl = !m.value(QStringLiteral("url")).toString().isEmpty();
-                             auto *rowWidget = new QWidget;
-                             auto *rowLayout = new QVBoxLayout(rowWidget);
-                             rowLayout->setContentsMargins(4, 4, 4, 4);
-                             rowLayout->setSpacing(2);
-                             // 名字和备注分两个标签：名字是长英文（sam2.1_hiera_tiny
-                             // 这种不断词的长串），备注是中文。原来拼成一个标签换行，
-                             // QLabel 换行高度对长英文词算不对，名字只显示两行就被
-                             // 纵向裁掉（截图里“速度最快，画”后面就没了）。拆开后
-                             // 备注纯中文、处处能断行，高度算得准。
-                             auto *nameLabel = new QLabel(
-                                 m.value(QStringLiteral("name")).toString(), rowWidget);
-                             rowLayout->addWidget(nameLabel);
-                             // 大小单独一列（不是只藏在备注文字里）：从桥的
-                             // size_mb 读，十进制 MB，和备注里的“约156MB”一致。
                              const double sizeMb = m.value(QStringLiteral("size_mb")).toDouble();
-                             auto *sizeLabel = new QLabel(
-                                 sizeMb > 0
-                                     ? QStringLiteral("大小：约%1MB").arg(sizeMb, 0, 'f', 0)
-                                     : QStringLiteral("大小：未知"), rowWidget);
-                             rowLayout->addWidget(sizeLabel);
-                             auto *remarkLabel = new QLabel(
-                                 m.value(QStringLiteral("remark")).toString(), rowWidget);
-                             remarkLabel->setWordWrap(true);
-                             rowLayout->addWidget(remarkLabel);
-                             auto *stateLabel = new QLabel(
-                                 installed ? QStringLiteral("已安装")
-                                           : hasUrl ? QStringLiteral("未安装")
-                                                    : QStringLiteral("未安装，需手动下载"),
+                             // 模型介绍不堆在界面上：放进这行的悬浮提示里。
+                             QString rowTip = remark;
+                             rowTip += QStringLiteral("\n下载到 models/%1/ 里。").arg(module);
+                             if (gated) {
+                                 // 门控模型桥也下不了（do_download_model 直接
+                                 // 拒绝）：别给能点的“下载”，只给手动下载的说明。
+                                 rowTip += QStringLiteral(
+                                     "\n门控模型，应用内下不了：先在 Hugging Face 申请权限，"
+                                     "批了之后手动下载 %1，放到 models/%2/ 里。")
+                                     .arg(file, module);
+                             } else if (!hasUrl) {
+                                 rowTip += QStringLiteral(
+                                     "\n没有直接下载链接：手动下载 %1，放到 models/%2/ 里。")
+                                     .arg(file, module);
+                             }
+                             if (!license.isEmpty()) {
+                                 rowTip += QStringLiteral("\n协议：%1").arg(license);
+                             }
+                             auto *rowWidget = new QWidget;
+                             rowWidget->setToolTip(rowTip);
+                             auto *rowLayout = new QVBoxLayout(rowWidget);
+                             rowLayout->setContentsMargins(0, 6, 0, 6);
+                             rowLayout->setSpacing(2);
+                             // 一行：名字 + 大小，右边是下载按钮或已安装标。
+                             // 名字是长英文（sam2.1_hiera_tiny 这种不断词的
+                             // 长串），用 ElidedLabel：窄了只截尾巴，鼠标
+                             // 停在上面看全名 + 介绍。
+                             auto *topRow = new QHBoxLayout();
+                             topRow->setContentsMargins(0, 0, 0, 0);
+                             topRow->setSpacing(8);
+                             auto *nameLabel = new ElidedLabel(rowWidget);
+                             nameLabel->setText(sizeMb > 0
+                                 ? QStringLiteral("%1 · %2").arg(
+                                       name, formatSizeBytes(sizeMb * 1000000.0))
+                                 : name);
+                             nameLabel->setToolTip(
+                                 // ElidedLabel::setText 会把提示改成名字本身；
+                                 // 这里再盖上全名 + 介绍：名字被截断时也能看到全名。
+                                 nameLabel->text() + QStringLiteral("\n") + rowTip);
+                             topRow->addWidget(nameLabel, 1);
+                             auto *badge = new StatusBadge(
+                                 QStringLiteral("已安装"), StatusBadge::State::Online,
                                  rowWidget);
-                             rowLayout->addWidget(stateLabel);
+                             badge->setToolTip(
+                                 QStringLiteral("这个模型已经装好了，不用重下。"));
+                             badge->setVisible(installed);
+                             topRow->addWidget(badge);
+                             // 没装的才有按钮：能下的给蓝色“下载”，门控 /
+                             // 没直链的给置灰“手动下载”（点不了，说明在提示里）。
+                             QAction *downloadAction = nullptr;
+                             ActionButton *downloadButton = nullptr;
+                             if (!installed) {
+                                 const bool canDownload = hasUrl && !gated;
+                                 downloadAction = new QAction(
+                                     canDownload ? QStringLiteral("下载")
+                                                 : QStringLiteral("手动下载"),
+                                     rowWidget);
+                                 downloadAction->setToolTip(
+                                     canDownload
+                                         ? QStringLiteral("下载这个模型，可以同时下多个。")
+                                         : gated
+                                             ? QStringLiteral(
+                                                   "门控模型，应用内下不了：先在 Hugging Face 申请权限，"
+                                                   "批了之后手动下载 %1，放到 models/%2/ 里。")
+                                                   .arg(file, module)
+                                             : QStringLiteral(
+                                                   "这个模型没有直接下载链接：手动下载 %1，"
+                                                   "放到 models/%2/ 里。")
+                                                   .arg(file, module));
+                                 downloadAction->setEnabled(canDownload);
+                                 downloadButton = new ActionButton(
+                                     downloadAction, QString(), 0, rowWidget,
+                                     canDownload ? ActionButton::Appearance::Primary
+                                                 : ActionButton::Appearance::Plain,
+                                     ActionButton::Density::Compact);
+                                 topRow->addWidget(downloadButton);
+                             }
+                             rowLayout->addLayout(topRow);
                              auto *bar = new TaskProgress(rowWidget);
                              bar->setProgress(installed ? 100 : 0, 100);
+                             bar->setToolTip(rowTip);
                              rowLayout->addWidget(bar);
                              auto *progressLabel = new QLabel(
                                  installed ? QStringLiteral("100% · 已安装")
-                                           : QStringLiteral("0% · 等待下载"),
+                                           : waitingText(sizeMb),
                                  rowWidget);
+                             progressLabel->setToolTip(rowTip);
                              rowLayout->addWidget(progressLabel);
-                             QAction *downloadAction = nullptr;
-                             auto *downloadButton = PageShared::makeButton(
-                                 &downloadAction,
-                                 installed ? QStringLiteral("已安装")
-                                           : hasUrl ? QStringLiteral("下载")
-                                                    : QStringLiteral("手动下载"),
-                                 installed ? QStringLiteral("这个模型已经装好了，不用重下。")
-                                           : hasUrl ? QStringLiteral("下载这个模型，可以同时下多个。")
-                                                    : QStringLiteral("这个模型没有直接下载链接，请手动下载后放到 models/%1/ 里。")
-                                                          .arg(m.value(QStringLiteral("module")).toString()),
-                                 installed ? false : hasUrl, rowWidget);
-                             rowLayout->addWidget(downloadButton);
                              ModelRow row;
-                             row.remarkLabel = remarkLabel;
                              row.id = modelId;
-                             row.url = m.value(QStringLiteral("url")).toString();
-                             row.module = m.value(QStringLiteral("module")).toString();
-                             row.stateLabel = stateLabel;
-                             row.progressLabel = progressLabel;
+                             row.module = module;
+                             row.file = file;
+                             row.sizeMb = sizeMb;
+                             row.nameLabel = nameLabel;
                              row.bar = bar;
+                             row.progressLabel = progressLabel;
                              row.downloadButton = downloadButton;
                              row.downloadAction = downloadAction;
+                             row.installedBadge = badge;
                              row.installed = installed;
+                             row.gated = gated;
+                             row.hasUrl = hasUrl;
                              rows->insert(modelId, row);
-                             // 每行自己的下载按钮：点一下就下，再点一下是停止
-                             // （下了一半的 .part 文件留着，下次能断点续传）。
-                             // 关了弹窗下载还在后台跑：下载在桥进程里，不在界面里。
-                             QObject::connect(downloadButton, &ActionButton::clicked, body,
-                                              [bridge, rows, status, modelId] {
-                                                  auto it = rows->find(modelId);
-                                                  if (it == rows->end()) {
-                                                      return;
-                                                  }
-                                                  ModelRow &row = *it;
-                                                  if (row.downloading) {
-                                                      QJsonObject params;
-                                                      params[QStringLiteral("window")] = QStringLiteral("模型管理");
-                                                      params[QStringLiteral("model_id")] = modelId;
-                                                      if (bridge->sendRequest(QStringLiteral("cancelDownload"),
-                                                                              params) == -1) {
-                                                          status->setText(QStringLiteral("停不下来：桥正忙，等一下再点。"));
-                                                      } else {
-                                                          row.downloading = false;
-                                                          if (row.downloadAction) {
-                                                              row.downloadAction->setText(QStringLiteral("下载"));
-                                                          }
-                                                          status->setText(QStringLiteral("正在停下载…"));
+                             if (downloadButton) {
+                                 // 每行自己的下载按钮：点一下就下，再点一下是停止
+                                 // （下了一半的 .part 文件留着，下次能断点续传）。
+                                 // 关了弹窗下载还在后台跑：下载在桥进程里，不在界面里。
+                                 QObject::connect(downloadButton, &ActionButton::clicked, body,
+                                                  [bridge, rows, status, modelId, startReqs,
+                                                   setRowDownloading] {
+                                                      auto it = rows->find(modelId);
+                                                      if (it == rows->end()) {
+                                                          return;
                                                       }
-                                                      return;
-                                                  }
-                                                  if (row.installed) {
-                                                      status->setText(QStringLiteral("这个模型已经装好了，不用重下。"));
-                                                      return;
-                                                  }
-                                                  QJsonObject params;
-                                                  params[QStringLiteral("window")] = QStringLiteral("模型管理");
-                                                  params[QStringLiteral("model_id")] = modelId;
-                                                  if (bridge->sendRequest(QStringLiteral("downloadModel"),
-                                                                          params) == -1) {
-                                                      status->setText(QStringLiteral("桥正忙，等一下再点下载。"));
-                                                      return;
-                                                  }
-                                                  row.downloading = true;
-                                                  if (row.downloadAction) {
-                                                      row.downloadAction->setText(QStringLiteral("停止"));
-                                                  }
-                                                  status->setText(QStringLiteral("开始下载：%1").arg(modelId));
-                                              });
-                             cardFor(m.value(QStringLiteral("module")).toString())
-                                 ->addWidget(rowWidget);
+                                                      ModelRow &row = *it;
+                                                      if (row.downloading) {
+                                                          QJsonObject params;
+                                                          params[QStringLiteral("window")] =
+                                                              QStringLiteral("模型管理");
+                                                          params[QStringLiteral("model_id")] = modelId;
+                                                          if (bridge->sendRequest(
+                                                                  QStringLiteral("cancelDownload"),
+                                                                  params) == -1) {
+                                                              status->setText(
+                                                                  QStringLiteral("停不下来：桥正忙，等一下再点。"));
+                                                          } else {
+                                                              setRowDownloading(modelId, false);
+                                                              status->setText(
+                                                                  QStringLiteral("正在停下载…"));
+                                                          }
+                                                          return;
+                                                      }
+                                                      if (row.installed) {
+                                                          status->setText(
+                                                              QStringLiteral("这个模型已经装好了，不用重下。"));
+                                                          return;
+                                                      }
+                                                      QJsonObject params;
+                                                      params[QStringLiteral("window")] =
+                                                          QStringLiteral("模型管理");
+                                                      params[QStringLiteral("model_id")] = modelId;
+                                                      const int req = bridge->sendRequest(
+                                                          QStringLiteral("downloadModel"), params);
+                                                      if (req == -1) {
+                                                          status->setText(
+                                                              QStringLiteral("桥正忙，等一下再点下载。"));
+                                                          return;
+                                                      }
+                                                      startReqs->insert(req, modelId);
+                                                      setRowDownloading(modelId, true);
+                                                      status->setText(
+                                                          QStringLiteral("开始下载：%1").arg(modelId));
+                                                  });
+                             }
+                             cardFor(module)->addWidget(rowWidget);
                          }
                          status->setText(QStringLiteral("共 %1 个模型。点每行自己的“下载”就下，"
                                                         "可以同时下多个；关了窗口下载还在后台跑。")
@@ -416,48 +625,45 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                          // 行建好了，问一次进行中的下载状态：重开弹窗时
                          // 把后台还在下的进度补回来（见上面 dlReqId 分支）。
                          *dlReqId = bridge->sendRequest(QStringLiteral("getDownloadStatus"), {});
-                         // 备注换行高度实测补齐：QLabel 换行高度在多层嵌套布局
-                         // 里算不准，备注每行最后一个字会被裁掉（“只适合快速
-                         // 试”少了个“试”）。行建好、布局跑完后按标签实际宽度
-                         // 重算一次换行高度，不够就补最小高度，只长不短。
-                         QTimer::singleShot(0, body, [rows] {
-                             for (auto &row : *rows) {
-                                 if (!row.remarkLabel) {
-                                     continue;
-                                 }
-                                 const int w = row.remarkLabel->width();
-                                 if (w <= 0) {
-                                     continue;
-                                 }
-                                 const int need = row.remarkLabel->fontMetrics().boundingRect(
-                                     QRect(0, 0, w, 100000), Qt::TextWordWrap,
-                                     row.remarkLabel->text()).height();
-                                 if (need > row.remarkLabel->height()) {
-                                     row.remarkLabel->setMinimumHeight(need);
-                                 }
-                             }
-                         });
                      });
 
-    // 导出日志（CC 2026-12-10 决定，每个窗口都要有“导出日志”按钮）。
-    auto *buttonRow = new QHBoxLayout();
-    auto *exportLogButton = new ActionButton(
-        new QAction(QStringLiteral("导出日志"), body), QString(), 0, body);
-    exportLogButton->setToolTip(
-        QStringLiteral("导出模型管理窗口的出错日志（只导错的，成功的日志不导）。\n"
-                       "一条出错日志都没有时，会提示“这个窗口没有出错日志”，不会导出空文件。"));
-    QObject::connect(exportLogButton, &ActionButton::clicked, body,
-                     [body, status] {
-                         const QString message = MatteBoxErrorLog::exportLog(
-                             QStringLiteral("model"), body);
-                         if (!message.isEmpty()) {
-                             status->setText(message);
+    // 底部只有“取消”“关闭”两个按钮（参考图）。
+    // 取消 = 取消全部正在下载的模型（已下完的不动，窗口不关）；
+    // 关闭 = 关掉这个窗口，下载还在后台跑，不会断。
+    // 注意：CC 2026-12-10 定过“每个窗口都要有导出日志按钮”，
+    // 这一版按参考图只留取消/关闭——导出日志的去留等 CC 定。
+    auto *bottomRow = new QHBoxLayout();
+    bottomRow->addWidget(status, 1);
+    auto *cancelAllButton = PageShared::makeButton(
+        nullptr, QStringLiteral("取消"),
+        QStringLiteral("取消全部正在下载的模型（已下完的不动，窗口不关）。"),
+        true, body);
+    QObject::connect(cancelAllButton, &ActionButton::clicked, body,
+                     [rows, status, cancelQueue, pumpCancelQueue] {
+                         for (auto &row : *rows) {
+                             if (row.downloading && !cancelQueue->contains(row.id)) {
+                                 cancelQueue->append(row.id);
+                             }
                          }
+                         if (cancelQueue->isEmpty()) {
+                             status->setText(QStringLiteral("没有正在下载的模型。"));
+                             return;
+                         }
+                         status->setText(QStringLiteral("正在停下载…"));
+                         (*pumpCancelQueue)();
                      });
-    buttonRow->addWidget(exportLogButton);
-    buttonRow->addStretch();
-    layout->addLayout(buttonRow);
-    layout->addWidget(status);
+    bottomRow->addWidget(cancelAllButton);
+    auto *closeButton = PageShared::makeButton(
+        nullptr, QStringLiteral("关闭"),
+        QStringLiteral("关掉这个窗口，下载还在后台跑，不会断。"),
+        true, body);
+    QObject::connect(closeButton, &ActionButton::clicked, body, [body] {
+        if (body->window()) {
+            body->window()->close();
+        }
+    });
+    bottomRow->addWidget(closeButton);
+    layout->addLayout(bottomRow);
     {
         QJsonObject params;
         params[QStringLiteral("window")] = QStringLiteral("模型管理");

@@ -3,7 +3,9 @@
 #include "mattebox_param_card.h"
 
 #include "mattebox_page_switch.h"
+#include "../controls/action_button.h"
 #include "../controls/scale_slider.h"
+#include <QAction>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QSlider>
@@ -20,23 +22,47 @@ namespace PageShared {
 QGroupBox *makeParamCard(const QString &title, QWidget *parent,
                          QVBoxLayout **contentOut) {
     // 一张卡 = 一个 QGroupBox（标题栏 + 圆角边框，模板主题自带样式，
-    // 这里不写私有 QSS）。标题前的勾可以收起/展开卡身：勾掉时卡身
-    // 藏起来，画面更大；不是“禁用”，别和置灰的参数搞混。
-    auto *card = new QGroupBox(title, parent);
-    card->setCheckable(true);
-    card->setChecked(true);
+    // 这里不写私有 QSS）。标题行是一整个 ActionButton（小箭头 + 标题字），
+    // 点哪都收起/展开卡身：展开是向下箭头（chevron），收起是向右箭头
+    // （chevron-right），和文件收藏夹的折叠箭头是同一套模板图标。
+    // 以前标题前那个 ✓ 是 QGroupBox 的 checkable，看着像启用/禁用开关，
+    // 容易误会成“关掉这张卡的功能”，已经拿掉了。
+    // 折叠只是隐藏卡身，不改参数值，不禁用功能。
+    auto *card = new QGroupBox(parent);
     auto *cardLayout = new QVBoxLayout(card);
     // 第 4 轮（CC 2026-12-10 20:57：第 3 轮右面板太松了）：卡内边距
     // 收到 12/10/12/12、卡身行距 8，按参考图密度收紧；第 3 轮的
     // 20/16/20/20 + 行距 16 太稀，v2 的 8/6 又太挤，都不对。
-    cardLayout->setContentsMargins(12, 10, 12, 12);
-    cardLayout->setSpacing(8);
+    // 标题现在是卡里面的一行（不是 QGroupBox 自带的框上标题），
+    // 上边距收到 8，标题行和卡身之间只留 4，卡才不显空。
+    cardLayout->setContentsMargins(12, 8, 12, 12);
+    cardLayout->setSpacing(4);
     auto *body = new QWidget(card);
     auto *bodyLayout = new QVBoxLayout(body);
     bodyLayout->setContentsMargins(0, 0, 0, 0);
     bodyLayout->setSpacing(8);
+    auto *toggleAction = new QAction(title, card);
+    toggleAction->setToolTip(
+        QStringLiteral("点一下收起这张卡，再点展开。只藏参数，不改值。"));
+    auto *toggle = new ActionButton(toggleAction, QStringLiteral("chevron"), 0,
+                                    card, ActionButton::Appearance::Plain,
+                                    ActionButton::Density::Compact);
+    toggle->setLeadingAligned(true);
+    auto *headerRow = new QHBoxLayout();
+    headerRow->setContentsMargins(0, 0, 0, 0);
+    headerRow->addWidget(toggle);
+    headerRow->addStretch();
+    cardLayout->addLayout(headerRow);
     cardLayout->addWidget(body);
-    QObject::connect(card, &QGroupBox::toggled, body, &QWidget::setVisible);
+    QObject::connect(toggle, &ActionButton::clicked, card, [toggle, body, toggleAction] {
+        const bool expanded = body->isVisible();
+        body->setVisible(!expanded);
+        toggle->setGlyph(expanded ? QStringLiteral("chevron-right")
+                                  : QStringLiteral("chevron"));
+        toggleAction->setToolTip(
+            expanded ? QStringLiteral("点一下展开这张卡。只藏参数，不改值。")
+                     : QStringLiteral("点一下收起这张卡，再点展开。只藏参数，不改值。"));
+    });
     if (contentOut) {
         *contentOut = bodyLayout;
     }

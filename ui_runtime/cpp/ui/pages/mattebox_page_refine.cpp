@@ -67,6 +67,8 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     auto *centre = new QVBoxLayout();
     centre->setSpacing(8);
     m_viewer = new PageShared::CompareViewer(this);
+    m_viewer->setToolTip(tr("大画面：左边 A 原片，右边 B 结果。上面切单窗口 / 双窗口 / A/B对比 / 擦除；"
+                            "B 显示什么在顶栏的预览切换里切（原片/前景/Alpha/合成）。"));
     // 竖工具栏（悬浮在查看器画面右侧）：边缘画笔 / trimap / 橡皮
     // 画进遮罩（精修时叠到 trimap 上），手形 / 放大镜是查看工具；
     // 取色笔 / 细节修复本版未接通，置灰 + 写清原因，不做假按钮。
@@ -211,7 +213,7 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     despillCard->addWidget(m_despill);
     auto despillStrengthRow = PageShared::makeSliderRow(
         tr("去溢色强度"), 0, 100, 5, 50, QString(),
-        tr("去溢色强度：0-100，默认 50。"),
+        tr("去溢色强度：0-100，默认 50；越大绿边/蓝边去得越干净，但前景颜色也越容易变灰。只在开了“去溢色”时起作用。"),
         &m_despillStrength);
     despillCard->addLayout(despillStrengthRow);
     shell.rightContent->addWidget(despillCardBox);
@@ -220,12 +222,12 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     auto *edgeCardBox = PageShared::makeParamCard(tr("边缘"), this, &edgeCard);
     auto featherRow = PageShared::makeSliderRow(
         tr("羽化"), 0, 5, 1, 0, tr("px"),
-        tr("羽化：边缘柔和几个像素。默认 0。范围 0-5。"),
+        tr("羽化：边缘向外柔和几个像素。默认 0；调大硬边不明显，但头发丝容易糊。范围 0-5。"),
         &m_feather);
     edgeCard->addLayout(featherRow);
     auto blurRow = PageShared::makeSliderRow(
         tr("模糊半径"), 0, 5, 1, 0, tr("px"),
-        tr("模糊半径：边缘模糊几个像素。默认 0。范围 0-5。"),
+        tr("模糊半径：把边缘 alpha 模糊几个像素。默认 0；调大能盖住锯齿，但细节会丢。范围 0-5。"),
         &m_blurRadius);
     edgeCard->addLayout(blurRow);
     auto shrinkRow = PageShared::makeSliderRow(

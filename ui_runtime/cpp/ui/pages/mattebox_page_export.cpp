@@ -58,7 +58,7 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_bitDepthCombo->addItem(tr("32f（全浮点）"), QStringLiteral("32f"));
     m_bitDepthCombo->setItemData(1, tr("32f（全浮点，真需要全精度才用）"),
                                  Qt::ToolTipRole);
-    m_bitDepthCombo->setToolTip(tr("位深：16f 是生产主力；32f 只有真需要全精度时才用。"));
+    m_bitDepthCombo->setToolTip(tr("位深（只有 EXR 序列才用）：16f 半浮点是生产主力，文件只有 32f 的一半大，精度对抠像足够；32f 全浮点文件大一倍，只有真需要全精度时才用。"));
     m_compressionCombo = new OptionSelect(this);
     m_compressionCombo->setToolTip(tr("EXR 压缩：默认 ZIP（无损，最常用）。有颗粒用 PIZ；要小文件看效果用 DWAA。"));
     // DWAA 质量滑条是公用滑条行（makeSliderRow）：上面一行标签 + 当前值，
@@ -107,6 +107,8 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     auto *centre = new QVBoxLayout();
     centre->setSpacing(8);
     m_viewer = new PageShared::CompareViewer(this);
+    m_viewer->setToolTip(tr("大画面：左边 A 原片，右边 B 结果。上面切单窗口 / 双窗口 / A/B对比 / 擦除；"
+                            "B 显示什么在顶栏的预览切换里切（原片/前景/Alpha/合成）。"));
     m_viewer->setPreviewSwitchVisible(true);  // 预览切换：原片 / 前景 / Alpha / 合成，看 B
     m_viewer->setExportLogVisible(true);      // 导出日志在顶栏最右
     connect(m_viewer, &PageShared::CompareViewer::exportLogClicked, this,
@@ -144,12 +146,12 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     PageShared::makeFullWidthRow(formatCard, tr("导出格式"), m_formatCombo,
         tr("导出格式：PNG 序列最通用，EXR 给 Nuke，ProRes 4444 给 Resolve / AE，MP4 预览只看效果。"));
     PageShared::makeFullWidthRow(formatCard, tr("EXR 位深"), m_bitDepthCombo,
-        tr("位深：16f 是生产主力；32f 只有真需要全精度时才用。"));
+        tr("位深（只有 EXR 序列才用）：16f 半浮点是生产主力，文件只有 32f 的一半大，精度对抠像足够；32f 全浮点文件大一倍，只有真需要全精度时才用。"));
     PageShared::makeFullWidthRow(formatCard, tr("EXR 压缩"), m_compressionCombo,
         tr("EXR 压缩：默认 ZIP（无损，最常用）。有颗粒用 PIZ；要小文件看效果用 DWAA。"));
     auto *dwaRow = PageShared::makeSliderRow(
         tr("DWAA 质量"), 0, 100, 5, 45, QString(),
-        tr("DWAA/DWAB 质量：0-100，默认 45；数字越小画质越好、文件越大。只在 DWAA/DWAB 压缩时有用。"),
+        tr("DWAA/DWAB 质量：0-100，默认 45；数字越小画质越好、文件越大（只压 RGB，alpha 不损）。只在 DWAA/DWAB 压缩时有用。"),
         &m_dwaQuality, &m_dwaValueLabel);
     formatCard->addLayout(dwaRow);
     shell.rightContent->addWidget(formatCardBox);

@@ -432,13 +432,13 @@ void MatteBoxMainWindow::onSettingsRequested() {
 void MatteBoxMainWindow::openModelManagerWindow() {
     // 模板规矩：独立窗口走 ChildWindowHost + layout factory，不另造窗口壳；
     // 激活复用已开窗口，关闭销毁内容。
-    // 弹窗要够宽：里面 4 张卡并排，每张最少 300 像素，加间距和边距
-    // 要约 1290 宽；默认 720×560 的话卡片会被裁掉一半，横向滚动条
-    // 也藏在下面看不见。
+    // 弹窗要够宽：里面 3 张卡并排，每张最少 340 像素，加间距和边距
+    // 要约 1100 宽；17 行模型竖着放不下时卡片区自己纵向滚动，
+    // 弹窗本身不用再加高。
     ChildWindowHost::forOwner(this)->open(
         "model-manager", tr("模型管理"),
         [this] { return buildModelManagerBody(m_bridge, this); },
-        QSize(1290, 700), QSize(860, 480));
+        QSize(1290, 780), QSize(1000, 480));
 }
 
 void MatteBoxMainWindow::openShortcutSettingsWindow() {

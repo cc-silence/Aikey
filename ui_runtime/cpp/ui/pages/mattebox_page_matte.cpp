@@ -41,7 +41,7 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_presetCombo->addItem(tr("1080p 快速"), QStringLiteral("1080p_fast"));
     m_presetCombo->addItem(tr("4K 代理"), QStringLiteral("4k_proxy"));
     m_presetCombo->addItem(tr("存档"), QStringLiteral("archive"));
-    m_presetCombo->setToolTip(tr("预设：一键套一组参数，套完还能再单项改。当前：1080p 画质（默认推荐）。"));
+    m_presetCombo->setToolTip(tr("预设：一键套一组参数，套完还能再单项改。1080p 画质是默认推荐。"));
     // 第 3 轮：预设名别截断——以前“1080p 画质（默认…”只剩一半。
     // 下拉按内容定宽，卡片里也给它撑满。
     m_presetCombo->setSizeAdjustPolicy(QComboBox::AdjustToContentsOnFirstShow);
@@ -99,7 +99,7 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_temporalSmooth->setToolTip(tr("时间平滑（temporal smooth）：平掉逐帧闪烁。默认开。"));
     QLayout *smoothRow = PageShared::makeSliderRow(
         tr("平滑强度"), 0, 100, 1, 55, QString(),
-        tr("平滑强度：0-1，默认 0.55；越大越稳，越大越糊。"),
+        tr("平滑强度：0-1，默认 0.55；越大画面越稳，但边缘越容易糊；调小更锐利，但闪烁会回来。"),
         &m_smoothStrength, nullptr,
         [](int v) { return QString::number(v / 100.0, 'f', 2); });
     QLabel *deflickerValue = nullptr;
@@ -222,7 +222,7 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     QVBoxLayout *modelCard = nullptr;
     auto *modelCardBox = PageShared::makeParamCard(tr("模型"), this, &modelCard);
     PageShared::makeFullWidthRow(modelCard, tr("预设"), m_presetCombo,
-                 tr("预设：一键套一组参数，套完还能再单项改。"));
+                 tr("预设：一键套一组参数，套完还能再单项改。1080p 画质是默认推荐。"));
     PageShared::makeFullWidthRow(modelCard, tr("模型"), m_modelCombo,
                  tr("模型：本版只能用 MatAnyone / MatAnyone 2（RVM 是 Phase 2 未接通）。"));
     // 没装模型时不列假条目，只显示这行提示（CC 2026-12-10 确认：

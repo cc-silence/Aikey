@@ -49,7 +49,7 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_taskBar->setVisible(false);
 
     m_preview = new PageShared::CompareViewer(this);
-    m_preview->setToolTip(tr("第一帧预览。粗选页在这里打点。"));
+    m_preview->setToolTip(tr("第一帧预览：确认导入的视频没错，再去粗选页打点。"));
     // 导入页只看原片：单窗口，B 永远是空的，A/B 擦除的竖线没意义。
     m_preview->setMode(PageShared::CompareViewer::Single);
     m_preview->setExportLogVisible(true);  // 导出日志在顶栏最右
