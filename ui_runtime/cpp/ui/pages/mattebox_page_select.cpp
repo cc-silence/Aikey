@@ -547,10 +547,13 @@ void SelectPage::onToolChanged(const QString &id) {
         m_statusLabel->setText(tr("当前打背景点：在画面上点一下落红点（右键打前景点）"));
     } else if (id == QStringLiteral("marquee")) {
         m_preview->setToolMode(PageShared::CompareViewer::ToolMarquee);
+        m_statusLabel->setText(tr("当前框选：在画面上拖一个框圈住人"));
     } else if (id == QStringLiteral("hand")) {
         m_preview->setToolMode(PageShared::CompareViewer::ToolHand);
+        m_statusLabel->setText(tr("当前手形：拖动平移画面（只在固定缩放时有效）"));
     } else if (id == QStringLiteral("zoom")) {
         m_preview->setToolMode(PageShared::CompareViewer::ToolZoom);
+        m_statusLabel->setText(tr("当前放大镜：左键放大一档，右键缩小一档"));
     }
 }
 
@@ -727,6 +730,10 @@ void SelectPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
                 m_modelCombo, models, QStringLiteral("sam2"), saved, m_modelHint);
             if (m_pendingRequest == -1) {
                 m_timeline->setPrimaryEnabled(installedCount > 0);
+                m_timeline->setPrimaryStartToolTip(
+                    installedCount > 0
+                        ? tr("用已打的点/框跑全片跟踪，出硬 mask。")
+                        : tr("还不能开始：没装粗选模型。先点上方“打开模型管理”下载 SAM2.1。"));
             }
         }
         return;

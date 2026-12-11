@@ -388,7 +388,9 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                              row.paused = false;
                              refreshRowButtons(id);
                              if (row.bar) {
-                                 row.bar->setProgress(0, 100);
+                                 // 进度条留已下的比例：以前归 0%，文字却写
+                                 // “已下 19MB”，对不上。
+                                 row.bar->setProgress(percent, 100);
                              }
                              if (row.progressLabel) {
                                  row.progressLabel->setText(

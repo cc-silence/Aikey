@@ -17,6 +17,7 @@
 #include <QScreen>
 #include <QEnterEvent>
 #include <QTimer>
+#include <functional>
 #include <QTextLayout>
 #include <QTextOption>
 #include <QFontMetricsF>
@@ -135,7 +136,9 @@ public:
     void hide(){m_delay.stop();m_pending=nullptr;m_pendingText.clear();m_pendingAnchor={};
         disconnect(m_destroyed);delete m_tip.data();m_tip=nullptr;m_source=nullptr;}
     void show(QWidget *source,const QString &text,QRect anchor,AppToolTip::Placement preferred){
-        if(!source||!source->isVisible()||!source->isEnabled()||text.isEmpty()){hide();return;}
+        // 禁用控件也要能看提示：置灰原因就写在 tooltip 里，禁了还不给看
+        // 等于没写。可见性照查，启用状态不查。
+        if(!source||!source->isVisible()||text.isEmpty()){hide();return;}
         if(!anchor.isValid())anchor=source->rect();
         const QRect global(source->mapToGlobal(anchor.topLeft()),anchor.size());
         if(m_source==source&&m_tip){m_anchor=global;m_tip->refresh(source,text,global,preferred);return;}
@@ -153,6 +156,28 @@ public:
     }
 protected:
     void request(QWidget *source,QPoint point){
+        // 禁用控件收不到 Enter/MouseMove，事件落在父控件上：先找指针下
+        // 最深的子控件，是禁用且带 tooltip 的就按它出提示（置灰原因）。
+        if(source->toolTip().isEmpty()){
+            // 禁用控件可能被透明覆盖层盖住，childAt 只走到覆盖层。
+            // 递归找指针下禁用且带 tooltip 的后代（面积最小的那个，
+            // 免得选中外层容器）。
+            const QPoint global=source->mapToGlobal(point);
+            QWidget *best=nullptr;
+            const std::function<void(QWidget *)> walk=[&](QWidget *w){
+                for(QWidget *child:w->findChildren<QWidget *>(QString(),Qt::FindDirectChildrenOnly)){
+                    if(!child->isVisible())continue;
+                    const QRect r(child->mapToGlobal(QPoint(0,0)),child->size());
+                    if(r.contains(global)&&!child->isEnabled()&&!child->toolTip().isEmpty()&&
+                       (!best||child->width()*child->height()<best->width()*best->height()))
+                        best=child;
+                    walk(child);
+                }
+            };
+            // 事件可能落在覆盖层上，按钮不在它子树里：从整个窗口找。
+            walk(source->window());
+            if(best){point=best->mapFromGlobal(global);source=best;}
+        }
         QString text=source->toolTip();QRect anchor=source->rect();
         if(const auto *provider=dynamic_cast<const ToolTipTarget *>(source)){
             if(!provider->toolTipTarget(point,text,anchor)){hide();return;}
@@ -179,7 +204,7 @@ protected:
                 text=action->toolTip()==action->text()?QString():action->toolTip();anchor=menu->actionGeometry(action);
             }
         }
-        if(text.isEmpty()||!source->isEnabled()||!source->isVisible()){hide();return;}
+        if(text.isEmpty()||!source->isVisible()){hide();return;}
         using P=AppToolTip::Placement;const auto position=source->property("toolTipPlacement").toString();
         const auto placement=position=="right"?P::Right:position=="left"?P::Left:position=="below"?P::Below:P::Auto;
         if(m_source==source&&m_tip&&m_anchor==QRect(source->mapToGlobal(anchor.topLeft()),anchor.size())){

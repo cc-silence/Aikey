@@ -773,6 +773,11 @@ void MattePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &payl
                 m_modelHint);
             if (m_pendingRequest == -1) {
                 m_timeline->setPrimaryEnabled(installedCount > 0);
+                // 置灰原因写进按钮悬浮提示，别只靠上方模型卡猜。
+                m_timeline->setPrimaryStartToolTip(
+                    installedCount > 0
+                        ? tr("开始抠像：用第一帧 mask 跑 MatAnyone 2，全片出软 alpha。")
+                        : tr("还不能开始：没装抠像模型。先点上方“打开模型管理”下载 MatAnyone 2。"));
             }
             // 模型读回来了，接着问桥要预设（getDefaults）：预设不能在
             // 界面里硬编码，见 loadPresets。

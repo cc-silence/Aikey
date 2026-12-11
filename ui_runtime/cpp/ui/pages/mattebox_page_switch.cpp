@@ -56,6 +56,8 @@ void Switch::mousePressEvent(QMouseEvent *event) {
     if (!isEnabled() || event->button() != Qt::LeftButton) {
         return;
     }
+    event->accept();
+    setFocus(Qt::MouseFocusReason);
     setChecked(!m_checked);
 }
 

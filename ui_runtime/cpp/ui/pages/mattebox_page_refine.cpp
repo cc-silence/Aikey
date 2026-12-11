@@ -798,6 +798,10 @@ void RefinePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
                 m_modelCombo, models, QStringLiteral("vitmatte"), saved, m_modelHint);
             if (m_pendingRequest == -1) {
                 m_timeline->setPrimaryEnabled(installedCount > 0);
+                m_timeline->setPrimaryStartToolTip(
+                    installedCount > 0
+                        ? tr("用 ViTMatte 精修选中的关键帧。")
+                        : tr("还不能开始：没装精修模型。先点上方“打开模型管理”下载 ViTMatte。"));
             }
         }
         return;

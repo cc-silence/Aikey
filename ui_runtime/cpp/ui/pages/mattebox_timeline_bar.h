@@ -44,6 +44,8 @@ public:
     void setPrimaryState(PrimaryState state);
     PrimaryState primaryState() const { return m_primaryState; }
     void setPrimaryEnabled(bool enabled);
+    // 开始按钮悬浮提示：禁用时把置灰原因写进去（没装模型等）。
+    void setPrimaryStartToolTip(const QString &tip);
     // 主按钮文案：默认是抠像页那套（开始抠像 / 暂停 / 继续 / 取消）；
     // 别的页开主按钮时按自己的动作改（开始跟踪 / 开始精修 / 开始导出），
     // 不改就别调——别把“开始抠像”原样留在别的页上。

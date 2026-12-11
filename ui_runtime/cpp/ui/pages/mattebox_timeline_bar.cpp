@@ -184,6 +184,10 @@ TimelineBar::TimelineBar(QWidget *parent) : QWidget(parent) {
     auto *inLabel = new QLabel(tr("入点"), this);
     row->addWidget(inLabel);
     m_inSpin = new NumberInput(this);
+    // 打字时别实时提交：入点=10 时出点打 20，中间值 2 会被钳回 10 并
+    // 重写文本，后面的数字全被吃掉。关掉 keyboardTracking 后打字在
+    // 回车/失焦才提交，上下箭头步进仍然即时。
+    m_inSpin->setKeyboardTracking(false);
     m_inSpin->setRange(0, 0);
     // 第 4 轮：给入点/出点定个最小宽。NumberInput 里的 TextInput
     // 文字有左右内边距，框太窄时 3 位帧号（比如 299）会被截成
@@ -203,6 +207,7 @@ TimelineBar::TimelineBar(QWidget *parent) : QWidget(parent) {
     auto *outLabel = new QLabel(tr("出点"), this);
     row->addWidget(outLabel);
     m_outSpin = new NumberInput(this);
+    m_outSpin->setKeyboardTracking(false);  // 同入点：打字别被钳制吃数字
     m_outSpin->setRange(0, 0);
     m_outSpin->setMinimumWidth(Theme::dp(72));  // 同入点：第 4 轮防 299 被截断。
     m_outSpin->setToolTip(tr("渲染范围终点（出点）：播放、抠像到这里停。"));
@@ -407,6 +412,15 @@ void TimelineBar::setPrimaryEnabled(bool enabled) {
     // 没装模型时禁用，按钮是模板的禁用灰；装了模型就亮绿（Success）。
     if (m_primaryStartAction) {
         m_primaryStartAction->setEnabled(enabled);
+    }
+}
+
+void TimelineBar::setPrimaryStartToolTip(const QString &tip) {
+    if (m_primaryStartAction) {
+        m_primaryStartAction->setToolTip(tip);
+    }
+    if (m_primaryStart) {
+        m_primaryStart->setToolTip(tip);
     }
 }
 

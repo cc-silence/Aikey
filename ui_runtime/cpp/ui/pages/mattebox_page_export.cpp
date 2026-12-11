@@ -62,7 +62,7 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_bitDepthCombo->setToolTip(tr("位深（只有 EXR 序列才用）：16f 半浮点是生产主力，文件只有 32f 的一半大，精度对抠像足够；32f 全浮点文件大一倍，只有真需要全精度时才用。"));
     m_compressionCombo = new OptionSelect(this);
     m_compressionCombo->setToolTip(tr("EXR 压缩：默认 ZIP（无损，最常用）。有颗粒用 PIZ；要小文件看效果用 DWAA。"));
-    // DWAA 质量滑条是公用滑条行（makeSliderRow）：上面一行标签 + 当前值，
+    // DWA 质量滑条是公用滑条行（DWAA/DWAB 共用，标签别只写 DWAA）（makeSliderRow）：上面一行标签 + 当前值，
     // 下面是细滑条，没有最小/最大值小字（v5 样子）；以前是手写 QLabel +
     // ScaleSlider 拼的，两处各写一份。
     m_outDirEdit = new TextInput(this);
@@ -183,7 +183,7 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     PageShared::makeFullWidthRow(formatCard, tr("EXR 压缩"), m_compressionCombo,
         tr("EXR 压缩：默认 ZIP（无损，最常用）。有颗粒用 PIZ；要小文件看效果用 DWAA。"));
     auto *dwaRow = PageShared::makeSliderRow(
-        tr("DWAA 质量"), 0, 100, 5, 45, QString(),
+        tr("DWA 质量（DWAA/DWAB）"), 0, 100, 5, 45, QString(),
         tr("DWAA/DWAB 质量：0-100，默认 45；数字越小画质越好、文件越大（只压 RGB，alpha 不损）。只在 DWAA/DWAB 压缩时有用。"),
         &m_dwaQuality, &m_dwaValueLabel);
     formatCard->addLayout(dwaRow);
