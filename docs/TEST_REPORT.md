@@ -1804,3 +1804,40 @@ PNG + .ico；`icons/ui/light|dark` 建空目录（glob 找不到文件也能编�
   `git checkout` 还原 CMakeLists，提交里没有绕过。
 - 截图（1920×1080，Xvfb + picom）：42-import-hint-text.png、
   43-matte-toolbar-60dp.png、44-model-manager-no-black-band.png。
+
+## 2026-12-11 15:11 轮（3f41b4a 之后，CC 问滑条遮挡 + 明暗主题）
+
+- 滑条遮挡参数值：根因是模板 ScrollStyle 悬浮覆盖式滑条
+  （PM_ScrollView_ScrollBarOverlap = scrollTriggerWidth = 16dp），
+  滑条不占宽、浮在内容上，出现时盖住参数值最右边几个像素。
+  修法只动 MatteBox 右侧参数栏骨架（`mattebox_page_shell.cpp`，
+  一处改、五个页都生效）：内容布局右边距 0 → Theme::scrollTriggerWidth()，
+  不改模板 ScrollStyle 全局行为，不手写死数字。
+  实测（抠像页，Xvfb + picom）：滚轮滚出滑条时，滑条竖条完整落在
+  预留的 16dp 空带里，参数值 10 / 10px / 8帧 / 48帧 / 0.55 / 1
+  一个字都没被挡（放大裁切核对过）；鼠标移开 4 秒后滑条淡出隐藏
+  （像素采样：滑条带亮度 50.5 → 23.0，回到背景），值照常完整。
+  滑条隐藏时右边多 16dp 空隙，比被挡字好。
+- 明暗主题：能切，走模板 Theme::setDark + 180ms 淡入淡出
+  （`Theme::toggleWithFade`），标题栏右上角太阳按钮，tooltip
+  “切换主题（深色 / 浅色）”，默认深色。真点验证过：
+  标题栏、菜单栏、左导航、右侧参数栏卡片、悬浮工具栏、时间轴下半、
+  模型管理弹窗（卡片、文字、按钮、分割线）全部跟上变浅色，文字都
+  看得清；切回深色后恢复正常，默认仍留在深色。
+  但有一个如实记录的例外：中央查看器画布和时间轴标尺条是写死的
+  深色（`mattebox_compare_viewer.cpp:90` fillRect QColor(20,20,24)、
+  `mattebox_timeline_bar.cpp:48` QColor(26,26,30)），浅色主题下仍是
+  黑底，上面“还没有视频”“没有帧”是浅灰字，看得清。这像是视频
+  软件查看器故意保持深色（Nuke/Resolve 的查看器也是深色），
+  但要不要跟主题变浅，需要 CC 定，本轮没动。
+- 操作小插曲：第一次点主题按钮点错了，点到了旁边的置顶按钮
+  （按钮间距小，目测坐标偏了 35px）；用像素测量定位后重测，
+  置顶已取消（再点一次取消置顶），不影响结果。
+- 门禁：control / appearance / document_decoder / interaction /
+  file_browser_matrix 五个在干净 HEAD 3f41b4a 上同样失败，本轮
+  改动与干净 HEAD 的检查输出逐字节相同，零新增违规；本地构建时
+  临时绕过、已还原，提交里没有绕过。
+- Python 测试 107 过、3 跳过；Qt 6.8.2 编译通过，产物 15.5MB。
+- 截图（1920×1080，Xvfb + picom）：50-matte-scrollbar-visible.png、
+  51-matte-scrollbar-hidden.png、52-mainwindow-light.png、
+  53-model-manager-light.png。
