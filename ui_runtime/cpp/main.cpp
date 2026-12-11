@@ -5,8 +5,12 @@
 //   2. 模板 Theme / ScrollStyle 初始化（亮/暗主题、缩放、滚动条都走模板）；
 //   3. 启动 Python 业务桥（MatteboxBridgeClient，QProcess + NDJSON）；
 //   4. 建 MatteBoxMainWindow（左侧导航 6 页），显示已保存的窗口状态。
-// 模板的辅助子进程入口（--file-shell-host、--mime-classifier-host 等）
-// 是文件浏览器演示用的，MatteBox 不用，这里不保留。
+// 模板演示页（FilesPage）的文件操作要走模板的辅助子进程
+//（--file-shell-host、--mime-classifier-host 等轻量子进程：
+// QCoreApplication，只读一条 stdin 请求，答完就退）。之前这里没接
+// 它们，helper 启动后跑成完整主程序：自己建 Python 桥、自己开主窗口、
+// 自己的模板页又拉 helper——进程指数繁殖，模板页也永远等不到回包。
+// 所以分流必须在建 QApplication/桥/主窗口之前。
 // 托盘、自身更新是 Phase 2 的事，不在这里假装接通。
 
 #include <QApplication>
@@ -15,11 +19,18 @@
 #include <QFileInfo>
 #include <QMessageBox>
 #include <QStandardPaths>
+#include <cstring>
 #include <memory>
 
 #include "generated_application_info.h"
 #include "runtime/application_behavior.h"
 #include "runtime/application_identity.h"
+#include "runtime/file_lock_resolution.h"
+#include "runtime/file_manager_takeover.h"
+#include "runtime/file_shell_commands.h"
+#include "runtime/file_shell_window_host.h"
+#include "runtime/mime_classifier_host.h"
+#include "runtime/native_file_operation_host.h"
 #include "runtime/performance_policy.h"
 #include "runtime/runtime_log.h"
 #include "runtime/runtime_paths.h"
@@ -68,6 +79,51 @@ QString resolveBridgeExecutable(const QString &appDir) {
 }  // namespace
 
 int main(int argc, char **argv) {
+    // 辅助子进程入口：模板演示页（FilesPage）的目录读取、缩略图、
+    // 图标、类型识别这些文件操作，都由父进程拉起同名程序的轻量
+    // helper 来做（QCoreApplication，不建桥、不开主窗口、不碰项目）。
+    // 分流必须在建 QApplication 之前：helper 自己会建 QCoreApplication。
+    // --file-shell-read-supervisor 没有单独的 supervisor 入口（模板
+    // 里也没有）：它和 --file-shell-host 走同一条一次性协议——父进程
+    // 把一条 JSON 请求写进 helper 的 stdin，helper 答完就退，父进程
+    // 的 QProcess 负责回收；不会常驻，也就不需要看门狗。
+    {
+        // 直接扫 argv：QCoreApplication::arguments() 在没有实例时是空的，
+        // 不能用它来判断（实测：它会警告“请先实例化 QApplication”，
+        // 分流失效，helper 又跑成完整主程序）。
+        const auto has = [argc, argv](const char *flag) {
+            for (int i = 1; i < argc; ++i) {
+                if (std::strcmp(argv[i], flag) == 0) return true;
+            }
+            return false;
+        };
+        if (has("--file-shell-host") || has("--file-shell-read-supervisor") ||
+            has("--file-shell-artwork-host") || has("--file-image-preview-host")) {
+            return runFileShellHost(argc, argv);
+        }
+        if (has("--mime-classifier-host")) {
+            return runMimeClassifierHost(argc, argv);
+        }
+        if (has("--mime-classifier-session")) {
+            return runMimeClassifierSession(argc, argv);
+        }
+        if (has("--file-shell-window-host")) {
+            return runFileShellWindowHost(argc, argv);
+        }
+        if (has("--file-shell-bootstrap-host")) {
+            return runFileShellBootstrapHost(argc, argv);
+        }
+        if (has("--file-manager-takeover-host")) {
+            return runFileManagerTakeoverHost(argc, argv);
+        }
+        if (has("--file-lock-resolution-host")) {
+            return FileLockResolution::runHost(argc, argv);
+        }
+        if (has("--native-file-operation-host")) {
+            return NativeFileOperationHost::run(argc, argv);
+        }
+    }
+
     ApplicationIdentity::initializeProcess();
     QApplication app(argc, argv);
 
