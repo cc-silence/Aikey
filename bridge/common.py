@@ -162,6 +162,9 @@ def _as_int(params, key, default, minimum, maximum, label):
         raise BridgeError("PARAM_INVALID",
                           "参数 %s 不是整数：收到的是布尔值 %r，请改成 %d 到 %d 之间的整数。"
                           % (label, raw, minimum, maximum))
+    if isinstance(raw, float) and not (raw == raw and abs(raw) != float("inf")):
+        raise BridgeError("PARAM_INVALID",
+                          "参数 %s 不是有限数字：%r。" % (label, raw))
     if isinstance(raw, float) and not raw.is_integer():
         raise BridgeError("PARAM_INVALID",
                           "参数 %s 必须是整数，收到的是小数 %r，请改成 %d 到 %d 之间的整数。"
@@ -189,6 +192,9 @@ def _as_float(params, key, default, minimum, maximum, label):
     except (TypeError, ValueError):
         raise BridgeError("PARAM_INVALID",
                           "参数 %s 不是数字：%r。" % (label, raw))
+    if value != value or abs(value) == float("inf"):
+        raise BridgeError("PARAM_INVALID",
+                          "参数 %s 不是有限数字：%r。" % (label, raw))
     if value < minimum or value > maximum:
         raise BridgeError("PARAM_INVALID",
                           "参数 %s 超出范围：%s，只能在 %s 到 %s 之间。"

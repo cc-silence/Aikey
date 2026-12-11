@@ -239,7 +239,8 @@ def _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
         try:
             exporters.export_mp4_preview(
                 fg_pattern, alpha_pattern, preview_path, fps=fps,
-                stop_event=stop_event)
+                stop_event=stop_event,
+                in_frame=in_frame, out_frame=out_frame)
         except exporters.ExportStopped:
             raise
         except Exception as e:  # noqa: BLE001 - 预览失败只记 warning

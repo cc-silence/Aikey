@@ -28,8 +28,20 @@ def _import_image_sequence(params, seq_files, path):
     import tempfile
 
     if seq_files:
-        files = [f for f in seq_files if os.path.isfile(f)]
-        files.sort()
+        # 不存在的文件/不是图片的文件要报出来，别静默丢弃或拷成
+        # frame_*.png 假成功（核心实测 P1）。
+        missing = [f for f in seq_files if not os.path.isfile(f)]
+        if missing:
+            raise BridgeError(
+                "FILE_NOT_FOUND",
+                "序列里有 %d 个文件找不到：%s" % (len(missing), missing[0]))
+        bad = [f for f in seq_files
+               if not f.lower().endswith(_SEQ_SUFFIXES + (".exr",))]
+        if bad:
+            raise BridgeError(
+                "NOT_A_SEQUENCE",
+                "序列里混了不是图片的文件：%s\n只认 PNG / JPG / EXR。" % bad[0])
+        files = sorted(seq_files)
         base_dir = os.path.dirname(files[0]) if files else ""
         stem = os.path.basename(base_dir) if base_dir else "sequence"
     else:
@@ -53,6 +65,11 @@ def _import_image_sequence(params, seq_files, path):
     # 帧范围（界面上的开始/结束帧）对序列同样生效：只取这一段。
     start0 = _as_int(params, "start_frame", 0, 0, 10 ** 9, "起始帧")
     end0 = _as_int(params, "end_frame", -1, -1, 10 ** 9, "结束帧")
+    if end0 >= 0 and end0 < start0:
+        raise BridgeError(
+            "PARAM_INVALID",
+            "结束帧 %d 比起始帧 %d 还小：范围是空的，一帧都导不出来。"
+            % (end0, start0))
     if start0 >= len(files):
         raise BridgeError(
             "PARAM_INVALID",
@@ -73,7 +90,17 @@ def _import_image_sequence(params, seq_files, path):
         _check_stop("导入序列帧")
         dest = os.path.join(frame_dir, "frame_%04d.png" % idx)
         suffix = os.path.splitext(src)[1].lower()
-        if suffix == ".exr":
+        if suffix in (".jpg", ".jpeg"):
+            # JPG 也要转成真 PNG：以前直接改名拷贝，frame_0000.png
+            # 里装的是 JPEG，后面按 PNG 解就炸、报错还误导。
+            proc = subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-i", src, dest],
+                capture_output=True, text=True, timeout=120)
+            if proc.returncode != 0 or not os.path.isfile(dest):
+                raise BridgeError(
+                    "SEQUENCE_JPG_FAILED",
+                    "这帧 JPG 转不成 PNG：%s\n文件可能坏了，换一帧再试。" % src)
+        elif suffix == ".exr":
             # EXR 先转 PNG：ffmpeg 能读 OpenEXR；转不动就明说，
             # 别把 .exr 直接改名成 .png 骗过后面（那样读出来是坏图）。
             proc = subprocess.run(

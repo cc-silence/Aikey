@@ -312,6 +312,21 @@ def _pattern_files(pattern):
     return [p for p in files if name_re.match(os.path.basename(p))]
 
 
+def _first_frame_number(pattern, files):
+    """序列首帧的实际帧号（编号不从 0 开始时 -start_number 要用它
+    加段内入点，以前只用入点，0010 开头的序列导不出）。"""
+    import re
+    if not files:
+        return 0
+    stem = os.path.splitext(os.path.basename(pattern))[0]
+    name = os.path.splitext(os.path.basename(files[0]))[0]
+    # pattern 形如 fg_%04d，取 % 前缀后剩下的数字
+    prefix = stem.split("%")[0]
+    digits = name[len(prefix):] if name.startswith(prefix) else ""
+    m = re.match(r"\d+", digits)
+    return int(m.group()) if m else 0
+
+
 def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25,
                        stop_event=None, in_frame=0, out_frame=-1):
     """前景 + alpha 序列 → MP4 合成预览（只看效果，不当正式输出）。
@@ -341,13 +356,12 @@ def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25,
         w, h = Image.open(first_files[0]).size
     except Exception as e:
         raise RuntimeError("MP4 预览失败：读不出第一帧前景的尺寸：%s" % e)
-    cmd = ["ffmpeg", "-y"]
-    if in_frame > 0:
-        cmd += ["-start_number", str(in_frame)]
-    cmd += ["-framerate", str(fps), "-i", fg_pattern]
-    if in_frame > 0:
-        cmd += ["-start_number", str(in_frame)]
-    cmd += ["-framerate", str(fps), "-i", alpha_pattern,
+    start = _first_frame_number(fg_pattern, first_files) + in_frame
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+           "-start_number", str(start),
+           "-framerate", str(fps), "-i", fg_pattern,
+           "-start_number", str(_first_frame_number(alpha_pattern, alpha_files) + in_frame),
+           "-framerate", str(fps), "-i", alpha_pattern,
             "-filter_complex",
             "[0:v][1:v]alphamerge[fg];"
             "color=black:s=%dx%d[bg];"
@@ -390,21 +404,20 @@ def export_prores4444(fg_pattern, alpha_pattern, out_path, fps=25,
     先检查两路序列确实存在且帧数一致，ffmpeg 报错才说得清。
     in_frame/out_frame：只导时间轴入/出点那段（段内帧号，-1 = 到段尾）；
     用 ffmpeg 的 -start_number / -frames:v 截，不用先拷一份序列。"""
+    seq_files = {}
     for pattern, name in ((fg_pattern, "前景"), (alpha_pattern, "alpha")):
         # R14-4：目录部分先 escape，视频名带 [ ] 时 glob 不会错配。
         # R22：走 _pattern_files，只认纯数字帧号。
         files = _pattern_files(pattern)
         if not files:
             raise RuntimeError("ProRes 导出失败：没找到%s序列文件：%s" % (name, pattern))
+        seq_files[name] = files
     cmd = [
-        "ffmpeg", "-y",
-    ]
-    if in_frame > 0:
-        cmd += ["-start_number", str(in_frame)]
-    cmd += ["-framerate", str(fps), "-i", fg_pattern]
-    if in_frame > 0:
-        cmd += ["-start_number", str(in_frame)]
-    cmd += ["-framerate", str(fps), "-i", alpha_pattern,
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-start_number", str(_first_frame_number(fg_pattern, seq_files["前景"]) + in_frame),
+        "-framerate", str(fps), "-i", fg_pattern,
+        "-start_number", str(_first_frame_number(alpha_pattern, seq_files["alpha"]) + in_frame),
+        "-framerate", str(fps), "-i", alpha_pattern,
             "-filter_complex", "[0:v][1:v]alphamerge[out]",
             "-map", "[out]"]
     if out_frame >= 0 and out_frame >= in_frame:
