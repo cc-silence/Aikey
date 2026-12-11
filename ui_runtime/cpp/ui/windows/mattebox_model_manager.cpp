@@ -153,7 +153,11 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                          const double total = data.value(QStringLiteral("total")).toDouble();
                          const double downloaded = data.value(QStringLiteral("downloaded")).toDouble();
                          const double speed = data.value(QStringLiteral("speed_bps")).toDouble() / 1000000.0;
-                         const int percent = data.value(QStringLiteral("percent")).toInt();
+                         // 注意：桥发来的 percent 是小数（44.1 这种），
+                        // QJsonValue::toInt() 碰上小数直接返回 0（不转换），
+                        // 所以进度一直卡在 0%。必须先 toDouble 再转 int。
+                        const int percent = qBound(
+                            0, static_cast<int>(data.value(QStringLiteral("percent")).toDouble()), 100);
                          if (state == QStringLiteral("done")) {
                              row.installed = true;
                              row.downloading = false;

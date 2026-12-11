@@ -1,13 +1,18 @@
-// 竖工具栏：查看器右侧、参数面板左侧的那条窄竖条（CC 2026-12-10
-// 按参考图确认）。公用共享组件，只写这一份；各窗口只传自己的工具列表。
+// 竖工具栏：悬浮在查看器画面右侧的圆角胶囊条（CC 2026-12-10
+// 按参考图确认，2026-12-11 改成悬浮：以前是查看器右侧单独的一列，
+// 占布局宽度、把查看器挤窄了；现在是叠加层，不参与布局、不占宽度）。
+// 公用共享组件，只写这一份；各窗口只传自己的工具列表。
 //
-// 外观和行为全在这里统一：窄竖条、图标 24dp、间距 8dp、选中态蓝色高亮、
-// 悬停、tooltip、禁用置灰。工具不同，但组件是同一个；以后加新工具、
+// 外观和行为全在这里统一：胶囊条宽 72dp、半透明深色底 + 细边框、
+// 图标按钮 56dp、图标约 32dp、间距 12dp、选中态蓝色高亮、悬停、
+// tooltip、禁用置灰。工具不同，但组件是同一个；以后加新工具、
 // 改样式只改这里，各窗口一起生效。
 //
-// 按钮是模板 ActionButton（图标模式 + QActionGroup 互斥），图标是模板
-// Icons::paint 画的矢量字形（brush/trimap/eraser/lasso/marquee/
-// eyedropper/hand/zoom/heal/frames），不自己写 QSS、不手画图标。
+// 摆放方式归挂它的 CompareViewer 管（它把本组件当画布的子控件，
+// 按画布大小算位置）；本组件只管自己长什么样、不管自己放哪。
+// 按钮是模板 ActionButton（图标模式 + QActionGroup 互斥），图标是
+// resources/icons/ui/ 里的 Lucide PNG（见 docs/ICONS.md），不自己
+// 写 QSS、不手画图标。
 // 本组件不含抠像业务逻辑：点选只发信号，画笔怎么画、取色怎么取，
 // 由各页自己接；没接通的工具请传 enabled=false + tooltip 写明原因。
 
@@ -50,6 +55,11 @@ signals:
     // 点了工具（一次性动作和切换都发）；切换类工具还会再发 currentToolChanged。
     void toolActivated(const QString &id);
     void currentToolChanged(const QString &id);
+
+protected:
+    // 胶囊底：半透明深色圆角条（参考图里浮在画面上的那条）。画在
+    // 按钮下面，只画圆角矩形本身，四个角外是透明的，不盖画面。
+    void paintEvent(QPaintEvent *event) override;
 
 private:
     void syncSelection();

@@ -1,30 +1,52 @@
 // 竖工具栏实现。见 mattebox_tool_bar.h。
 //
-// 样式说明：条宽 48dp（左导航 56dp 的窄版），图标按钮 40dp、图标 24dp，
-// 间距 8dp，上下留白 8dp。选中态 = 模板 Primary 外观（蓝色），未选中 =
-// Plain；禁用置灰是 ActionButton 自带的。没有手写 QSS。
+// 样式说明：胶囊条宽 72dp（参考图里浮在画面右侧的那条，按钮 56dp、
+// 图标约 32dp、间距 12dp、上下留白 8dp，比 v6 的 48dp 窄条大一圈，
+// 图标和间距都按参考图放大放宽）。选中态 = 模板 Primary 外观
+// （蓝色），未选中 = Plain；禁用置灰是 ActionButton 自带的。
+// 胶囊底在 paintEvent 里走 PixelPaint::roundedSurface 画（和查看器
+// 里 A/B 角标同一个画法），没有手写 QSS。
 
 #include "mattebox_tool_bar.h"
 
 #include "../controls/action_button.h"
+#include "../theme/pixel_paint.h"
 #include "../theme/theme.h"
+#include <QPainter>
+#include <QPaintEvent>
 #include <QVBoxLayout>
 
 namespace {
-constexpr int kBarWidthDp = 48;
-constexpr int kButtonSizeDp = 40;
-constexpr int kSpacingDp = 8;
+constexpr int kBarWidthDp = 72;
+constexpr int kButtonSizeDp = 56;
+constexpr int kSpacingDp = 12;
+constexpr int kPaddingDp = 8;
 }  // namespace
 
 MatteBoxToolBar::MatteBoxToolBar(QWidget *parent) : QWidget(parent) {
     setFixedWidth(Theme::dp(kBarWidthDp));
+    // 不设 WA_TranslucentBackground（模板门禁只允许 PopupSurface 用它）：
+    // 本组件不设 autoFillBackground，paintEvent 只画胶囊本身，
+    // 四个角外不画，画布就从角外透出来。
     m_layout = new QVBoxLayout(this);
-    m_layout->setContentsMargins(0, Theme::dp(kSpacingDp), 0,
-                                  Theme::dp(kSpacingDp));
+    m_layout->setContentsMargins(0, Theme::dp(kPaddingDp), 0,
+                                  Theme::dp(kPaddingDp));
     m_layout->setSpacing(Theme::dp(kSpacingDp));
     m_layout->setAlignment(Qt::AlignTop | Qt::AlignHCenter);
     m_group = new QActionGroup(this);
     m_group->setExclusive(true);
+}
+
+void MatteBoxToolBar::paintEvent(QPaintEvent *) {
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing);
+    // 胶囊底：主题 surface 色加透明度 + 主题 surface 描边，圆角取
+    // 条宽一半（上下都是半圆）。和参考图一致：浮在画面上、有底色
+    // 圆角，不占布局宽度。颜色走 Theme 角色，不写死数值。
+    QColor fill = Theme::surface;
+    fill.setAlpha(215);
+    PixelPaint::roundedSurface(painter, QRectF(rect()), width() / 2.0,
+                               fill, Theme::surfaceOutlineColor());
 }
 
 void MatteBoxToolBar::setTools(const QList<MatteBoxToolItem> &tools) {
@@ -65,7 +87,11 @@ void MatteBoxToolBar::setTools(const QList<MatteBoxToolItem> &tools) {
                                         ActionButton::Appearance::Plain,
                                         ActionButton::Density::Compact);
         button->setIconOnly(true);
-        button->setGlyphScale(120);  // 图标 24dp：40dp 按钮里的字形放大
+        // 图标模式的按钮 sizeHint 是 (高, 高)，宽参数不起作用：
+        // 必须再定高 56dp，按钮才是 56dp 见方的（参考图里那种方块），
+        // 不然按钮只有 28dp 高、图标 32dp 会溢出。
+        button->setDesignHeight(kButtonSizeDp);
+        button->setGlyphScale(160);  // 图标约 32dp：56dp 按钮里的字形放大
         button->setToolTip(tip);
         m_layout->addWidget(button);
         m_buttons.append(button);

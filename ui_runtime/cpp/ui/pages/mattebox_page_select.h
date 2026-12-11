@@ -11,7 +11,8 @@
 #include "../controls/option_select.h"
 #include <QLabel>
 
-// 粗选页：SAM2 点选 + 跟踪。左键前景点，右键背景点，也可拖框。
+// 粗选页：SAM2 点选 + 跟踪。工具栏里前景点/背景点两个按钮切极性，
+// 画面上点一下就落点（左键按选的打，右键打另一种），也可拖框。
 // 快捷键 Ctrl+R 开始跟踪（按 MatteboxShortcuts 登记表，不硬编码）。
 
 class MatteboxBridgeClient;
@@ -39,7 +40,6 @@ protected:
 
 private slots:
     void onPointClicked(const QPoint &pos, bool foreground);
-    void onAddPointClicked();
     void onDeletePointClicked();
     void onClearPointsClicked();
     void onTrackClicked();
@@ -50,7 +50,7 @@ private slots:
     // 视图切换：0 看原片，1/2/3 看跟踪出的 mask（没跑出 mask 时提示，别画假图）。
     void onViewChanged(int index);
     void onExportLogClicked();
-    // 竖工具栏切工具：点选 / 框选 / 手形 / 放大镜切画布模式。
+    // 竖工具栏切工具：前景点 / 背景点切打点极性，框选 / 手形 / 放大镜切画布模式。
     void onToolChanged(const QString &id);
     // 画布上拖框选完了：把矩形填进框选的 4 个数字框。
     void onMarqueeSelected(const QRect &rect);
@@ -73,8 +73,6 @@ private:
     OptionSelect *m_modelCombo = nullptr;
     QListWidget *m_pointsList = nullptr;
     NumberInput *m_frameSpin = nullptr;  // 打点帧：跟丢了在丢的那帧补点
-    NumberInput *m_pointX = nullptr;
-    NumberInput *m_pointY = nullptr;
     NumberInput *m_boxX1 = nullptr;
     NumberInput *m_boxY1 = nullptr;
     NumberInput *m_boxX2 = nullptr;

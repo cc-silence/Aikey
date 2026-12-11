@@ -53,7 +53,7 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     // 导入页只看原片：单窗口，B 永远是空的，A/B 擦除的竖线没意义。
     m_preview->setMode(PageShared::CompareViewer::Single);
     m_preview->setExportLogVisible(true);  // 导出日志在顶栏最右
-    // 竖工具栏（参考图：紧贴查看器右侧）：导入页的 5 个动作，
+    // 竖工具栏（悬浮在查看器画面右侧）：导入页的 5 个动作，
     // 都是点一下就做的动作，不保持选中。
     m_preview->setTools({
         {QStringLiteral("import-video"), QStringLiteral("import"),

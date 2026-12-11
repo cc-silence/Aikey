@@ -63,8 +63,11 @@ public:
     void setZoomPercent(int percent);
     int zoomPercent() const;  // 当前档位（0 = 适应）
     int effectiveZoomPercent() const;  // 适应时按实际比例算出的百分比
-    // 竖工具栏：挂在画布右边（见 .cpp 里 bodyRow），各页只传自己的
-    // 工具列表；空列表 = 这页不要工具栏。点工具只发信号，业务由各页接。
+    // 竖工具栏：悬浮在画布画面右侧的胶囊条（2026-12-11 改成悬浮：
+    // 以前是画布右边布局里的一列，占宽度、把查看器挤窄；现在是
+    // 画布的子控件，叠在画面上、不参与布局、不占宽度）。各页只传
+    // 自己的工具列表；空列表 = 这页不要工具栏。点工具只发信号，
+    // 业务由各页接。位置由 resizeEvent / 画布大小变化时重算。
     void setTools(const QList<MatteBoxToolItem> &tools);
     QString currentTool() const;
     void setCurrentTool(const QString &id);
@@ -75,6 +78,11 @@ public:
     // trimapOverlayPath / saveTrimapOverlay / loadTrimapOverlay）。
     void setToolMode(int mode);
     int toolMode() const { return m_toolMode; }
+    // 打点极性（只对 ToolSelect 打点有效）：true = 左键打前景点、
+    // 右键打背景点；false = 反过来。粗选页工具栏里前景点/背景点
+    // 两个按钮切的就是这个，左键永远按当前选的极性落点。
+    void setPointForeground(bool foreground);
+    bool pointForeground() const { return m_pointForeground; }
     void setBrushRadius(int px);
     int brushRadius() const { return m_brushRadius; }
     void setTrimapOverlay(const QImage &img);
@@ -100,16 +108,26 @@ signals:
 
 protected:
     void resizeEvent(QResizeEvent *event) override;
+    // 显示时也重算一次悬浮条位置：页是后建的（切页时新建），
+    // 建的时候画布还没排好大小，只靠 resize 补不一定赶得上，
+    // 显示出来时画布大小已定，这里算的一定是对的。
+    void showEvent(QShowEvent *event) override;
+    // 画布大小变了就重算悬浮条位置（布局排完画布才有最终大小，
+    // 只看自己的 resizeEvent 会慢一拍）。
+    bool eventFilter(QObject *watched, QEvent *event) override;
     void dragEnterEvent(QDragEnterEvent *event) override;
     void dropEvent(QDropEvent *event) override;
 
 private:
     void updateZoomLabel();
+    // 悬浮条位置：贴在画布右边缘内侧（留 12dp），竖向居中偏上
+    // （中点往上提 32dp）；条比画布高时顶到 12dp 处，不出界。
+    void positionToolBar();
     // 通道过滤：只改显示用的那份图，原图存在 m_sourceOrig / m_resultOrig。
     QPixmap applyChannel(const QPixmap &pix) const;
     class Canvas;
     Canvas *m_canvas = nullptr;
-    MatteBoxToolBar *m_toolBar = nullptr;  // 竖工具栏：画布右边，默认隐藏
+    MatteBoxToolBar *m_toolBar = nullptr;  // 竖工具栏：悬浮在画布画面右侧，默认隐藏
     SegmentedControl *m_modeSeg = nullptr;  // 模式切换条：页里代码切模式
                                             // （如粗选页设单窗口）时也要同步它
     SegmentedControl *m_viewSeg = nullptr;  // 预览切换条（顶栏中间）
@@ -125,6 +143,8 @@ private:
     int m_mode = WipeCompare;  // 默认就是 A/B 擦除（CC 2026-12-10 确认）
     int m_view = 0;
     int m_toolMode = ToolSelect;
+    // 打点极性：true = 左键前景点 / 右键背景点（默认），false 反过来。
+    bool m_pointForeground = true;
     int m_brushRadius = 24;  // 画笔半径，原图像素
 };
 }  // namespace PageShared

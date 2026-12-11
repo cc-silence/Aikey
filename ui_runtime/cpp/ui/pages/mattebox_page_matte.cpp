@@ -152,7 +152,7 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     // 第 4 轮：B 默认看 Alpha（参考图 B：Alpha 蒙版）。以前默认是原片，
     // B 和 A 显示同一张图，擦除线毫无意义，v3 截图里 B 角标“原片”就是这么来的。
     m_viewer->setViewMode(2);
-    // 竖工具栏（参考图：紧贴查看器右侧，从上到下画笔 / trimap 网格 /
+    // 竖工具栏（悬浮在查看器画面右侧，从上到下画笔 / trimap 网格 /
     // 橡皮 / 套索 / 框选 / 取色笔 / 手形 / 放大镜，画笔默认选中蓝高亮）。
     // 画笔 / trimap / 橡皮画进遮罩（和精修页同一个 trimap_overlay_%04d.png，
     // 切到精修页时读回来），手形 / 放大镜是查看工具；套索 / 框选 /
@@ -187,6 +187,10 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     });
     connect(m_viewer, &PageShared::CompareViewer::currentToolChanged, this,
             &MattePage::onToolChanged);
+    // setTools 末尾默认选中第一项时发的 currentToolChanged 在上面
+    // connect 之前就丢了（画布还留在默认 ToolSelect，画笔点下去没反应）：
+    // 这里手动补一次初始工具，画布才真正是画笔。
+    onToolChanged(m_viewer->currentTool());
     connect(m_viewer, &PageShared::CompareViewer::trimapChanged, this,
             &MattePage::onTrimapChanged);
     connect(m_viewer, &PageShared::CompareViewer::exportLogClicked, this,

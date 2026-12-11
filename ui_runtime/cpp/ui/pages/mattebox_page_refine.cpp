@@ -67,7 +67,7 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     auto *centre = new QVBoxLayout();
     centre->setSpacing(8);
     m_viewer = new PageShared::CompareViewer(this);
-    // 竖工具栏（参考图：紧贴查看器右侧）：边缘画笔 / trimap / 橡皮
+    // 竖工具栏（悬浮在查看器画面右侧）：边缘画笔 / trimap / 橡皮
     // 画进遮罩（精修时叠到 trimap 上），手形 / 放大镜是查看工具；
     // 取色笔 / 细节修复本版未接通，置灰 + 写清原因，不做假按钮。
     // 对这帧精修 / 撤销 / 重置这帧 / 应用到导出是一次性动作。
@@ -96,13 +96,13 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
         {QStringLiteral("refine"), QStringLiteral("play"),
          tr("对这帧精修"), tr("用 ViTMatte 精修选中的关键帧。"),
          QString(), true, false},
-        {QStringLiteral("undo"), QStringLiteral("back"),
+        {QStringLiteral("undo"), QStringLiteral("undo-2"),
          tr("撤销"), tr("把这帧的 alpha 还原成精修之前。"),
          QStringLiteral("Ctrl+Z"), true, false},
-        {QStringLiteral("reset"), QStringLiteral("refresh"),
+        {QStringLiteral("reset"), QStringLiteral("rotate-ccw"),
          tr("重置这帧"), tr("恢复默认参数，删除这帧的精修结果。"),
          QString(), true, false},
-        {QStringLiteral("apply"), QStringLiteral("export"),
+        {QStringLiteral("apply"), QStringLiteral("upload"),
          tr("应用到导出"), tr("把已精修的帧合并进导出用的 alpha 序列：精修过的帧用精修版，没修过的仍用原版。"),
          QString(), true, false},
     });
@@ -120,6 +120,10 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
             });
     connect(m_viewer, &PageShared::CompareViewer::currentToolChanged, this,
             &RefinePage::onToolChanged);
+    // setTools 末尾默认选中第一项时发的 currentToolChanged 在上面
+    // connect 之前就丢了（画布还留在默认 ToolSelect，画笔点下去没反应）：
+    // 这里手动补一次初始工具，画布才真正是画笔。
+    onToolChanged(m_viewer->currentTool());
     connect(m_viewer, &PageShared::CompareViewer::trimapChanged, this,
             &RefinePage::onTrimapChanged);
     connect(m_viewer, &PageShared::CompareViewer::eyedropperPicked, this,

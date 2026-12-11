@@ -6,9 +6,12 @@
 #include "../controls/action_button.h"
 #include "../controls/segmented_control.h"
 #include "../theme/pixel_paint.h"
+#include "../theme/theme.h"
 #include <QAction>
 #include <QDragEnterEvent>
 #include <QDropEvent>
+#include <QEvent>
+#include <QShowEvent>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMimeData>
@@ -48,6 +51,9 @@ public:
     QSize imageSize;
     // 竖工具栏切出来的工具模式（viewer 的 m_toolMode 镜像到这里）。
     int toolMode = CompareViewer::ToolSelect;
+    // 打点极性（viewer 的 m_pointForeground 镜像到这里）：true =
+    // 左键前景点 / 右键背景点，false 反过来。
+    bool pointForeground = true;
     int brushRadius = 24;  // 画笔半径，原图像素
     QPoint panOffset;      // 手形拖出来的平移（只在固定缩放时有效）
     // trimap 遮罩：和原图同尺寸的 ARGB32，透明 = 没画过，
@@ -299,7 +305,13 @@ protected:
             return;
         }
         if (m_owner) {
-            emit m_owner->pointClicked(img, event->button() == Qt::LeftButton);
+            // 左键按当前选的极性落点，右键按相反的极性（以前左键永远
+            // 前景、右键永远背景；现在工具栏里前景点/背景点两个按钮
+            // 切极性，左键跟当前选的走，右键还是能打另一个）。
+            const bool foreground = event->button() == Qt::LeftButton
+                                        ? pointForeground
+                                        : !pointForeground;
+            emit m_owner->pointClicked(img, foreground);
         }
     }
 
@@ -702,20 +714,22 @@ CompareViewer::CompareViewer(QWidget *parent) : QWidget(parent) {
             [this] { emit exportLogClicked(); });
     bar->addWidget(m_exportLogButton);
     layout->addLayout(bar);
-    // 画布 + 右边竖工具栏（参考图：工具栏紧贴查看器右侧，不占参数面板的宽）。
-    // 工具栏默认隐藏，各页调 setTools 传自己的工具列表后才显示。
+    // 画布 + 悬浮竖工具栏（参考图：胶囊条浮在画面右侧，不占布局宽度，
+    // 查看器恢复满宽）。工具栏是画布的子控件，不进布局；位置在
+    // positionToolBar 里按画布大小算。默认隐藏，各页调 setTools
+    // 传自己的工具列表后才显示。
     auto *bodyRow = new QHBoxLayout();
     bodyRow->setContentsMargins(0, 0, 0, 0);
     bodyRow->setSpacing(0);
     m_canvas = new Canvas(this);
     bodyRow->addWidget(m_canvas, 1);
-    m_toolBar = new MatteBoxToolBar(this);
+    m_toolBar = new MatteBoxToolBar(m_canvas);
     m_toolBar->setVisible(false);
+    m_canvas->installEventFilter(this);
     connect(m_toolBar, &MatteBoxToolBar::toolActivated, this,
             [this](const QString &id) { emit toolActivated(id); });
     connect(m_toolBar, &MatteBoxToolBar::currentToolChanged, this,
             [this](const QString &id) { emit currentToolChanged(id); });
-    bodyRow->addWidget(m_toolBar);
     layout->addLayout(bodyRow, 1);
     updateZoomLabel();
 }
@@ -723,7 +737,39 @@ CompareViewer::CompareViewer(QWidget *parent) : QWidget(parent) {
 void CompareViewer::setTools(const QList<MatteBoxToolItem> &tools) {
     if (m_toolBar) {
         m_toolBar->setTools(tools);
+        positionToolBar();
     }
+}
+
+void CompareViewer::setPointForeground(bool foreground) {
+    m_pointForeground = foreground;
+    if (m_canvas) {
+        m_canvas->pointForeground = foreground;
+    }
+}
+
+void CompareViewer::positionToolBar() {
+    if (!m_toolBar || !m_canvas || !m_toolBar->isVisible()) {
+        return;
+    }
+    // 高度按布局算（按钮数各页不同），不用 adjustSize（模板门禁
+    // 只允许 AppToolTip/AppDialog 用它）：直接按 sizeHint 改大小。
+    const QSize hint = m_toolBar->sizeHint();
+    m_toolBar->resize(hint.width(), hint.height());
+    m_toolBar->raise();
+    const int barWidth = m_toolBar->width();
+    const int barHeight = m_toolBar->height();
+    const int x = qMax(0, m_canvas->width() - barWidth - Theme::dp(12));
+    const int y = qMax(Theme::dp(12),
+                       (m_canvas->height() - barHeight) / 2 - Theme::dp(32));
+    m_toolBar->move(x, y);
+}
+
+bool CompareViewer::eventFilter(QObject *watched, QEvent *event) {
+    if (watched == m_canvas && event->type() == QEvent::Resize) {
+        positionToolBar();
+    }
+    return QWidget::eventFilter(watched, event);
 }
 
 QString CompareViewer::currentTool() const {
@@ -816,6 +862,12 @@ void CompareViewer::updateZoomLabel() {
 void CompareViewer::resizeEvent(QResizeEvent *event) {
     QWidget::resizeEvent(event);
     updateZoomLabel();
+    positionToolBar();
+}
+
+void CompareViewer::showEvent(QShowEvent *event) {
+    QWidget::showEvent(event);
+    positionToolBar();
 }
 
 void CompareViewer::setSourceImage(const QPixmap &pix) {

@@ -68,10 +68,12 @@ protected:
     const qreal iconSize=Theme::chromeIconSize();
     const qreal x = compact ? (width()-iconSize)/2 : d(11);
     const qreal y = (height()-iconSize)/2;
-    // 图标名走模板的 RasterIcons 符号表：folder（导入）、people（粗选）、
-    // eye（抠像）、details（精修）、share（导出）、folder（模板演示）、
-    // settings（设置按钮）。
-    const QString icon=m_kind==Import?"folder":m_kind==Select?"people":m_kind==Matte?"eye":m_kind==Refine?"details":m_kind==Export?"share":m_kind==TemplateDemo?"folder":"settings";
+    // 图标名走模板的 RasterIcons 符号表（Lucide PNG，见 docs/ICONS.md）：
+    // import（导入）、scan（粗选）、wand-sparkles（抠像）、
+    // paintbrush（精修）、upload（导出）、layout-template（模板演示）、
+    // settings（设置按钮）。以前粗选是 people、抠像是 eye、模板演示
+    // 和导入共用 folder，意思都对不上，2026-12-11 换掉。
+    const QString icon=m_kind==Import?"import":m_kind==Select?"scan":m_kind==Matte?"wand-sparkles":m_kind==Refine?"paintbrush":m_kind==Export?"upload":m_kind==TemplateDemo?"layout-template":"settings";
     const bool lightGlyph=attention||((glass||(Theme::dark&&isChecked()))?Theme::relativeLuminance(foreground)>.5:Theme::dark);
     const auto image=RasterIcons::symbol(icon,lightGlyph,qRound(iconSize*devicePixelRatioF()),foreground);
     if (image.isNull() && compact) {

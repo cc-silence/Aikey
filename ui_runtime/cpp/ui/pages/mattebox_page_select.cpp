@@ -18,7 +18,6 @@
 #include "../controls/scale_slider.h"
 #include "../windows/mattebox_shortcuts.h"
 #include <QDir>
-#include <QHBoxLayout>
 #include <QJsonArray>
 #include <QLabel>
 #include <QListWidget>
@@ -37,16 +36,14 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     : QWidget(parent), m_bridge(bridge), m_project(project) {
     // 控件先建好，布局在文件后面（mainLayout 那块）再排。
     m_preview = new PageShared::CompareViewer(this);
-    m_preview->setClickable(true);  // 左键前景点（绿），右键背景点（红）
-    m_preview->setToolTip(tr("左键前景点（绿），右键背景点（红）。跟丢了在丢的那帧补点。"));
+    m_preview->setClickable(true);  // 打点：工具栏里前景点/背景点切换
+    m_preview->setToolTip(tr("打点：先在右边竖工具栏里选前景点（⊕）或背景点（⊖），"
+                             "再在画面上点一下就落点（左键按选的打，右键打另一种）。"
+                             "跟丢了在丢的那帧补点。"));
     m_modelCombo = new OptionSelect(this);
     m_modelCombo->setToolTip(tr("模型：SAM2 各档。默认 base_plus（平衡，5060 Ti 推荐）。"));
     m_pointsList = new QListWidget(this);
-    m_pointsList->setToolTip(tr("已打的点：绿=前景，红=背景。"));
-    m_pointX = new NumberInput(this);
-    m_pointX->setRange(0, 100000);
-    m_pointY = new NumberInput(this);
-    m_pointY->setRange(0, 100000);
+    m_pointsList->setToolTip(tr("已打的点：绿=前景，红=背景。点一下选中，工具栏里“删选中点”删它。"));
     m_boxX1 = new NumberInput(this);
     m_boxX1->setRange(0, 100000);
     m_boxY1 = new NumberInput(this);
@@ -87,13 +84,24 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                                  m_statusLabel, this);
     m_taskBar->setVisible(false);
 
-    // 竖工具栏（参考图：紧贴查看器右侧）：点选 / 框选 / 手形 / 放大镜
-    // 是切换类工具（画布模式跟着切），加前景点 / 删选中点 / 开始跟踪 /
-    // 重置是一次性动作。画笔不在这里：桥的 sam2Track 只接点/框，
+    // 竖工具栏（悬浮在查看器画面右侧）：打点是最常用的核心操作，
+    // 必须在工具栏里一点就切换，不用跑到右边面板去找（CC 2026-12-11
+    // 要求）。前景点 / 背景点是两个按钮（⊕ / ⊖，一眼分得清），
+    // 选中哪个、画面上左键就打哪种点，右键打另一种；框选 / 手形 /
+    // 放大镜是切换类工具；删选中点 / 清空点 / 开始跟踪 / 重置是
+    // 一次性动作。画笔不在这里：桥的 sam2Track 只接点/框，
     // 画笔修 mask 是精修页的功能，粗选页先打点。
+    // 以前只有一个“点选”（准星图标，看不出是打点），加前景点又在
+    // 面板里重复放了一份，两边长得不一样还干同一件事——都改掉：
+    // 打点只在工具栏，面板只留点列表（看坐标）和框选四格。
     m_preview->setTools({
-        {QStringLiteral("point"), QStringLiteral("point"),
-         tr("点选"), tr("左键前景点（绿），右键背景点（红）。"),
+        {QStringLiteral("point-fg"), QStringLiteral("circle-plus"),
+         tr("前景点"), tr("前景点：点一下在画面上打前景点（绿点）。"
+                         "左键按这个打，右键打背景点。"),
+         QString(), true, true},
+        {QStringLiteral("point-bg"), QStringLiteral("circle-minus"),
+         tr("背景点"), tr("背景点：点一下在画面上打背景点（红点）。"
+                         "左键按这个打，右键打前景点。"),
          QString(), true, true},
         {QStringLiteral("marquee"), QStringLiteral("marquee"),
          tr("框选"), tr("在图上拖一个框，框住要抠的人；框的坐标填进下面“框选”四格。"),
@@ -104,25 +112,25 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
         {QStringLiteral("zoom"), QStringLiteral("zoom"),
          tr("放大镜"), tr("左键放大一档，右键缩小一档。"),
          QString(), true, true},
-        {QStringLiteral("add-point"), QStringLiteral("plus"),
-         tr("加前景点"), tr("按下面“点坐标”加一个前景点。"),
-         QString(), true, false},
         {QStringLiteral("delete-point"), QStringLiteral("trash"),
          tr("删选中点"), tr("删掉点列表里选中的那一个点（只删一个，不清空）。"),
+         QString(), true, false},
+        {QStringLiteral("clear-points"), QStringLiteral("x"),
+         tr("清空点"), tr("清空已打的全部点和框。"),
          QString(), true, false},
         {QStringLiteral("track"), QStringLiteral("play"),
          tr("开始跟踪"), tr("用已打的点/框跑全片跟踪，出硬 mask。"),
          QStringLiteral("Ctrl+R"), true, false},
-        {QStringLiteral("reset"), QStringLiteral("refresh"),
+        {QStringLiteral("reset"), QStringLiteral("rotate-ccw"),
          tr("重置"), tr("清空已打的点和框，恢复默认参数。"),
          QString(), true, false},
     });
     connect(m_preview, &PageShared::CompareViewer::toolActivated, this,
             [this](const QString &id) {
-                if (id == QStringLiteral("add-point")) {
-                    onAddPointClicked();
-                } else if (id == QStringLiteral("delete-point")) {
+                if (id == QStringLiteral("delete-point")) {
                     onDeletePointClicked();
+                } else if (id == QStringLiteral("clear-points")) {
+                    onClearPointsClicked();
                 } else if (id == QStringLiteral("track")) {
                     onTrackClicked();
                 } else if (id == QStringLiteral("reset")) {
@@ -131,6 +139,10 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
             });
     connect(m_preview, &PageShared::CompareViewer::currentToolChanged, this,
             &SelectPage::onToolChanged);
+    // setTools 末尾默认选中第一项时发的 currentToolChanged 在上面
+    // connect 之前就丢了：现在默认是前景点、画布默认也是 ToolSelect，
+    // 碰巧能用；这里手动补一次，免得以后改默认工具又悄悄丢。
+    onToolChanged(m_preview->currentTool());
     connect(m_preview, &PageShared::CompareViewer::marqueeSelected, this,
             &SelectPage::onMarqueeSelected);
     m_preview->setPreviewSwitchVisible(true);  // 预览切换：原片 / 前景 / Alpha / 合成，看 mask
@@ -180,25 +192,10 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     pointCard->addLayout(PageShared::labeledRow(tr("打点帧"), m_frameSpin,
                                  tr("打点帧：第几帧有问题就在第几帧补点。改了它预览会切到那帧。")));
     pointCard->addWidget(m_pointsList);
-    // 点坐标、框选都拆行：原来一行塞 2 个数字框 + 2 个按钮 / 4 个数字框，
-    // 280 像素卡片根本放不下，截图里后面的框被窗口边裁掉。现在一行
-    // 一格，用公用的 labeledRow（标签 + 数字框），不手写 QHBoxLayout。
-    pointCard->addLayout(PageShared::labeledRow(tr("点坐标 X"), m_pointX,
-                                 tr("点坐标 X：按这个坐标加前景点。")));
-    pointCard->addLayout(PageShared::labeledRow(tr("点坐标 Y"), m_pointY,
-                                 tr("点坐标 Y：按这个坐标加前景点。")));
-    auto *pointBtnRow = new QHBoxLayout();
-    auto *addPointButton = PageShared::makeButton(nullptr, tr("加前景点"),
-                                      tr("按上面坐标加一个前景点。"), true, this);
-    pointBtnRow->addWidget(addPointButton);
-    auto *deletePointButton = PageShared::makeButton(nullptr, tr("删选中点"),
-                                      tr("删掉点列表里选中的那一个点（只删一个，不清空）。"), true, this);
-    pointBtnRow->addWidget(deletePointButton);
-    auto *clearButton = PageShared::makeButton(nullptr, tr("清空点"),
-                                   tr("清空已打的点和框。"), true, this);
-    pointBtnRow->addWidget(clearButton);
-    pointBtnRow->addStretch();
-    pointCard->addLayout(pointBtnRow);
+    // 点坐标不用再输一遍：点列表里每行都写着“前景 (x, y)”/“背景 (x, y)”，
+    // 打点只在画面上点、删点只在工具栏（CC 2026-12-11：不要两处干
+    // 同一件事）。以前这里的“点坐标 X/Y + 加前景点/删选中点/清空点”
+    // 三个按钮和工具栏重复，已拿掉。
     pointCard->addLayout(PageShared::labeledRow(tr("框选 x1"), m_boxX1,
                                  tr("框选左上角 X（原图像素）。图上拖框也能填这里。")));
     pointCard->addLayout(PageShared::labeledRow(tr("框选 y1"), m_boxY1,
@@ -231,12 +228,6 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
             this, &SelectPage::onFrameChanged);
     connect(m_preview, &PageShared::CompareViewer::pointClicked, this,
             &SelectPage::onPointClicked);
-    connect(addPointButton, &ActionButton::clicked, this,
-            &SelectPage::onAddPointClicked);
-    connect(deletePointButton, &ActionButton::clicked, this,
-            &SelectPage::onDeletePointClicked);
-    connect(clearButton, &ActionButton::clicked, this,
-            &SelectPage::onClearPointsClicked);
     connect(m_bridge, &MatteboxBridgeClient::requestFinished, this,
             &SelectPage::onBridgeRequestFinished);
     connect(m_preview, &PageShared::CompareViewer::viewChanged, this,
@@ -252,10 +243,6 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     loadPoints();
     // 参数和框坐标改了就存：页面切换会销毁本页，不存就丢了。
     connect(m_frameSpin, QOverload<int>::of(&QSpinBox::valueChanged),
-            this, &SelectPage::saveParams);
-    connect(m_pointX, QOverload<int>::of(&QSpinBox::valueChanged),
-            this, &SelectPage::saveParams);
-    connect(m_pointY, QOverload<int>::of(&QSpinBox::valueChanged),
             this, &SelectPage::saveParams);
     connect(m_threshold, &QSlider::valueChanged,
             this, &SelectPage::saveParams);
@@ -295,9 +282,6 @@ void SelectPage::loadParams() {
     m_nonOverlap->setChecked(PageShared::settingsValue("mattebox/sam/non_overlap", true).toBool());
     m_directionCombo->setCurrentIndex(
         PageShared::settingsValue("mattebox/sam/direction", 0).toInt());
-    // B22：点坐标输入框以前从不保存，切页回来就丢了。
-    m_pointX->setValue(PageShared::settingsValue("mattebox/sam/point_x", 0).toInt());
-    m_pointY->setValue(PageShared::settingsValue("mattebox/sam/point_y", 0).toInt());
     m_boxX1->setValue(PageShared::settingsValue("mattebox/sam/box_x1", 0).toInt());
     m_boxY1->setValue(PageShared::settingsValue("mattebox/sam/box_y1", 0).toInt());
     m_boxX2->setValue(PageShared::settingsValue("mattebox/sam/box_x2", 0).toInt());
@@ -306,8 +290,6 @@ void SelectPage::loadParams() {
 
 void SelectPage::saveParams() {
     PageShared::setSettingsValue("mattebox/sam/frame_idx", m_frameSpin->value());
-    PageShared::setSettingsValue("mattebox/sam/point_x", m_pointX->value());
-    PageShared::setSettingsValue("mattebox/sam/point_y", m_pointY->value());
     PageShared::setSettingsValue("mattebox/sam/threshold", m_threshold->value() / 100.0);
     PageShared::setSettingsValue("mattebox/sam/fill_hole", m_fillHole->isChecked());
     PageShared::setSettingsValue("mattebox/sam/non_overlap", m_nonOverlap->isChecked());
@@ -462,10 +444,6 @@ void SelectPage::onPointClicked(const QPoint &pos, bool foreground) {
     savePoints();  // 切页会销毁本页，打了点就存
 }
 
-void SelectPage::onAddPointClicked() {
-    onPointClicked(QPoint(m_pointX->value(), m_pointY->value()), true);
-}
-
 void SelectPage::onDeletePointClicked() {
     // 删选中点：只删列表里选中的那一个。点列表前面是前景点、后面是
     // 背景点，按行号分到两串里；没选中时状态栏明说，不静默。
@@ -489,10 +467,18 @@ void SelectPage::onExportLogClicked() {
 }
 
 void SelectPage::onToolChanged(const QString &id) {
-    // 竖工具栏切模式：点选 = 原来的打点，框选 = 图上拖框，
-    // 手形 = 平移，放大镜 = 点一下放大一档。
-    if (id == QStringLiteral("point")) {
+    // 竖工具栏切模式：前景点 / 背景点都是打点（画布模式一样），
+    // 区别只在极性——左键按当前选的打；框选 = 图上拖框，
+    // 手形 = 平移，放大镜 = 点一下放大一档。切了极性就在状态栏
+    // 写清当前打哪种点，工具栏里蓝高亮的那个按钮也一眼看得出。
+    if (id == QStringLiteral("point-fg")) {
         m_preview->setToolMode(PageShared::CompareViewer::ToolSelect);
+        m_preview->setPointForeground(true);
+        m_statusLabel->setText(tr("当前打前景点：在画面上点一下落绿点（右键打背景点）"));
+    } else if (id == QStringLiteral("point-bg")) {
+        m_preview->setToolMode(PageShared::CompareViewer::ToolSelect);
+        m_preview->setPointForeground(false);
+        m_statusLabel->setText(tr("当前打背景点：在画面上点一下落红点（右键打前景点）"));
     } else if (id == QStringLiteral("marquee")) {
         m_preview->setToolMode(PageShared::CompareViewer::ToolMarquee);
     } else if (id == QStringLiteral("hand")) {
@@ -633,8 +619,6 @@ void SelectPage::onResetClicked() {
     // 却提示“已重置为默认值”，是假话。
     onClearPointsClicked();
     m_frameSpin->setValue(0);
-    m_pointX->setValue(0);
-    m_pointY->setValue(0);
     m_boxX1->setValue(0);
     m_boxY1->setValue(0);
     m_boxX2->setValue(0);
