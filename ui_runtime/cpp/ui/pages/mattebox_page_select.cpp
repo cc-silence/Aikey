@@ -16,6 +16,7 @@
 #include "../controls/number_input.h"
 #include "../controls/option_select.h"
 #include "../controls/scale_slider.h"
+#include "../theme/theme.h"
 #include "../windows/mattebox_shortcuts.h"
 #include <QDir>
 #include <QJsonArray>
@@ -43,6 +44,14 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_modelCombo = new OptionSelect(this);
     m_modelCombo->setToolTip(tr("模型：SAM2 各档。默认 base_plus（平衡，5060 Ti 推荐）。"));
     m_pointsList = new QListWidget(this);
+    // 打点列表：模板里没有现成的列表控件（FileTree/FileTable
+    // 都是文件专用，MenuList 是菜单专用），所以留着 QListWidget，
+    // 但按模板 FileTable 的做法跟主题走：去边框、去网格感、
+    // 调色板用 Theme::palette（选中色、文字色都跟模板一致），
+    // 滑条本来就走全局模板 ScrollStyle。不手写 QSS。
+    m_pointsList->setFrameShape(QFrame::NoFrame);
+    m_pointsList->setPalette(Theme::palette(m_pointsList));
+    m_pointsList->viewport()->setPalette(Theme::palette(m_pointsList->viewport()));
     m_pointsList->setToolTip(tr("已打的点：绿=前景，红=背景。点一下选中，工具栏里“删选中点”删它。"));
     m_boxX1 = new NumberInput(this);
     m_boxX1->setRange(0, 100000);

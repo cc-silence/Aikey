@@ -14,6 +14,9 @@
 // 组标题写明“同组选一个就行”，别让用户以为全都要下；小组是视觉上的
 // 子分组，不是再套一层大卡片。名字太长不断词的长串换行显示全名，
 // 不截成 …。
+// 不同家族之间加分割线（CC 2026-12-11 14:55）：同一张卡里
+// 不同家族的小组之间放一条模板 Separator 细线；同一家族内部
+// 的不同尺寸/版本之间不用分割线。
 // 关了弹窗下载还在后台跑：下载在 Python 桥进程里，不在界面里，
 // 关窗口只销毁界面，不停下载。
 //
@@ -32,9 +35,11 @@
 #include "../theme/theme.h"
 
 #include "../controls/task_progress.h"
+#include "../controls/separator.h"
 #include <QAction>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QSet>
 #include <QLabel>
 #include <QScrollArea>
 #include <QVBoxLayout>
@@ -500,6 +505,9 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                          // 组标题写明“同组选一个就行”，别让用户以为全都要下。
                          // 小组按目录顺序第一次出现时建，组内顺序就是目录顺序。
                          // family → 小组里放模型行的布局。
+                         // 哪些卡已经放过小组：同一张卡里第二个及以后
+                         // 的家族小组前面，先放一条分割线（见下面）。
+                         QSet<QVBoxLayout *> cardsWithGroup;
                          QMap<QString, QVBoxLayout *> groupBodies;
                          auto cardFor = [&cards](const QString &module) {
                              // 粗选卡：sam2（含 SAM3、EfficientTAM）；
@@ -699,6 +707,19 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                              // 小组是视觉上的子分组，不是再套一层大卡片。
                              QVBoxLayout *groupBody = groupBodies.value(family, nullptr);
                              if (!groupBody) {
+                                 // 不同家族之间加分割线（CC 2026-12-11 14:55）：
+                                 // 同一张卡里已经有别的小组时，先放一条模板
+                                 // Separator 细线（设置页同款强度 0.4，别太亮）
+                                 // 再放新小组；同一家族内部的不同尺寸/版本
+                                 // 之间不用分割线。
+                                 auto *cardLayout = cardFor(module);
+                                 if (cardsWithGroup.contains(cardLayout)) {
+                                     auto *divider = new Separator(
+                                         Qt::Horizontal, cardLayout->parentWidget());
+                                     divider->setStrength(0.4);
+                                     cardLayout->addWidget(divider);
+                                 }
+                                 cardsWithGroup.insert(cardLayout);
                                  auto *groupWidget = new QWidget;
                                  auto *groupLayout = new QVBoxLayout(groupWidget);
                                  groupLayout->setContentsMargins(0, 10, 0, 6);
@@ -715,7 +736,7 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                                  groupBody->setSpacing(2);
                                  groupLayout->addLayout(groupBody);
                                  groupBodies.insert(family, groupBody);
-                                 cardFor(module)->addWidget(groupWidget);
+                                 cardLayout->addWidget(groupWidget);
                              }
                              groupBody->addWidget(rowWidget);
                          }

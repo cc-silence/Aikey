@@ -12,6 +12,7 @@
 #include <QLabel>
 #include <QAction>
 #include "../controls/action_button.h"
+#include "../theme/theme.h"
 #include <QTableWidget>
 #include <QVBoxLayout>
 
@@ -179,6 +180,17 @@ QWidget *buildSettingsBody(QWidget *parent) {
     hint->setWordWrap(true);
     layout->addWidget(hint);
     auto *table = new QTableWidget(body);
+    // 快捷键表：模板里没有现成的表格控件（FileTable 是文件专用），
+    // 所以留着 QTableWidget，但按模板 FileTable 的做法跟主题走：
+    // 去边框、去网格线、调色板用 Theme::palette，滑条本来就走
+    // 全局模板 ScrollStyle。不手写 QSS。
+    // 里面的 QKeySequenceEdit 也没有模板对应物：它画出来用的
+    // 就是应用样式 + Theme 调色板（ScrollStyle 会给所有控件
+    // 统一刷 Theme 的选中色），不单独包一层。
+    table->setFrameShape(QFrame::NoFrame);
+    table->setShowGrid(false);
+    table->setPalette(Theme::palette(table));
+    table->viewport()->setPalette(Theme::palette(table->viewport()));
     const QList<Action> list = actions();
     table->setRowCount(list.size());
     table->setColumnCount(4);
