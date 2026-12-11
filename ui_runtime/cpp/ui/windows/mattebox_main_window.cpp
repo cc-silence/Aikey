@@ -55,7 +55,7 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge, QWidget *pa
     }
 
     m_navigation = new SideNavigation(shell);
-    m_navigation->setCollapsed(true);  // 瘦导航：图标 + 小字，约 56 像素宽
+    m_navigation->setCollapsed(true);  // 导航：图标在上、中文名在下，约 104 像素宽
     m_navigation->hideSettingsButton();  // 模型管理不在左导航里，改从顶部菜单栏开
 
     setMinimumSize(1100, 620);

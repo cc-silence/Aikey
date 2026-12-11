@@ -79,6 +79,7 @@ def do_get_model_status(params):
         installed = os.path.isfile(path)
         out.append({
             "id": model["id"], "module": model["module"], "name": model["name"],
+            "family": model.get("family", model["module"]),
             "file": model["file"], "size_mb": model.get("size_mb"),
             "remark": model["remark"], "license": model["license"],
             "url": model.get("url"), "mirror_url": model.get("mirror_url"),

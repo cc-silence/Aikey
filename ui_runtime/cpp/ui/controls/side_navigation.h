@@ -26,7 +26,10 @@ class SideNavigation final : public QWidget {
   Q_OBJECT
   Q_PROPERTY(bool collapsed READ isCollapsed WRITE setCollapsed NOTIFY collapsedChanged)
 public:
-  static constexpr int CompactDesignWidth=44;
+  // 瘦导航折叠宽：CC 2026-12-11 12:26 要求加宽、图标放大，
+  // 2026-12-11 12:36 参考图要求图标在上、中文名在下、留白大：
+  // 44dp→104dp，图标 30dp，按钮 72dp 高，项与项之间留 12dp。
+  static constexpr int CompactDesignWidth=104;
   enum Page { ImportPage, SelectPage, MattePage, RefinePage, ExportPage, TemplateDemoPage, PageCount };
   explicit SideNavigation(QWidget *parent = nullptr);
   bool isCollapsed() const { return m_collapsed; }

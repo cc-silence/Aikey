@@ -46,6 +46,7 @@ MODELS = [
     # ---- 粗选：SAM2 ----
     {
         "id": "sam2.1_hiera_tiny", "module": "sam2",
+        "family": "sam2.1",
         "name": "sam2.1_hiera_tiny",
         "file": "sam2.1_hiera_tiny.pt", "size_mb": 156,
         "remark": "约156MB，超轻，速度最快，画质最差，只适合快速试",
@@ -56,6 +57,7 @@ MODELS = [
     },
     {
         "id": "sam2.1_hiera_small", "module": "sam2",
+        "family": "sam2.1",
         "name": "sam2.1_hiera_small",
         "file": "sam2.1_hiera_small.pt", "size_mb": 184,
         "remark": "约184MB，轻，速度快，日常够用",
@@ -66,6 +68,7 @@ MODELS = [
     },
     {
         "id": "sam2.1_hiera_base_plus", "module": "sam2",
+        "family": "sam2.1",
         "name": "sam2.1_hiera_base_plus",
         "file": "sam2.1_hiera_base_plus.pt", "size_mb": 324,
         "remark": "约324MB，平衡，画质和速度都好，5060 Ti 推荐",
@@ -76,6 +79,7 @@ MODELS = [
     },
     {
         "id": "sam2.1_hiera_large", "module": "sam2",
+        "family": "sam2.1",
         "name": "sam2.1_hiera_large",
         "file": "sam2.1_hiera_large.pt", "size_mb": 898,
         "remark": "约898MB，最重，画质最好，慢很多",
@@ -86,6 +90,7 @@ MODELS = [
     },
     {
         "id": "efficienttam_s_512", "module": "sam2",
+        "family": "efficienttam",
         "name": "EfficientTAM_s_512",
         "file": "efficienttam_s_512x512.pt", "size_mb": 136,
         "remark": "约136MB，轻量跟踪备选，速度快，边缘差一点",
@@ -97,6 +102,7 @@ MODELS = [
     },
     {
         "id": "sam3", "module": "sam2",
+        "family": "sam3",
         "name": "SAM3（facebook/sam3）",
         "file": "sam3.pt", "size_mb": 3450,
         "remark": "约3.45GB，文字/概念提示分割，须先在 HF 申请权限并登录",
@@ -107,6 +113,7 @@ MODELS = [
     },
     {
         "id": "sam3.1", "module": "sam2",
+        "family": "sam3",
         "name": "SAM3.1（facebook/sam3.1）",
         "file": "sam3.1_multiplex.pt", "size_mb": None,
         "remark": "多目标复用，单卡一次跟多个目标，须先在 HF 申请权限并登录",
@@ -118,6 +125,7 @@ MODELS = [
     # ---- 抠像：MatAnyone / VideoMaMa / RVM ----
     {
         "id": "matanyone", "module": "matanyone2",
+        "family": "matanyone",
         "name": "MatAnyone 1",
         "file": "matanyone.pth", "size_mb": 141,
         "remark": "141MB，老版，速度快一点，复杂背景容易认错",
@@ -128,6 +136,7 @@ MODELS = [
     },
     {
         "id": "matanyone2", "module": "matanyone2",
+        "family": "matanyone",
         "name": "MatAnyone 2",
         "file": "matanyone2.pth", "size_mb": 141,
         "remark": "约141MB，新版，头发和复杂背景稳很多，5060 Ti 推荐",
@@ -138,6 +147,7 @@ MODELS = [
     },
     {
         "id": "videomama", "module": "matanyone2",
+        "family": "videomama",
         "name": "VideoMaMa（SammyLim/VideoMaMa）",
         "file": "videomama_unet", "size_mb": None,
         "remark": "扩散模型，文件夹下载，另需 SVD 基础模型约 20GB，"
@@ -151,6 +161,7 @@ MODELS = [
     },
     {
         "id": "rvm_mobilenetv3", "module": "rvm",
+        "family": "rvm",
         "name": "RVM mobilenetv3",
         "file": "rvm_mobilenetv3_fp32.torchscript", "size_mb": 16,
         "remark": "16MB，超轻，速度最快，画质差一点",
@@ -161,6 +172,7 @@ MODELS = [
     },
     {
         "id": "rvm_resnet50", "module": "rvm",
+        "family": "rvm",
         "name": "RVM resnet50",
         "file": "rvm_resnet50_fp32.torchscript", "size_mb": 108,
         "remark": "约108MB，比 mobilenet 画质好，备选",
@@ -172,6 +184,7 @@ MODELS = [
     # ---- 精修：ViTMatte / MEMatte / BiRefNet ----
     {
         "id": "vitmatte_small", "module": "vitmatte",
+        "family": "vitmatte",
         "name": "vitmatte-small-composition-1k",
         "file": "ViTMatte_S_DIS.pth", "size_mb": 103,
         "remark": "103MB，小版，快，修一般边缘够用",
@@ -182,6 +195,7 @@ MODELS = [
     },
     {
         "id": "vitmatte_base", "module": "vitmatte",
+        "family": "vitmatte",
         "name": "vitmatte-base-composition-1k",
         "file": "ViTMatte_B_DIS.pth", "size_mb": 387,
         "remark": "387MB，大版，慢一点，头发丝更细，推荐",
@@ -192,6 +206,7 @@ MODELS = [
     },
     {
         "id": "mematte_vits", "module": "vitmatte",
+        "family": "mematte",
         "name": "MEMatte ViT-S",
         "file": "mam2_matter.pth", "size_mb": 117,
         "remark": "约117MB，S 版快，高分辨率备选",
@@ -202,6 +217,7 @@ MODELS = [
     },
     {
         "id": "mematte_vitb", "module": "vitmatte",
+        "family": "mematte",
         "name": "MEMatte ViT-B",
         "file": "MEMatte_ViTB_DIM.pth", "size_mb": None,
         "remark": "B 版细，高分辨率备选，官方只在 Google Drive 提供，需手动放",
@@ -211,6 +227,7 @@ MODELS = [
     },
     {
         "id": "birefnet", "module": "vitmatte",
+        "family": "birefnet",
         "name": "BiRefNet（图片抠像备选）",
         "file": "BiRefNet-general-epoch_244.pth", "size_mb": None,
         "remark": "图片抠像备选，2048 高清，MIT 协议；官方仓库页面不是"

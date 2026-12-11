@@ -76,7 +76,7 @@ void NavigationSplitter::restoreWidth() {
     // target must not add a second gutter between navigation and every page.
     setHandleWidth(0);
     if(!m_navigationVisible){if(m_preferencesDirty)savePreferences();return;}
-    const int side=m_savedDesignWidth?Theme::dp(m_savedDesignWidth):(m_navigation->isCollapsed()?Theme::dp(44):m_navigation->expandedWidth());
+    const int side=m_savedDesignWidth?Theme::dp(m_savedDesignWidth):(m_navigation->isCollapsed()?Theme::dp(SideNavigation::CompactDesignWidth):m_navigation->expandedWidth());
     setSizes({side,qMax(1,width()-side-handleWidth())});
     refresh();
     if(m_preferencesDirty)savePreferences();
@@ -92,7 +92,7 @@ void NavigationSplitter::setNavigationVisible(bool visible){
     // Reset the splitter's stored size before showing its previously hidden
     // child; otherwise ShowToParent lays it out at the old expanded size first.
     setSizes({start,qMax(1,width()-start)});m_navigation->show();refresh();
-    const int target=visible?(m_savedDesignWidth?Theme::dp(m_savedDesignWidth):(m_navigation->isCollapsed()?Theme::dp(44):m_navigation->expandedWidth())):0;
+    const int target=visible?(m_savedDesignWidth?Theme::dp(m_savedDesignWidth):(m_navigation->isCollapsed()?Theme::dp(SideNavigation::CompactDesignWidth):m_navigation->expandedWidth())):0;
     {
         // A stopped QVariantAnimation retains its final time. Changing its
         // endpoints can publish that old-time value before start() rewinds it.
@@ -118,8 +118,8 @@ void NavigationSplitter::enablePreferences(){
     auto settings=RuntimePaths::settings();
     m_navigationVisible=settings.value("navigation/sidebarVisible",true).toBool();
     const bool compact=settings.value("navigation/sidebarCompact",true).toBool();
-    const qreal width=settings.value("navigation/sidebarWidth",compact?44:180).toReal();
-    m_savedDesignWidth=compact?44:qBound(qreal(120),width,qreal(360));
+    const qreal width=settings.value("navigation/sidebarWidth",compact?SideNavigation::CompactDesignWidth:180).toReal();
+    m_savedDesignWidth=compact?SideNavigation::CompactDesignWidth:qBound(qreal(120),width,qreal(360));
     m_navigation->setCollapsed(compact);restoreWidth();m_preferences=true;
     emit navigationVisibilityChanged(m_navigationVisible);
 }

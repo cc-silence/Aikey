@@ -12,8 +12,10 @@ int SideNavigation::pageFromKey(const QString &key){const int page=pageKeys.inde
 #include "../theme/pixel_paint.h"
 #include "../theme/raster_icons.h"
 #include "../theme/icons.h"
+#include "../theme/application_branding.h"
 #include <QAbstractButton>
 #include <QEvent>
+#include <QLabel>
 #include <QPainter>
 #include <QVBoxLayout>
 
@@ -65,9 +67,14 @@ protected:
     if (isChecked() && !compact)
       PixelPaint::roundedSurface(p, QRectF(d(4), (height()-d(20))/2, d(3), d(20)),
                                  d(1.5), attention?QColor(Qt::white):Theme::accent);
-    const qreal iconSize=Theme::chromeIconSize();
+    const qreal iconSize=compact ? Theme::dp(30) : Theme::chromeIconSize();
     const qreal x = compact ? (width()-iconSize)/2 : d(11);
-    const qreal y = (height()-iconSize)/2;
+    // 参考图（CC 2026-12-11 12:36）：折叠导航是图标在上、中文名在下，
+    // 上下排，项与项之间留白大。图标放按钮上半，名字放下半居中；
+    // 非折叠态还是原来的图标左、文字右。
+    const qreal labelHeight = compact ? d(18) : 0;
+    const qreal y = compact ? (height()-iconSize-labelHeight-d(4))/2
+                            : (height()-iconSize)/2;
     // 图标名走模板的 RasterIcons 符号表（Lucide PNG，见 docs/ICONS.md）：
     // import（导入）、scan（粗选）、wand-sparkles（抠像）、
     // paintbrush（精修）、upload（导出）、layout-template（模板演示）、
@@ -88,7 +95,14 @@ protected:
       p.setRenderHint(QPainter::SmoothPixmapTransform);
       p.drawPixmap(QRectF(x,y,iconSize,iconSize),image,QRectF(image.rect()));
     }
-    if (!compact) {
+    if (compact) {
+      // 折叠态：图标下面写中文名，居中，太长截尾巴。
+      p.setFont(Theme::font(13, isChecked() ? QFont::DemiBold : QFont::Normal));
+      p.setPen(foreground);
+      const QRect labelRect(0, qRound(y+iconSize+d(4)), width(), qRound(labelHeight));
+      p.drawText(labelRect, Qt::AlignCenter,
+                 p.fontMetrics().elidedText(text(), Qt::ElideRight, width()-d(8)));
+    } else {
       p.setFont(Theme::font(13, isChecked() ? QFont::DemiBold : QFont::Normal));
       p.setPen(foreground);
       const QRect label(d(36), 0, qMax(0, width()-d(44)), height());
@@ -106,6 +120,34 @@ private:
 
 SideNavigation::SideNavigation(QWidget *parent) : QWidget(parent), m_layout(new QVBoxLayout(this)) {
   setProperty("scaleManaged", true);
+  // 导航栏顶部的品牌区（CC 2026-12-11 12:36 参考图）：主图标在上，
+  // 软件名在下。图标是 MatteBox 自己的主图标（紫蓝渐变圆角方块 +
+  // 白色 M，dev/assets/branding/application-source.png），
+  // 不是模板里的功能图标。名字写 MatteBox，下面一行小字“视频抠像”。
+  {
+    auto *brand = new QWidget(this);
+    auto *brandLayout = new QVBoxLayout(brand);
+    brandLayout->setContentsMargins(0, Theme::dp(10), 0, Theme::dp(6));
+    brandLayout->setSpacing(Theme::dp(4));
+    brandLayout->setAlignment(Qt::AlignHCenter | Qt::AlignTop);
+    auto *brandIcon = new QLabel(brand);
+    const int brandSize = Theme::dp(40);
+    brandIcon->setPixmap(ApplicationBranding::icon().pixmap(
+        QSize(brandSize, brandSize),
+        devicePixelRatioF()));
+    brandIcon->setAlignment(Qt::AlignCenter);
+    brandIcon->setToolTip(QStringLiteral("MatteBox 视频抠像"));
+    brandLayout->addWidget(brandIcon);
+    auto *brandName = new QLabel(QStringLiteral("MatteBox"), brand);
+    brandName->setFont(Theme::font(15, QFont::DemiBold));
+    brandName->setAlignment(Qt::AlignCenter);
+    brandLayout->addWidget(brandName);
+    auto *brandSub = new QLabel(QStringLiteral("视频抠像"), brand);
+    brandSub->setFont(Theme::font(11, QFont::Normal));
+    brandSub->setAlignment(Qt::AlignCenter);
+    brandLayout->addWidget(brandSub);
+    m_layout->addWidget(brand);
+  }
   // MatteBox 的 6 个页：导入 / 粗选 / 抠像 / 精修 / 导出 / 模板演示。
   m_pages[0] = new NavigationButton(NavigationButton::Import, QString::fromUtf16(u"\u5bfc\u5165"), this);
   m_pages[1] = new NavigationButton(NavigationButton::Select, QString::fromUtf16(u"\u7c97\u9009"), this);
@@ -276,26 +318,33 @@ void SideNavigation::rememberExpandedWidth(int width) {
     m_expandedDesignWidth = qBound(qreal(120), width / Theme::scaleFactor(), qreal(360));
 }
 void SideNavigation::refreshMetrics() {
-  setMinimumWidth(m_widthTransitionActive?0:Theme::dp(m_widthDragActive||m_collapsed ? 44 : 120));
-  setMaximumWidth(Theme::dp(!m_widthDragActive&&!m_widthTransitionActive&&m_collapsed ? 44 : 360));
+  // CC 2026-12-11 12:26：瘦导航加宽、图标放大，但还是图标为主、
+  // 不回宽文字导航。折叠宽 44dp→64dp，图标 17dp→26dp（只改
+  // 折叠态的导航图标，标题栏等处的 chromeIconSize 不动），
+  // 按钮高度跟着宽走（64-9=55），图标在按钮里居中，不挤。
+  setMinimumWidth(m_widthTransitionActive?0:Theme::dp(m_widthDragActive||m_collapsed ? SideNavigation::CompactDesignWidth : 120));
+  setMaximumWidth(Theme::dp(!m_widthDragActive&&!m_widthTransitionActive&&m_collapsed ? SideNavigation::CompactDesignWidth : 360));
   const int margin = Theme::dp(4);
   const int horizontalMargins = Theme::dp(9);
   const int leftMargin = horizontalMargins / 2;
   const int rightMargin = horizontalMargins - leftMargin;
   m_layout->setContentsMargins(leftMargin, margin, rightMargin, margin);
-  m_layout->setSpacing(0);
+  // 折叠态项与项之间留 12dp（参考图留白大）；展开态还是 0。
+  m_layout->setSpacing(m_collapsed ? Theme::dp(12) : 0);
   for (int i=0;i<PageCount;++i) {auto *button=m_pages[i];
     static_cast<NavigationButton *>(button)->compact = m_collapsed;
     // Derive both axes from the same rounded physical layout width. Rounding
     // the button independently can differ by a pixel from the layout width.
-    button->setFixedHeight(m_collapsed?qMax(0,Theme::dp(44)-horizontalMargins):Theme::dp(36));
+    // 折叠态按钮 72dp 高：图标 30 + 间距 4 + 名字 18 + 上下留白，
+    // 图标+文字上下排才放得下。
+    button->setFixedHeight(m_collapsed?Theme::dp(72):Theme::dp(36));
     m_pageSlots[i]->setFixedHeight(qRound((m_pages[i]->height()+Theme::dp(4))*m_pageReveal[i]));
     button->update();
   }
   // 左下角设置按钮跟页面按钮用同样的折叠/高度规矩。
   if (m_settingsButton) {
     static_cast<NavigationButton *>(m_settingsButton)->compact = m_collapsed;
-    m_settingsButton->setFixedHeight(m_collapsed?qMax(0,Theme::dp(44)-horizontalMargins):Theme::dp(36));
+    m_settingsButton->setFixedHeight(m_collapsed?Theme::dp(72):Theme::dp(36));
     m_settingsButton->update();
   }
   // Hidden navigation still owns semantic command slots used by boundary tips.

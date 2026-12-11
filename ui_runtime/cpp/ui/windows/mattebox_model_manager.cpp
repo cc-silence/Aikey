@@ -10,6 +10,10 @@
 // 下面是进度条 + 百分比 + 已下多少/总量，未开始显示“等待下载 · 0MB/总量”。
 // 底部只有“取消”“关闭”两个按钮。长介绍文字全部拿掉，说明放进
 // 每行模型 / 每个按钮的鼠标悬浮提示里。
+// 大卡里再分子组（CC 2026-12-11 12:24）：同一家族的模型放一个小组，
+// 组标题写明“同组选一个就行”，别让用户以为全都要下；小组是视觉上的
+// 子分组，不是再套一层大卡片。名字太长不断词的长串换行显示全名，
+// 不截成 …。
 // 关了弹窗下载还在后台跑：下载在 Python 桥进程里，不在界面里，
 // 关窗口只销毁界面，不停下载。
 //
@@ -20,7 +24,6 @@
 #include "mattebox_model_manager.h"
 
 #include "../controls/action_button.h"
-#include "../controls/elided_label.h"
 #include "../controls/status_badge.h"
 #include "../pages/mattebox_param_card.h"
 #include "../pages/mattebox_page_utils.h"
@@ -47,7 +50,7 @@ struct ModelRow {
     QString module;
     QString file;
     double sizeMb = 0;  // 0 = 大小未知（以仓库页面为准）
-    ElidedLabel *nameLabel = nullptr;
+    QLabel *nameLabel = nullptr;
     TaskProgress *bar = nullptr;
     QLabel *progressLabel = nullptr;
     ActionButton *downloadButton = nullptr;
@@ -77,6 +80,59 @@ QString waitingText(double sizeMb) {
             .arg(formatSizeBytes(sizeMb * 1000000.0));
     }
     return QStringLiteral("等待下载 · 大小未知");
+}
+
+// 模型家族（桥从 models_catalog.py 的 family 字段发来）：
+// 同一个家族是同一个做法的不同版本/大小，选一个下载就行，
+// 不用全下。MatAnyone 1 和 2 是同一家族的两个版本，放一组；
+// SAM3 和 SAM3.1 同理。分组只按目录顺序出现，不在 C++ 里硬编模型 id。
+QString familyTitle(const QString &family) {
+    static const QMap<QString, QString> titles = {
+        {QStringLiteral("sam2.1"), QStringLiteral("SAM2.1")},
+        {QStringLiteral("efficienttam"), QStringLiteral("EfficientTAM")},
+        {QStringLiteral("sam3"), QStringLiteral("SAM3")},
+        {QStringLiteral("matanyone"), QStringLiteral("MatAnyone")},
+        {QStringLiteral("videomama"), QStringLiteral("VideoMaMa")},
+        {QStringLiteral("rvm"), QStringLiteral("RVM")},
+        {QStringLiteral("vitmatte"), QStringLiteral("ViTMatte")},
+        {QStringLiteral("mematte"), QStringLiteral("MEMatte")},
+        {QStringLiteral("birefnet"), QStringLiteral("BiRefNet")},
+    };
+    return titles.value(family, family);
+}
+
+QString familyTip() {
+    return QStringLiteral(
+        "同组的模型是同一类、同一个做法的不同版本/大小，"
+        "选一个下载就行，装多了占地方。\n"
+        "已经装了一个的话，其他的就不用下了；想换一个再下也行，"
+        "不强制锁死。");
+}
+
+// 模型名太长（vitmatte-small-composition-1k 这种不断词的长串）
+// 上一版用 ElidedLabel 截成 …，只剩一半名字。超过 26 个字就在
+// 连字符/括号处断成两行显示全名，悬浮提示里也留全名。
+QString wrapModelName(const QString &name) {
+    if (name.size() <= 26) {
+        return name;
+    }
+    // 先找中文括号（VideoMaMa（SammyLim/VideoMaMa）这种），
+    // 再找 12 字以后的连字符，找不到就按 26 字硬断。
+    const int paren = name.indexOf(QStringLiteral("（"));
+    if (paren > 0) {
+        return name.left(paren) + QStringLiteral("\n") + name.mid(paren);
+    }
+    int cut = -1;
+    for (int i = qMin(name.size() - 1, 26); i >= 12; --i) {
+        if (name.at(i) == QLatin1Char('-')) {
+            cut = i + 1;
+            break;
+        }
+    }
+    if (cut < 0) {
+        cut = 26;
+    }
+    return name.left(cut) + QStringLiteral("\n") + name.mid(cut);
 }
 
 }  // namespace
@@ -267,7 +323,11 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                              }
                              if (row.progressLabel) {
                                  row.progressLabel->setText(
-                                     QStringLiteral("100% · 已安装"));
+                                     QStringLiteral("100% · 已安装") +
+                                     (row.sizeMb > 0
+                                         ? QStringLiteral(" · %1").arg(
+                                               formatSizeBytes(row.sizeMb * 1000000.0))
+                                         : QString()));
                              }
                              status->setText(QStringLiteral("下载完成：%1").arg(id));
                              return;
@@ -436,6 +496,11 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                                  delete item;
                              }
                          }
+                         // 大卡里再分子组：同一家族的模型放一个小组，
+                         // 组标题写明“同组选一个就行”，别让用户以为全都要下。
+                         // 小组按目录顺序第一次出现时建，组内顺序就是目录顺序。
+                         // family → 小组里放模型行的布局。
+                         QMap<QString, QVBoxLayout *> groupBodies;
                          auto cardFor = [&cards](const QString &module) {
                              // 粗选卡：sam2（含 SAM3、EfficientTAM）；
                              // 抠像卡：matanyone2 + rvm；精修卡：vitmatte。
@@ -456,6 +521,7 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                              const QString modelId = m.value(QStringLiteral("id")).toString();
                              const QString name = m.value(QStringLiteral("name")).toString();
                              const QString module = m.value(QStringLiteral("module")).toString();
+                             const QString family = m.value(QStringLiteral("family")).toString();
                              const QString file = m.value(QStringLiteral("file")).toString();
                              const QString remark = m.value(QStringLiteral("remark")).toString();
                              const QString license = m.value(QStringLiteral("license")).toString();
@@ -487,21 +553,26 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                              rowLayout->setContentsMargins(0, 6, 0, 6);
                              rowLayout->setSpacing(2);
                              // 一行：名字 + 大小，右边是下载按钮或已安装标。
-                             // 名字是长英文（sam2.1_hiera_tiny 这种不断词的
-                             // 长串），用 ElidedLabel：窄了只截尾巴，鼠标
-                             // 停在上面看全名 + 介绍。
+                             // 名字是长英文（vitmatte-small-composition-1k
+                             // 这种不断词的长串）：上一版 ElidedLabel 截成 …，
+                             // 只剩一半名字。现在用可换行的 QLabel + 手动断行
+                             // 显示全名，悬浮提示里也留全名 + 介绍。
                              auto *topRow = new QHBoxLayout();
                              topRow->setContentsMargins(0, 0, 0, 0);
                              topRow->setSpacing(8);
-                             auto *nameLabel = new ElidedLabel(rowWidget);
-                             nameLabel->setText(sizeMb > 0
-                                 ? QStringLiteral("%1 · %2").arg(
-                                       name, formatSizeBytes(sizeMb * 1000000.0))
-                                 : name);
+                             auto *nameLabel = new QLabel(rowWidget);
+                             nameLabel->setWordWrap(true);
+                             // 名字一行只写名字，不拼大小：名字 + 大小拼一行
+                             // 太长时，QLabel 在横向布局里换行后高度不跟着长，
+                             // 第二行会被下面的进度条盖住（实测
+                             // sam2.1_hiera_base_plus 的 324MB 就丢了）。
+                             // 大小本来就在下面那行进度文字里
+                             // （“等待下载 · 0MB/324MB”），已安装的也补在
+                             // 进度文字里，这里不再拼。
+                             nameLabel->setText(wrapModelName(name));
                              nameLabel->setToolTip(
-                                 // ElidedLabel::setText 会把提示改成名字本身；
-                                 // 这里再盖上全名 + 介绍：名字被截断时也能看到全名。
-                                 nameLabel->text() + QStringLiteral("\n") + rowTip);
+                                 // 全名 + 介绍：名字再长，这里也看得到全名。
+                                 name + QStringLiteral("\n") + rowTip);
                              topRow->addWidget(nameLabel, 1);
                              auto *badge = new StatusBadge(
                                  QStringLiteral("已安装"), StatusBadge::State::Online,
@@ -546,8 +617,13 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                              bar->setToolTip(rowTip);
                              rowLayout->addWidget(bar);
                              auto *progressLabel = new QLabel(
-                                 installed ? QStringLiteral("100% · 已安装")
-                                           : waitingText(sizeMb),
+                                 installed
+                                     ? QStringLiteral("100% · 已安装") +
+                                          (sizeMb > 0
+                                              ? QStringLiteral(" · %1").arg(
+                                                    formatSizeBytes(sizeMb * 1000000.0))
+                                              : QString())
+                                     : waitingText(sizeMb),
                                  rowWidget);
                              progressLabel->setToolTip(rowTip);
                              rowLayout->addWidget(progressLabel);
@@ -617,9 +693,34 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                                                           QStringLiteral("开始下载：%1").arg(modelId));
                                                   });
                              }
-                             cardFor(module)->addWidget(rowWidget);
+                             // 模型行放进自己家族的小组里：小组第一次出现时建，
+                             // 组标题一行（家族名 + “同组选一个就行”），
+                             // 下面是该组的模型行；小组之间留空，别挤在一起。
+                             // 小组是视觉上的子分组，不是再套一层大卡片。
+                             QVBoxLayout *groupBody = groupBodies.value(family, nullptr);
+                             if (!groupBody) {
+                                 auto *groupWidget = new QWidget;
+                                 auto *groupLayout = new QVBoxLayout(groupWidget);
+                                 groupLayout->setContentsMargins(0, 10, 0, 6);
+                                 groupLayout->setSpacing(2);
+                                 auto *header = new QLabel(
+                                     QStringLiteral("%1 · 同组选一个就行")
+                                         .arg(familyTitle(family)),
+                                     groupWidget);
+                                 header->setFont(Theme::font(13, QFont::DemiBold));
+                                 header->setToolTip(familyTip());
+                                 groupLayout->addWidget(header);
+                                 groupBody = new QVBoxLayout;
+                                 groupBody->setContentsMargins(0, 0, 0, 0);
+                                 groupBody->setSpacing(2);
+                                 groupLayout->addLayout(groupBody);
+                                 groupBodies.insert(family, groupBody);
+                                 cardFor(module)->addWidget(groupWidget);
+                             }
+                             groupBody->addWidget(rowWidget);
                          }
-                         status->setText(QStringLiteral("共 %1 个模型。点每行自己的“下载”就下，"
+                         status->setText(QStringLiteral("共 %1 个模型。同组选一个下载就行，"
+                                                        "不用全下；点每行自己的“下载”就下，"
                                                         "可以同时下多个；关了窗口下载还在后台跑。")
                                              .arg(models.size()));
                          // 行建好了，问一次进行中的下载状态：重开弹窗时
