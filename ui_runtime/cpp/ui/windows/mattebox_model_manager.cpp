@@ -749,13 +749,13 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                          *dlReqId = bridge->sendRequest(QStringLiteral("getDownloadStatus"), {});
                      });
 
-    // 底部只有“取消”“关闭”两个按钮（参考图）。
+    // 底部三个按钮（参考图只有取消/关闭，导出日志是 CC 2026-12-10
+    // 定过的“每个窗口都要有导出日志按钮”，2026-12-11 CC 说都要改，
+    // 补上）：导出日志 = 只导这个窗口的出错日志，没有就提示、不导空文件；
     // 取消 = 取消全部正在下载的模型（已下完的不动，窗口不关）；
     // 关闭 = 关掉这个窗口，下载还在后台跑，不会断。
-    // 注意：CC 2026-12-10 定过“每个窗口都要有导出日志按钮”，
-    // 这一版按参考图只留取消/关闭——导出日志的去留等 CC 定。
     // 底部：提示文字单独占一行（两行完整显示，不裁切），
-    // “取消”“关闭”两个按钮单独放下一行右对齐。
+    // 三个按钮单独放下一行右对齐。
     // 以前提示文字和两个按钮挤在同一行横向布局里，行高由按钮定，
     // 只够一行半，第二行“跑。”被切掉一半——CC 2026-12-11 截图指出。
     // status 还是同一块 QLabel（动态状态消息也写在这里），
@@ -763,6 +763,21 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
     layout->addWidget(status);
     auto *bottomRow = new QHBoxLayout();
     bottomRow->addStretch(1);
+    // 导出日志（CC 2026-12-10 定，2026-12-11 补上）：走各页同一个
+    // 实现 PageShared::exportLogFor（只导这个窗口的出错日志，没有就
+    // 在状态行提示“这个窗口没有出错日志”，不导空文件；文件名带窗口名
+    // + 日期时间）。放在取消/关闭前面，三个按钮同一行右对齐。
+    auto *exportLogButton = PageShared::makeButton(
+        nullptr, QStringLiteral("导出日志"),
+        QStringLiteral("导出这个窗口的出错日志（只导错的，成功的日志不导）。\n"
+                       "这个窗口一条出错日志都没有时，会提示“这个窗口没有出错日志”，\n"
+                       "不会导出空文件。文件名是“窗口名_错误日志_日期时间.log”。"),
+        true, body);
+    QObject::connect(exportLogButton, &ActionButton::clicked, body,
+                     [body, status] {
+                         PageShared::exportLogFor(QStringLiteral("model"), body, status);
+                     });
+    bottomRow->addWidget(exportLogButton);
     auto *cancelAllButton = PageShared::makeButton(
         nullptr, QStringLiteral("取消"),
         QStringLiteral("取消全部正在下载的模型（已下完的不动，窗口不关）。"),
