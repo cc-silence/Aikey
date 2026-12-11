@@ -19,6 +19,8 @@
 #include <QDir>
 #include <QDebug>
 #include <QPainter>
+#include <QPainterPath>
+#include <QRegion>
 #include <QScreen>
 #include <QScopedValueRollback>
 #include <QSettings>
@@ -893,9 +895,6 @@ void FramelessWindow::setPinned(bool pinned){
 #endif
     if(m_presentedSize==size())syncShadowPresentation();
 }
-#if !defined(Q_OS_WIN) && defined(FRAMELESS_NATIVE_HAS_X11_SHAPE)
-static bool x11CompositorRunning();
-#endif
 int FramelessWindow::shadowInset() const{
 #ifdef Q_OS_WIN
     return 0;
@@ -1153,7 +1152,19 @@ void FramelessWindow::updateBodyMask(){
     if(m_linuxCsd&&m_linuxCsd->fromMaximized())rounded=true;
 #endif
     m_body->clearMask();
-
+#if !defined(Q_OS_WIN) && defined(FRAMELESS_NATIVE_HAS_X11_SHAPE)
+    // 没合成器时圆角外 alpha=0 的像素在屏幕上是黑的（弹窗四角黑三角，
+    // CC 2026-12-11 红圈指出）。把窗口本身裁成圆角形状，圆角外根本
+    // 不属于这个窗口，后面主窗口正常露出来。有合成器/Windows 不裁，
+    // 阴影和透明照常。
+    if(rounded&&!x11CompositorRunning()){
+        QPainterPath outline;
+        const QRect body=rect().marginsRemoved(m_outer->contentsMargins());
+        outline.addRoundedRect(QRectF(body),Theme::windowCornerRadius,Theme::windowCornerRadius);
+        const QRegion mask(outline.toFillPolygon().toPolygon());
+        if(this->mask()!=mask)setMask(mask);
+    }else if(!mask().isEmpty())clearMask();
+#endif
     if(m_cornerClip)m_cornerClip->synchronize(rect().marginsRemoved(m_outer->contentsMargins()),rounded?Theme::windowCornerRadius:0,shadowInset());
 }
 void FramelessWindow::childEvent(QChildEvent *event){
@@ -1206,26 +1217,6 @@ bool FramelessWindow::eventFilter(QObject *object,QEvent *event){
         m_cornerClip->raise();
     return QWidget::eventFilter(object,event);
 }
-#if !defined(Q_OS_WIN) && defined(FRAMELESS_NATIVE_HAS_X11_SHAPE)
-// X11 合成器在不在：查 _NET_WM_CM_S<屏> 有没有人认领（和 launcher
-// 那边同一个办法）。只查一次：合成器开关不会在软件跑着的时候变。
-// 不是 X11（Wayland 自带合成）时按“有合成器”算，别乱改阴影。
-static bool x11CompositorRunning() {
-    static const bool running = [] {
-        Display *display = sharedXDisplay();
-        if (!display) {
-            return true;
-        }
-        const QString name =
-            QStringLiteral("_NET_WM_CM_S%1").arg(DefaultScreen(display));
-        const Atom selection =
-            XInternAtom(display, name.toLatin1().constData(), True);
-        return selection != None &&
-               XGetSelectionOwner(display, selection) != None;
-    }();
-    return running;
-}
-#endif
 void FramelessWindow::paintEvent(QPaintEvent *){
     if(m_resourceSettlementPending&&!m_resourceSettlementQueued&&windowHandle()&&windowHandle()->isExposed()){
         m_resourceSettlementQueued=true;

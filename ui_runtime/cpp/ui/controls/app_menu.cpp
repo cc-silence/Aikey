@@ -15,6 +15,7 @@
 #include "../../windowing/window_shadow_paint.h"
 #include "../../windowing/frameless_window.h"
 #include <QPainter>
+#include <QPainterPath>
 #include <QElapsedTimer>
 #include <QMouseEvent>
 #include <QContextMenuEvent>
@@ -1203,6 +1204,9 @@ void AppMenu::paintEvent(QPaintEvent *event) {
   }
   QPainter p(this);
   p.setRenderHint(QPainter::Antialiasing);
+  {QPainterPath outline;outline.addRoundedRect(QRectF(bodyRect()),Theme::menuRadius,Theme::menuRadius);
+   PopupSurface::clipOutlineWithoutCompositor(this,outline);}
+  if(PopupSurface::compositorAvailable())
   WindowShadowPaint::paint(p,QRectF(rect()),shadowInset(),Theme::dp(Theme::menuRadius),WindowShadowPaint::Profile::Soft,(Theme::dark?.4:.5)/.72);
   const QRectF panel = QRectF(bodyRect());
   p.setPen(Qt::NoPen);

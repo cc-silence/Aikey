@@ -9,6 +9,7 @@
 #include <QEvent>
 #include <QPointer>
 #include <QPainter>
+#include <QPainterPath>
 #include <QVBoxLayout>
 #include <QAbstractScrollArea>
 #include <QScrollBar>
@@ -326,8 +327,11 @@ void Surface::paintEvent(QPaintEvent *) {
   QPainter p(this);
   if(m_kind==Kind::Background){Theme::paintField(p,rect(),this);return;}
   if(isWindow()&&testAttribute(Qt::WA_TranslucentBackground)){
+    {QPainterPath outline;outline.addRoundedRect(bodyRect(),cornerRadius(),cornerRadius());
+     PopupSurface::clipOutlineWithoutCompositor(this,outline);}
     const int inset=elevationShadowInset();
     const QRectF outer=bodyRect().adjusted(-inset,-inset,inset,inset).translated(0,elevationShadowOffset());
+    if(PopupSurface::compositorAvailable())
     WindowShadowPaint::paint(p,outer,inset,cornerRadius(),WindowShadowPaint::Profile::Surface,elevationStrength(this));
   }
   Theme::paintField(p,bodyRect(),this,bodyRect(),cornerRadius(),m_tone==Tone::Normal);

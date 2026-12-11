@@ -125,6 +125,34 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_timeline->setPrimaryState(PageShared::TimelineBar::PrimaryIdle);
     connect(m_timeline, &PageShared::TimelineBar::primaryStartClicked, this,
             &ExportPage::onExportClicked);
+    // 暂停/继续真接桥（以前只设了标签没 connect，点了没反应）。
+    connect(m_timeline, &PageShared::TimelineBar::primaryPauseClicked, this,
+            [this] {
+                if (!m_bridge->pauseCurrentTask()) {
+                    m_statusLabel->setText(tr("没有正在跑的任务，不用暂停。"));
+                }
+            });
+    connect(m_timeline, &PageShared::TimelineBar::primaryResumeClicked, this,
+            [this] {
+                if (!m_bridge->resumeCurrentTask()) {
+                    m_statusLabel->setText(tr("没有暂停的任务，不用继续。"));
+                }
+            });
+    connect(m_bridge, &MatteboxBridgeClient::pauseFinished, this,
+            [this](bool ok, const QJsonObject &payload) {
+                const QString state = payload.value(QStringLiteral("state")).toString();
+                const QString message = payload.value(QStringLiteral("message")).toString();
+                if (ok && state == QStringLiteral("paused")) {
+                    m_timeline->setPrimaryState(PageShared::TimelineBar::PrimaryPaused);
+                } else if (ok && state == QStringLiteral("running")) {
+                    m_timeline->setPrimaryState(PageShared::TimelineBar::PrimaryRunning);
+                }
+                if (!message.isEmpty()) {
+                    m_statusLabel->setText(message);
+                } else if (!ok) {
+                    m_statusLabel->setText(tr("暂停/继续没确认，再点一次试试。"));
+                }
+            });
     connect(m_timeline, &PageShared::TimelineBar::primaryCancelClicked, this,
             [this] { if (m_taskBar) { m_taskBar->requestStop(); } });
     connect(m_timeline, &PageShared::TimelineBar::rangeChanged, this,
@@ -227,6 +255,9 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     refreshCompressions();
     onFormatChanged(m_formatCombo->currentIndex());
     m_timeline->setFrames(m_project->frames, m_project->frameDir, m_project->fps);
+    m_timeline->setRange(m_project->rangeIn,
+                         m_project->rangeOut < 0 ? qMax(0, m_project->frames - 1)
+                                                 : m_project->rangeOut);
     updateResultPreview();
 }
 

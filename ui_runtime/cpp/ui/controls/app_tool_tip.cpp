@@ -105,6 +105,7 @@ public:
         m_layout.body.translate(margin,margin);m_layout.arrow+=QPoint(margin,margin);
         m_layout.geometry.adjust(-margin,-margin,margin,margin);
         setProperty("toolTipBody",m_layout.body);setProperty("toolTipArrow",m_layout.arrow);
+        PopupSurface::clipOutlineWithoutCompositor(this,AppToolTip::outline(m_layout));
         setProperty("toolTipResolvedPlacement",int(m_layout.placement));setGeometry(m_layout.geometry);update();
         setProperty("toolTipTextLineCount",lines);setProperty("toolTipTextHeight",qCeil(height));
     }

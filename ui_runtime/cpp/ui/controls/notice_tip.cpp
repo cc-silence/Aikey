@@ -41,7 +41,8 @@ public:
         m_layout.geometry.adjust(-margin,-margin,margin,margin);setGeometry(m_layout.geometry);
         if(m_close){m_close->move(m_layout.body.right()-trailing-m_close->width()+1,m_layout.body.top()+(m_layout.body.height()-m_close->height())/2);m_close->show();}
         m_textRect=QRect(m_layout.body.left()+leading,m_layout.body.top(),fontMetrics().horizontalAdvance(text),m_layout.body.height());
-        setProperty("noticeBody",m_layout.body);setProperty("noticeText",m_textRect);setProperty("noticePlacement",int(m_layout.placement));update();
+        setProperty("noticeBody",m_layout.body);setProperty("noticeText",m_textRect);setProperty("noticePlacement",int(m_layout.placement));
+        PopupSurface::clipOutlineWithoutCompositor(this,AppToolTip::outline(m_layout));update();
     }
 protected:
     void paintEvent(QPaintEvent *) override{

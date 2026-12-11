@@ -23,6 +23,8 @@ class ImportPage final : public QWidget {
 public:
     explicit ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                         QWidget *parent = nullptr);
+    // 主窗口 Ctrl+O / 文件菜单：切到导入页后直接弹选文件。
+    void requestChooseVideo() { onChooseClicked(); }
 
 signals:
     // “去粗选页打点”按钮点的：主窗口接住切到粗选页
@@ -61,7 +63,7 @@ private:
     // 把 m_project 里已导入的视频显示出来（首帧预览 + 信息行）。
     // 导入成功回包时调一次；构造时如果工程里已有视频也调一次——
     // 切页会销毁本页重建，不调的话切回来就只剩“还没有导入视频”。
-    void showImportedVideo();
+    void showImportedVideo(bool resetRange = false);
     // 导入后把代理/截取范围锁住（改了请重新导入）；清除素材时再解开。
     void setImportOptionsEnabled(bool enabled);
     MatteboxBridgeClient *m_bridge = nullptr;

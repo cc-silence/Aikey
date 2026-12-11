@@ -196,6 +196,9 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge, QWidget *pa
     menus->addMenu("models", tr("模型管理"), {openModels});
     connect(goImport, &QAction::triggered, this, [this] {
         navigateToPage(SideNavigation::ImportPage);
+        if (auto *page = qobject_cast<ImportPage *>(m_viewport->widget())) {
+            page->requestChooseVideo();
+        }
     });
     connect(shortcutSettings, &QAction::triggered, this,
             &MatteBoxMainWindow::openShortcutSettingsWindow);
@@ -213,13 +216,16 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge, QWidget *pa
     // 左侧导航）、F7 切到抠像页（时间轴在那）、F12 渲染（切到抠像页
     // + 点开始抠像）。键位按设置里的来。
     {
-        // Ctrl+O 打开（去导入页选视频）：快捷键表里一直标“已接通”，
-        // 但以前主窗口根本没接——现在真的接上：切到导入页，导入页
-        // 自己的 Ctrl+O 会打开文件选择。
+        // Ctrl+O 打开：全窗口只注册这一份，切到导入页直接弹选文件
+        // （以前主窗口和导入页各注册一个同键，导入页上 ambiguous
+        // 两边都不触发，别页只切页不弹框）。
         auto *open = new QShortcut(MatteboxShortcuts::sequence(
                                        QStringLiteral("open")), this);
         connect(open, &QShortcut::activated, this, [this] {
             navigateToPage(SideNavigation::ImportPage);
+            if (auto *page = qobject_cast<ImportPage *>(m_viewport->widget())) {
+                page->requestChooseVideo();
+            }
         });
         auto *f4 = new QShortcut(MatteboxShortcuts::sequence(
                                      QStringLiteral("toggle_views")), this);

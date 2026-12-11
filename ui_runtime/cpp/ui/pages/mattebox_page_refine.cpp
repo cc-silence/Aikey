@@ -11,6 +11,7 @@
 #include "../../runtime/mattebox_bridge_client.h"
 #include "../../runtime/mattebox_error_log.h"
 #include "../controls/action_button.h"
+#include <QShortcut>
 #include "../controls/check_box.h"
 #include "../controls/task_progress.h"
 #include "../controls/number_input.h"
@@ -126,6 +127,19 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     // connect 之前就丢了（画布还留在默认 ToolSelect，画笔点下去没反应）：
     // 这里手动补一次初始工具，画布才真正是画笔。
     onToolChanged(m_viewer->currentTool());
+    // 工具快捷键真接上（以前 tooltip 写 B/E/Ctrl+Z 但没注册，按了没反应；
+    // I/J 的工具本版置灰，不给快捷键）。
+    {
+        auto addToolShortcut = [this](const QString &seq, const QString &id) {
+            auto *sc = new QShortcut(QKeySequence(seq), this);
+            connect(sc, &QShortcut::activated, this,
+                    [this, id] { m_viewer->setCurrentTool(id); });
+        };
+        addToolShortcut(QStringLiteral("B"), QStringLiteral("brush"));
+        addToolShortcut(QStringLiteral("E"), QStringLiteral("eraser"));
+        auto *undo = new QShortcut(QKeySequence(QStringLiteral("Ctrl+Z")), this);
+        connect(undo, &QShortcut::activated, this, &RefinePage::onUndoClicked);
+    }
     connect(m_viewer, &PageShared::CompareViewer::trimapChanged, this,
             &RefinePage::onTrimapChanged);
     connect(m_viewer, &PageShared::CompareViewer::eyedropperPicked, this,
@@ -146,6 +160,34 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_timeline->setPrimaryState(PageShared::TimelineBar::PrimaryIdle);
     connect(m_timeline, &PageShared::TimelineBar::primaryStartClicked, this,
             &RefinePage::onRefineClicked);
+    // 暂停/继续真接桥（以前只设了标签没 connect，点了没反应）。
+    connect(m_timeline, &PageShared::TimelineBar::primaryPauseClicked, this,
+            [this] {
+                if (!m_bridge->pauseCurrentTask()) {
+                    m_statusLabel->setText(tr("没有正在跑的任务，不用暂停。"));
+                }
+            });
+    connect(m_timeline, &PageShared::TimelineBar::primaryResumeClicked, this,
+            [this] {
+                if (!m_bridge->resumeCurrentTask()) {
+                    m_statusLabel->setText(tr("没有暂停的任务，不用继续。"));
+                }
+            });
+    connect(m_bridge, &MatteboxBridgeClient::pauseFinished, this,
+            [this](bool ok, const QJsonObject &payload) {
+                const QString state = payload.value(QStringLiteral("state")).toString();
+                const QString message = payload.value(QStringLiteral("message")).toString();
+                if (ok && state == QStringLiteral("paused")) {
+                    m_timeline->setPrimaryState(PageShared::TimelineBar::PrimaryPaused);
+                } else if (ok && state == QStringLiteral("running")) {
+                    m_timeline->setPrimaryState(PageShared::TimelineBar::PrimaryRunning);
+                }
+                if (!message.isEmpty()) {
+                    m_statusLabel->setText(message);
+                } else if (!ok) {
+                    m_statusLabel->setText(tr("暂停/继续没确认，再点一次试试。"));
+                }
+            });
     connect(m_timeline, &PageShared::TimelineBar::primaryCancelClicked, this,
             [this] { if (m_taskBar) { m_taskBar->requestStop(); } });
     centre->addWidget(m_timeline);
@@ -242,6 +284,13 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
             &RefinePage::onBridgeEvent);
     connect(m_viewer, &PageShared::CompareViewer::viewChanged, this,
             &RefinePage::onViewChanged);
+    connect(m_timeline, &PageShared::TimelineBar::rangeChanged, this,
+            [this](int inFrame, int outFrame) {
+                if (m_project) {
+                    m_project->rangeIn = inFrame;
+                    m_project->rangeOut = outFrame;
+                }
+            });
     connect(m_timeline, &PageShared::TimelineBar::frameChanged, this,
             &RefinePage::onTimelineFrameChanged);
     connect(m_bridge, &MatteboxBridgeClient::requestFinished, this,
@@ -257,6 +306,13 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     }
     connect(m_frameSpin, QOverload<int>::of(&QSpinBox::valueChanged),
             this, &RefinePage::saveParams);
+    // 数字框改帧号也要换画面——以前只存参数不刷新，画一笔会把
+    // 旧帧遮罩存到新帧号下面，串帧。
+    connect(m_frameSpin, QOverload<int>::of(&QSpinBox::valueChanged),
+            this, [this](int frame) {
+                m_timeline->setFrame(frame);
+                updateViewerForFrame();
+            });
     connect(m_despill, &QCheckBox::toggled, this, &RefinePage::saveParams);
     connect(m_modelCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &RefinePage::saveParams);
@@ -266,6 +322,9 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                              !m_project->undoAlphaPath.isEmpty() &&
                                  QFile::exists(m_project->undoAlphaPath));
     m_timeline->setFrames(m_project->frames, m_project->frameDir, m_project->fps);
+    m_timeline->setRange(m_project->rangeIn,
+                         m_project->rangeOut < 0 ? qMax(0, m_project->frames - 1)
+                                                 : m_project->rangeOut);
     m_timeline->setFrame(m_frameSpin->value());
     updateViewerForFrame();
     refreshModels();

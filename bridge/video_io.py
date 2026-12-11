@@ -128,7 +128,9 @@ def do_import_video(params):
     seq_files = params.get("sequence_files") or []
     if seq_files or (path and os.path.isdir(path)):
         return _import_image_sequence(params, seq_files, path)
-    if not path or not os.path.isfile(path):
+    if not path:
+        raise BridgeError("FILE_NOT_FOUND", "还没选视频文件：先在导入页选一个视频再导入。")
+    if not os.path.isfile(path):
         raise BridgeError("FILE_NOT_FOUND", "找不到视频文件：%s" % path)
     # 优先用 ffprobe（快，不解码）；没有就用 OpenCV 兜底。
     info = None

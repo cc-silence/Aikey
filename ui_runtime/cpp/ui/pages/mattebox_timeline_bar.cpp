@@ -6,6 +6,8 @@
 #include "../controls/number_input.h"
 #include "../theme/pixel_paint.h"
 #include "../theme/theme.h"
+#include "../windows/mattebox_shortcuts.h"
+#include <QShortcut>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMouseEvent>
@@ -289,6 +291,30 @@ TimelineBar::TimelineBar(QWidget *parent) : QWidget(parent) {
             [this] { emit primaryCancelClicked(); });
     layout->addLayout(row);
 
+    // 播放/逐帧快捷键在这里统一注册：每页都有时间轴，以前只有抠像页
+    // 注册，别的页按空格/[ ] 没反应，tooltip 和快捷键表却写着已接通。
+    {
+        auto addShortcut = [this](const QString &id, bool alt, auto slot) {
+            const QKeySequence seq = MatteboxShortcuts::sequence(id, alt);
+            if (seq.isEmpty()) {
+                return;
+            }
+            auto *sc = new QShortcut(seq, this);
+            connect(sc, &QShortcut::activated, this, slot);
+        };
+        addShortcut(QStringLiteral("play_pause"), false, [this] { playPause(); });
+        addShortcut(QStringLiteral("reverse"), false, [this] { playReverse(); });
+        addShortcut(QStringLiteral("stop_play"), false, [this] { stopPlayback(); });
+        addShortcut(QStringLiteral("forward"), false, [this] { playForward(); });
+        addShortcut(QStringLiteral("prev_frame"), false, [this] { stepFrame(-1); });
+        addShortcut(QStringLiteral("prev_frame"), true, [this] { stepFrame(-1); });
+        addShortcut(QStringLiteral("next_frame"), false, [this] { stepFrame(1); });
+        addShortcut(QStringLiteral("next_frame"), true, [this] { stepFrame(1); });
+        addShortcut(QStringLiteral("jump10_back"), false, [this] { jumpFrames(-10); });
+        addShortcut(QStringLiteral("jump10_fwd"), false, [this] { jumpFrames(10); });
+        addShortcut(QStringLiteral("range_start"), false, [this] { jumpToRangeStart(); });
+        addShortcut(QStringLiteral("range_end"), false, [this] { jumpToRangeEnd(); });
+    }
     m_timer = new QTimer(this);
     connect(m_timer, &QTimer::timeout, this, &TimelineBar::onTick);
     updateLabels();
@@ -333,10 +359,10 @@ void TimelineBar::updatePrimaryButtons() {
         m_primaryStart->setVisible(show && m_primaryState == PrimaryIdle);
     }
     if (m_primaryPause) {
-        m_primaryPause->setVisible(show && m_primaryState == PrimaryRunning);
+        m_primaryPause->setVisible(show && m_primaryPauseEnabled && m_primaryState == PrimaryRunning);
     }
     if (m_primaryResume) {
-        m_primaryResume->setVisible(show && m_primaryState == PrimaryPaused);
+        m_primaryResume->setVisible(show && m_primaryPauseEnabled && m_primaryState == PrimaryPaused);
     }
     if (m_primaryCancel) {
         m_primaryCancel->setVisible(show && (m_primaryState == PrimaryRunning ||
@@ -366,10 +392,14 @@ void TimelineBar::setPrimaryLabels(const QString &start, const QString &startToo
             action->setToolTip(tip);
         }
     };
+    // 暂停标签传空串 = 这页没有暂停（导入页只有取消），按钮藏起来，
+    // 别显示默认的“暂停抠像”文案骗人。
+    m_primaryPauseEnabled = !pause.isEmpty();
     apply(m_primaryStartAction, start, startTooltip);
     apply(m_primaryPauseAction, pause, pauseTooltip);
     apply(m_primaryResumeAction, resume, resumeTooltip);
     apply(m_primaryCancelAction, cancel, cancelTooltip);
+    updatePrimaryButtons();
 }
 
 void TimelineBar::setPrimaryEnabled(bool enabled) {

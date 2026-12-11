@@ -407,10 +407,20 @@ void AppDialog::paintEvent(QPaintEvent *){
         painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
         QRectF body=rect();if(parentWidget()->layout())body=rect().marginsRemoved(parentWidget()->layout()->contentsMargins());
         const qreal radius=parentWidget()->windowFlags().testFlag(Qt::FramelessWindowHint)&&!parentWidget()->isMaximized()&&!parentWidget()->isFullScreen()?Theme::dp(Theme::windowCornerRadius):0;
-        QPainterPath clip;clip.addRoundedRect(body,radius,radius);painter.fillPath(clip,scrim);
+        QPainterPath clip;clip.addRoundedRect(body,radius,radius);
+        PopupSurface::clipOutlineWithoutCompositor(this,clip);
+        // 没合成器时半透明黑 scrim 会渲成纯黑一整片；改成不透明的
+        // 主题底色压暗，视觉上还是“后面变暗”，不露黑底。
+        QColor fill=scrim;
+        if(!PopupSurface::compositorAvailable()){
+            const QColor base=Theme::background;const qreal keep=1.-scrim.alphaF();
+            fill=QColor(qRound(base.red()*keep),qRound(base.green()*keep),qRound(base.blue()*keep));
+        }
+        painter.fillPath(clip,fill);
     }else painter.fillRect(rect(),scrim);
     if(!m_panel->isHidden()){
         const int spread=Theme::dp(120);
+        if(PopupSurface::compositorAvailable())
         WindowShadowPaint::paint(painter,QRectF(m_panel->geometry()).adjusted(-spread,-spread,spread,spread).translated(0,Theme::dp(12)),
             spread,m_panel->cornerRadius(),WindowShadowPaint::Profile::Soft,.7);
     }

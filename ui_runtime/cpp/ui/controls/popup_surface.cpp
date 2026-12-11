@@ -3,6 +3,7 @@
 #include "scroll_style.h"
 #include "pointer_input.h"
 #include "../../windowing/window_shadow_paint.h"
+#include "../../windowing/linux_helpers.h"
 #include <QScrollBar>
 #include <QWindow>
 #include <QInputMethod>
@@ -16,6 +17,8 @@
 #include <QVariant>
 #include <QWidget>
 #include <QPainter>
+#include <QPainterPath>
+#include <QRegion>
 #include <QVariantAnimation>
 #include <QCursor>
 #include <QMenu>
@@ -311,7 +314,26 @@ void PopupSurface::prepare(QWidget *widget,Input input){
     }else trackPointerOcclusion(widget);
 }
 void PopupSurface::paintShadow(QPainter &p,const QRectF &body,qreal radius,qreal strength){
+    // 没合成器时半透明阴影只会渲成一圈黑，干脆不画（窗口已被裁成
+    // 轮廓形状，阴影本来也露不出来）。
+    if(!compositorAvailable())return;
     WindowShadowPaint::paintGradient(p,body,radius,Theme::tipShadowSpread(),strength*.24);
+}
+bool PopupSurface::compositorAvailable(){
+    // 不靠 FRAMELESS_NATIVE_HAS_X11_SHAPE 宏：本文件所在的
+    // frame_theme 目标没这个宏，靠宏会永远误判“有合成器”。
+    return x11CompositorRunning();
+}
+void PopupSurface::clipRegionWithoutCompositor(QWidget *widget,const QRegion &region){
+    if(!widget)return;
+    if(compositorAvailable()){
+        if(!widget->mask().isEmpty())widget->clearMask();
+        return;
+    }
+    if(widget->mask()!=region)widget->setMask(region);
+}
+void PopupSurface::clipOutlineWithoutCompositor(QWidget *widget,const QPainterPath &outline){
+    clipRegionWithoutCompositor(widget,QRegion(outline.toFillPolygon().toPolygon()));
 }
 void PopupSurface::trackInputOutline(QWidget *widget){trackHover(widget);widget->setProperty("sharedInputOutlineTracked",true);}
 qreal PopupSurface::inputOutlineProgress(const QWidget *widget){return widget?widget->property("sharedInputOutlineProgress").toReal():0.;}

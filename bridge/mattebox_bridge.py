@@ -134,7 +134,8 @@ def _on_download_progress(task):
 def do_download_model(params):
     model = by_id(params.get("model_id", ""))
     if model is None:
-        raise BridgeError("MODEL_UNKNOWN", "不认识这个模型：%s" % params.get("model_id"))
+        raise BridgeError("MODEL_UNKNOWN",
+                          "不认识这个模型：%s" % (params.get("model_id") or "（没给模型名）"))
     if model.get("gated"):
         # B10：以前说“批了之后 hf auth login 登录一次再回来下载”——
         # 是假承诺。下载器是 urllib 裸请求，没有任何 Authorization /

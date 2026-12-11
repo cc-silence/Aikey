@@ -110,6 +110,7 @@ private:
     ActionButton *m_primaryCancel = nullptr;  // “✕ 取消”
     QAction *m_primaryCancelAction = nullptr;
     PrimaryState m_primaryState = PrimaryHidden;
+    bool m_primaryPauseEnabled = true;  // 暂停标签传空串的页（导入）不显示暂停/继续
     QTimer *m_timer = nullptr;
     int m_frame = 0;
     int m_total = 0;

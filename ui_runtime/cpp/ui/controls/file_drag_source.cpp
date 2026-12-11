@@ -194,7 +194,9 @@ QWidget *FileDragSource::createPointerPreview(QWidget *owner,const QPixmap &prev
     if(!owner||preview.isNull())return nullptr;
     auto *label=new QLabel(owner,Qt::ToolTip);label->setObjectName("sharedFileDragPreview");
     PopupSurface::prepare(label,PopupSurface::Input::Passive);label->setFocusPolicy(Qt::NoFocus);
-    label->setPixmap(preview);label->setFixedSize(preview.deviceIndependentSize().toSize());label->move(globalPosition);label->show();return label;
+    label->setPixmap(preview);label->setFixedSize(preview.deviceIndependentSize().toSize());
+    if(!preview.mask().isNull())PopupSurface::clipRegionWithoutCompositor(label,QRegion(preview.mask()));
+    label->move(globalPosition);label->show();return label;
 }
 Qt::DropAction FileDragSource::executeNativeDrag(QDrag *drag,Qt::DropActions actions,Qt::DropAction preferred){
     if(!drag)return Qt::IgnoreAction;const QPointer<QDrag> lifetime=drag;

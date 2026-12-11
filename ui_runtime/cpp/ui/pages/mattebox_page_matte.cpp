@@ -270,7 +270,9 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
             &MattePage::onViewChanged);
     connect(m_timeline, &PageShared::TimelineBar::frameChanged, this,
             &MattePage::onTimelineFrameChanged);
-    // 快捷键（Fusion 9.0.2，见 mattebox_shortcuts.h）：键位存在设置里，
+    // 快捷键（Fusion 9.0.2，见 mattebox_shortcuts.h）：播放/逐帧在
+    // TimelineBar 里统一注册（每页都有），这里只留查看器/通道/缩放。
+    // 键位存在设置里，
     // 用户在“编辑 → 快捷键设置”里改过就按改过的来，没改过按 Fusion 默认。
     // 主键 + 备用键都接（[ 和 ← 都是上一帧）。
     auto addShortcut = [this](const QString &id, bool alt, auto slot) {
@@ -281,18 +283,6 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
         auto *sc = new QShortcut(seq, this);
         connect(sc, &QShortcut::activated, this, slot);
     };
-    addShortcut(QStringLiteral("play_pause"), false, [this] { m_timeline->playPause(); });
-    addShortcut(QStringLiteral("reverse"), false, [this] { m_timeline->playReverse(); });
-    addShortcut(QStringLiteral("stop_play"), false, [this] { m_timeline->stopPlayback(); });
-    addShortcut(QStringLiteral("forward"), false, [this] { m_timeline->playForward(); });
-    addShortcut(QStringLiteral("prev_frame"), false, [this] { m_timeline->stepFrame(-1); });
-    addShortcut(QStringLiteral("prev_frame"), true, [this] { m_timeline->stepFrame(-1); });
-    addShortcut(QStringLiteral("next_frame"), false, [this] { m_timeline->stepFrame(1); });
-    addShortcut(QStringLiteral("next_frame"), true, [this] { m_timeline->stepFrame(1); });
-    addShortcut(QStringLiteral("jump10_back"), false, [this] { m_timeline->jumpFrames(-10); });
-    addShortcut(QStringLiteral("jump10_fwd"), false, [this] { m_timeline->jumpFrames(10); });
-    addShortcut(QStringLiteral("range_start"), false, [this] { m_timeline->jumpToRangeStart(); });
-    addShortcut(QStringLiteral("range_end"), false, [this] { m_timeline->jumpToRangeEnd(); });
     addShortcut(QStringLiteral("viewer_left"), false, [this] { setView(0); });
     addShortcut(QStringLiteral("viewer_right"), false, [this] { setView(3); });
     addShortcut(QStringLiteral("buffer_a"), false, [this] { setView(0); });
@@ -373,6 +363,9 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
             this, &MattePage::saveParams);
     // 时间轴按工程里的帧数/帧文件夹建；切页回来页面重建，这里重建一次。
     m_timeline->setFrames(m_project->frames, m_project->frameDir, m_project->fps);
+    m_timeline->setRange(m_project->rangeIn,
+                         m_project->rangeOut < 0 ? qMax(0, m_project->frames - 1)
+                                                 : m_project->rangeOut);
     updateResultPreview();
     // 第 4 轮截图 / 演示专用（默认关闭）：环境变量 MATTEBOX_DEMO_ALPHA_PATTERN /
     // MATTEBOX_DEMO_FG_PATTERN 指向预先算好的 alpha / 前景序列
@@ -693,10 +686,13 @@ void MattePage::onPauseFinished(bool ok, const QJsonObject &payload) {
 }
 
 void MattePage::onTimelineRangeChanged(int inFrame, int outFrame) {
-    // 时间轴的入/出点是段内帧号，抠像发给桥的是原片绝对帧号。
+    // 范围只记 rangeIn/rangeOut（各页共用的处理范围）。以前写进
+    // startFrame/endFrame（导入截取段坐标），桥只拿它判断拼不拼
+    // 临时视频、不按范围裁剪，整段照抠，还把截取坐标污染了，
+    // 再进页 m_segmentBase 叠加漂移、精修帧号提示跟着错。
     if (m_project) {
-        m_project->startFrame = m_segmentBase + inFrame;
-        m_project->endFrame = m_segmentBase + outFrame;
+        m_project->rangeIn = inFrame;
+        m_project->rangeOut = outFrame;
     }
     m_statusLabel->setText(tr("渲染范围：第 %1 – %2 帧").arg(inFrame).arg(outFrame));
 }
@@ -760,9 +756,9 @@ void MattePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &payl
     if (m_pendingAction == QStringLiteral("loadPresets")) {
         if (ok) {
             m_presets = payload.value(QStringLiteral("presets")).toArray();
-            // 预设读回来了：把当前选中的预设按桥的版本再套一遍，
-            // 别让界面上还留着上次硬编码套出来的旧值。
-            onPresetChanged(m_presetCombo->currentIndex());
+            // 只读表，不套预设：以前每次进页都把当前预设重套一遍，
+            // 用户单项改的预热/尺寸、导出页选的格式切一次页就被
+            // 预设吃掉。套预设只在用户主动选预设时做。
         } else {
             MatteBoxErrorLog::recordError(QStringLiteral("matte"),
                                          tr("读预设"), payload);

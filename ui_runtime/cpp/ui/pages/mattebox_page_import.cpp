@@ -199,9 +199,7 @@ ImportPage::ImportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
             &ImportPage::handleDroppedPaths);
     connect(m_bridge, &MatteboxBridgeClient::requestFinished, this,
             &ImportPage::onBridgeRequestFinished);
-    auto *shortcut = new QShortcut(
-        MatteboxShortcuts::sequence(QStringLiteral("open")), this);
-    connect(shortcut, &QShortcut::activated, this, &ImportPage::onChooseClicked);
+    // Ctrl+O 只在主窗口注册一份（这里再注册会 ambiguous 两边都不触发）。
     // 页面切换会销毁本页：代理和帧范围改了就存，下次打开还是上次的值。
     loadParams();
     // 切页重建：如果工程里已经有导入的视频，把它显示出来，别只剩
@@ -351,9 +349,13 @@ void ImportPage::onDetectSequenceClicked() {
     QDir folder(dir);
     QStringList files;
     for (const QString &suffix : kImageSuffixes) {
+        // 大写扩展名（.PNG/.JPG）也要认，QDir 过滤在 Linux 上分大小写。
         files.append(folder.entryList(
-            {QStringLiteral("*.") + suffix}, QDir::Files, QDir::Name));
+            {QStringLiteral("*.") + suffix,
+             QStringLiteral("*.") + suffix.toUpper()},
+            QDir::Files, QDir::Name));
     }
+    files.removeDuplicates();
     if (files.isEmpty()) {
         m_sequenceInfo->setText(tr("序列识别：这个文件夹里没有 PNG / JPG / EXR 帧。"));
         return;
@@ -366,10 +368,19 @@ void ImportPage::onDetectSequenceClicked() {
             numbers.append(match.captured(1).toInt());
         }
     }
+    if (numbers.isEmpty()) {
+        // 文件名里一个数字都没有（a.png 这种）：以前 numbers.first()
+        // 直接崩。明说认不出帧号，不崩。
+        m_sequenceInfo->setText(
+            tr("序列识别：找到 %1 张图片，但文件名里没有帧号数字，"
+               "认不出顺序。文件名要带帧号，比如 frame_0001.png。")
+                .arg(files.size()));
+        return;
+    }
     std::sort(numbers.begin(), numbers.end());
     QStringList missing;
-    for (int i = 1; i < numbers.size(); ++i) {
-        for (int n = numbers[i - 1] + 1; n < numbers[i]; ++n) {
+    for (int i = 1; i < numbers.size() && missing.size() < 50; ++i) {
+        for (int n = numbers[i - 1] + 1; n < numbers[i] && missing.size() < 50; ++n) {
             missing.append(QString::number(n));
         }
     }
@@ -378,7 +389,9 @@ void ImportPage::onDetectSequenceClicked() {
                        .arg(numbers.first())
                        .arg(numbers.last());
     if (!missing.isEmpty()) {
-        text += tr("，缺帧：%1（导出来会跳帧）").arg(missing.join(QStringLiteral("、")));
+        text += tr("，缺帧：%1%2（导出来会跳帧）")
+                    .arg(missing.join(QStringLiteral("、")),
+                         missing.size() >= 50 ? tr(" 等") : QString());
     }
     m_sequenceInfo->setText(text);
 }
@@ -406,6 +419,14 @@ void ImportPage::onClearMaterialClicked() {
     m_project->lastAlphaPath.clear();
     m_project->undoAlphaPath.clear();
     m_project->frames = 0;
+    m_project->width = 0;
+    m_project->height = 0;
+    m_project->fps = 25.0;
+    m_project->duration = 0;
+    m_project->codec.clear();
+    m_project->warning.clear();
+    m_project->startFrame = 0;
+    m_project->endFrame = -1;
     m_project->rangeIn = 0;
     m_project->rangeOut = -1;
     m_preview->setPreviewPixmap(QPixmap());
@@ -491,6 +512,10 @@ void ImportPage::setBusy(bool busy) {
     m_startFrame->setEnabled(!busy);
     m_endFrame->setEnabled(!busy);
     m_timeline->setPrimaryEnabled(!busy);
+    // 导入中切 Running，取消按钮才显示（以前永远 Idle，导入中
+    // 导航锁死又没取消，只能关窗）。
+    m_timeline->setPrimaryState(busy ? PageShared::TimelineBar::PrimaryRunning
+                                     : PageShared::TimelineBar::PrimaryIdle);
     m_statusLabel->setText(busy ? tr("正在读视频信息…") : tr("就绪"));
 }
 
@@ -558,10 +583,10 @@ void ImportPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
     m_project->duration = payload.value(QStringLiteral("duration")).toDouble();
     m_project->codec = payload.value(QStringLiteral("codec")).toString();
     m_project->warning = payload.value(QStringLiteral("warning")).toString();
-    showImportedVideo();
+    showImportedVideo(true);
 }
 
-void ImportPage::showImportedVideo() {
+void ImportPage::showImportedVideo(bool resetRange) {
     // 结束帧是原片帧号：上限是截取段最后一帧的原片帧号，不是解出的帧数。
     // 以前直接用帧数-1，startFrame>0 时上限就错了（比如从 50 帧起截 101 帧，
     // 上限该是 150 不是 100）。
@@ -578,10 +603,15 @@ void ImportPage::showImportedVideo() {
         }
     }
     m_timeline->setFrames(m_project->frames, m_project->frameDir, m_project->fps);
-    // 处理范围默认整段：时间轴入/出点 = 段头/段尾，记进工程各页共用。
-    m_project->rangeIn = 0;
-    m_project->rangeOut = qMax(0, m_project->frames - 1);
-    m_timeline->setRange(m_project->rangeIn, m_project->rangeOut);
+    // 新导入才把处理范围重置整段；切页回来重建只恢复工程里记的
+    // 范围，以前每次重建都清回全段，别页设的范围一进导入页就丢。
+    if (resetRange) {
+        m_project->rangeIn = 0;
+        m_project->rangeOut = qMax(0, m_project->frames - 1);
+    }
+    m_timeline->setRange(m_project->rangeIn,
+                         m_project->rangeOut < 0 ? qMax(0, m_project->frames - 1)
+                                                 : m_project->rangeOut);
     // 导入后把代理/截取范围锁住：改了不会重解，只会让记的值和实际帧对不上。
     setImportOptionsEnabled(false);
     const QString durationText = m_project->duration > 0

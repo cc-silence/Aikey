@@ -23,6 +23,27 @@ Display *sharedXDisplay() {
     return display;
 }
 
+bool x11CompositorRunning() {
+    // 查到真结果后缓存：合成器开关不会在软件跑着的时候变。但
+    // sharedXDisplay() 给空时不能缓存——那可能只是 QApplication
+    // 还没建好/平台还没定（实测：过早调用把“有合成器”缓存死，
+    // 无合成器下弹窗圆角黑底怎么裁都裁不掉）。不是 X11
+    // （Wayland 自带合成）时每次都按“有合成器”算，不缓存。
+    static int cached = -1;
+    if (cached >= 0)
+        return cached != 0;
+    Display *display = sharedXDisplay();
+    if (!display)
+        return true;
+    const QString name =
+        QStringLiteral("_NET_WM_CM_S%1").arg(DefaultScreen(display));
+    const Atom selection =
+        XInternAtom(display, name.toLatin1().constData(), True);
+    cached = (selection != None &&
+              XGetSelectionOwner(display, selection) != None) ? 1 : 0;
+    return cached != 0;
+}
+
 bool canUseX11Shape() {
     Display *display = sharedXDisplay();
     if (!display)
@@ -275,4 +296,7 @@ bool sendNetWmMoveResize(QWindow *window) {
 }
 
 
+#endif
+#ifndef FRAMELESS_NATIVE_HAS_X11_SHAPE
+bool x11CompositorRunning() { return true; }
 #endif

@@ -179,6 +179,34 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_timeline->setPrimaryState(PageShared::TimelineBar::PrimaryIdle);
     connect(m_timeline, &PageShared::TimelineBar::primaryStartClicked, this,
             &SelectPage::onTrackClicked);
+    // 暂停/继续真接桥（以前只设了标签没 connect，点了没反应）。
+    connect(m_timeline, &PageShared::TimelineBar::primaryPauseClicked, this,
+            [this] {
+                if (!m_bridge->pauseCurrentTask()) {
+                    m_statusLabel->setText(tr("没有正在跑的任务，不用暂停。"));
+                }
+            });
+    connect(m_timeline, &PageShared::TimelineBar::primaryResumeClicked, this,
+            [this] {
+                if (!m_bridge->resumeCurrentTask()) {
+                    m_statusLabel->setText(tr("没有暂停的任务，不用继续。"));
+                }
+            });
+    connect(m_bridge, &MatteboxBridgeClient::pauseFinished, this,
+            [this](bool ok, const QJsonObject &payload) {
+                const QString state = payload.value(QStringLiteral("state")).toString();
+                const QString message = payload.value(QStringLiteral("message")).toString();
+                if (ok && state == QStringLiteral("paused")) {
+                    m_timeline->setPrimaryState(PageShared::TimelineBar::PrimaryPaused);
+                } else if (ok && state == QStringLiteral("running")) {
+                    m_timeline->setPrimaryState(PageShared::TimelineBar::PrimaryRunning);
+                }
+                if (!message.isEmpty()) {
+                    m_statusLabel->setText(message);
+                } else if (!ok) {
+                    m_statusLabel->setText(tr("暂停/继续没确认，再点一次试试。"));
+                }
+            });
     connect(m_timeline, &PageShared::TimelineBar::primaryCancelClicked, this,
             [this] { if (m_taskBar) { m_taskBar->requestStop(); } });
     centre->addWidget(m_timeline);
@@ -241,6 +269,13 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
             &SelectPage::onBridgeRequestFinished);
     connect(m_preview, &PageShared::CompareViewer::viewChanged, this,
             &SelectPage::onViewChanged);
+    connect(m_timeline, &PageShared::TimelineBar::rangeChanged, this,
+            [this](int inFrame, int outFrame) {
+                if (m_project) {
+                    m_project->rangeIn = inFrame;
+                    m_project->rangeOut = outFrame;
+                }
+            });
     connect(m_timeline, &PageShared::TimelineBar::frameChanged, this,
             &SelectPage::onTimelineFrameChanged);
     // 开始跟踪的快捷键走登记表（MatteboxShortcuts::sequence("track")，
@@ -266,6 +301,9 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                 this, &SelectPage::saveParams);
     }
     m_timeline->setFrames(m_project->frames, m_project->frameDir, m_project->fps);
+    m_timeline->setRange(m_project->rangeIn,
+                         m_project->rangeOut < 0 ? qMax(0, m_project->frames - 1)
+                                                 : m_project->rangeOut);
     // 粗选页打点用单窗口看原片（A/B 擦除是抠像/精修页的默认；
     // 粗选页上面视图切到 mask 时 onViewChanged 会自己切回擦除）。
     m_preview->setMode(PageShared::CompareViewer::Single);
@@ -344,10 +382,14 @@ void SelectPage::loadPoints() {
     decode(PageShared::settingsValue("mattebox/sam/fg_points", QString()).toString(), &m_fgPoints);
     decode(PageShared::settingsValue("mattebox/sam/bg_points", QString()).toString(), &m_bgPoints);
     for (const QPoint &p : m_fgPoints) {
-        m_pointsList->addItem(QStringLiteral("前景 (%1, %2)").arg(p.x()).arg(p.y()));
+        auto *item = new QListWidgetItem(QStringLiteral("前景 (%1, %2)").arg(p.x()).arg(p.y()));
+        item->setData(Qt::UserRole, true);
+        m_pointsList->addItem(item);
     }
     for (const QPoint &p : m_bgPoints) {
-        m_pointsList->addItem(QStringLiteral("背景 (%1, %2)").arg(p.x()).arg(p.y()));
+        auto *item = new QListWidgetItem(QStringLiteral("背景 (%1, %2)").arg(p.x()).arg(p.y()));
+        item->setData(Qt::UserRole, false);
+        m_pointsList->addItem(item);
     }
     m_preview->setPoints(m_fgPoints, m_bgPoints);
 }
@@ -446,25 +488,34 @@ void SelectPage::onPointClicked(const QPoint &pos, bool foreground) {
         m_bgPoints.append(pos);
     }
     m_preview->setPoints(m_fgPoints, m_bgPoints);
-    m_pointsList->addItem(QStringLiteral("%1 (%2, %3)")
+    auto *item = new QListWidgetItem(QStringLiteral("%1 (%2, %3)")
                               .arg(foreground ? tr("前景") : tr("背景"))
                               .arg(pos.x())
                               .arg(pos.y()));
+    item->setData(Qt::UserRole, foreground);
+    m_pointsList->addItem(item);
     savePoints();  // 切页会销毁本页，打了点就存
 }
 
 void SelectPage::onDeletePointClicked() {
-    // 删选中点：只删列表里选中的那一个。点列表前面是前景点、后面是
-    // 背景点，按行号分到两串里；没选中时状态栏明说，不静默。
+    // 删选中点：列表按点击顺序排，前景背景交错。按这一项存的极性
+    // 数它在同极性里排第几，再删对应那串——以前假设前半全是前景，
+    // 先打背景再打前景时删第 1 行会删错成前景点。
     const int row = m_pointsList->currentRow();
     if (row < 0) {
         m_statusLabel->setText(tr("先在点列表里选中一个点再删"));
         return;
     }
-    if (row < m_fgPoints.size()) {
-        m_fgPoints.removeAt(row);
-    } else {
-        m_bgPoints.removeAt(row - m_fgPoints.size());
+    const bool foreground = m_pointsList->item(row)->data(Qt::UserRole).toBool();
+    int index = 0;
+    for (int i = 0; i < row; ++i) {
+        if (m_pointsList->item(i)->data(Qt::UserRole).toBool() == foreground) {
+            ++index;
+        }
+    }
+    QList<QPoint> &points = foreground ? m_fgPoints : m_bgPoints;
+    if (index < points.size()) {
+        points.removeAt(index);
     }
     delete m_pointsList->takeItem(row);
     m_preview->setPoints(m_fgPoints, m_bgPoints);
