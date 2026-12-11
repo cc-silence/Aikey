@@ -6,7 +6,11 @@
 不管日志写哪（error_log.py）。
 停止协议（CC 2026-12-10：加真实的停止按钮）：
   长任务在工作线程跑，主循环继续读 stdin，stopTask 才能插队进来；
-  置停止标志 → 杀 runner/ffmpeg 子进程 → 等工作线程收尾（最多 10 秒）。"""
+  置停止标志 → 杀 runner/ffmpeg 子进程 → 等工作线程收尾（最多 10 秒）。
+暂停协议：有子进程就冻子进程树（Linux SIGSTOP/SIGCONT，Windows 走
+  win_process 的 NtSuspendProcess/NtResumeProcess）；桥进程内跑的步骤
+  （导出写帧、合并、拷序列帧）靠 pause_event 在 _check_stop 处等。
+  两条路都置 paused 标志，超时计时在暂停时不走。"""
 from __future__ import annotations
 
 import atexit
@@ -62,7 +66,18 @@ def _task_partial_snapshot():
 
 
 def _check_stop(label="任务"):
-    """各步轮询：用户点了停止就抛 TASK_STOPPED，别继续往下写。"""
+    """各步轮询：暂停时在这里等（桥内步骤的真暂停），点了停止就抛
+    TASK_STOPPED，别继续往下写。等的时候每 0.1 秒看一次停止标志，
+    暂停中点停止也能立刻走（do_stop_task 会先清暂停再杀子进程）。"""
+    import time
+    while True:
+        with _task_lock:
+            task = _current_task
+        if task is None or not task.get("paused"):
+            break
+        if task["stop_event"].is_set():
+            break
+        time.sleep(0.1)
     if _stop_requested():
         raise BridgeError(
             "TASK_STOPPED",
@@ -107,6 +122,10 @@ def _run_interruptible(cmd, timeout=3600, label="任务"):
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True)
     _register_proc(proc)
+    if _task_paused():
+        # 暂停抢在子进程起来之前点了：新起的子进程也要冻住，
+        # 不然界面说暂停了、后台还在跑。
+        _suspend_child(proc.pid)
     try:
         import time
         waited = 0.0
@@ -163,6 +182,7 @@ def try_start_task(req_id, method):
             # finish_task 只清自己的那条，不会误清新任务。
             _current_task = None
         task = {"id": req_id, "method": method, "thread": None,
+                "paused": False,
                 "stop_event": threading.Event(),
                 "finished": threading.Event(), "partial": {},
                 # D-6：工作线程结束时写 outcome（ok/stopped/error），
@@ -258,6 +278,8 @@ def run_runner(module, payload):
         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True)
     _register_proc(proc)
+    if _task_paused():
+        _suspend_child(proc.pid)  # 同 _run_interruptible：暂停后起的也冻
     try:
         with open(pid_file, "w") as pf:
             pf.write(str(proc.pid))
@@ -416,33 +438,76 @@ def _task_paused():
         return bool(task is not None and task.get("paused"))
 
 
-def _signal_current_proc(sig):
-    """给正在跑的 runner / ffmpeg 子进程发一个信号（暂停用 SIGSTOP，
-    继续用 SIGCONT）。返回 (ok, pid)：没进程在跑回 (False, 0)。
-    Windows 没有 SIGSTOP/SIGCONT，调用方要先判断平台，别在这里炸。"""
+def _current_child_pid():
+    """正在跑的 runner/ffmpeg 子进程 pid；没有回 0。"""
     with _current_runner_lock:
         proc = _current_runner
-    target = proc
-    if target is None or target.poll() is not None:
+    if proc is None or proc.poll() is not None:
         with _current_proc_lock:
-            target = _current_proc
-    if target is None or target.poll() is not None:
+            proc = _current_proc
+    if proc is None or proc.poll() is not None:
+        return 0
+    return proc.pid
+
+
+def _suspend_child(pid):
+    """冻住子进程树。返回 (ok, 中文原因)。
+    Linux SIGSTOP 只发给子进程本身（runner 起的 ffmpeg 由 runner
+    自己管；和以前行为一致）；Windows 冻整棵树（win_process）。"""
+    if os.name == "nt":
+        from win_process import suspend_process_tree
+        return suspend_process_tree(pid)
+    if not hasattr(signal, "SIGSTOP"):
+        return False, "这个系统不支持暂停任务：想停就点“取消”，取消后重跑要从头来。"
+    try:
+        os.kill(pid, signal.SIGSTOP)
+    except ProcessLookupError:
+        return False, "子进程已经退出了，任务可能刚跑完，等一下看结果。"
+    except PermissionError:
+        return False, "权限不足，暂停不了子进程：直接点“取消”停掉任务。"
+    except OSError as e:
+        return False, "暂停子进程失败：%s。直接点“取消”停掉任务。" % e
+    return True, ""
+
+
+def _resume_child(pid):
+    """解冻子进程树。返回 (ok, 中文原因)。"""
+    if os.name == "nt":
+        from win_process import resume_process_tree
+        return resume_process_tree(pid)
+    if not hasattr(signal, "SIGCONT"):
+        return False, "这个系统不支持继续任务。"
+    try:
+        os.kill(pid, signal.SIGCONT)
+    except ProcessLookupError:
+        return False, "子进程已经退出了，任务可能已经结束了。"
+    except PermissionError:
+        return False, "权限不足，继续不了子进程：点“取消”停掉任务再重跑。"
+    except OSError as e:
+        return False, "继续子进程失败：%s。点“取消”停掉任务再重跑。" % e
+    return True, ""
+
+
+def _signal_current_proc(sig):
+    """兼容旧调用：给当前子进程发信号，返回 (ok, pid)。"""
+    pid = _current_child_pid()
+    if not pid:
         return False, 0
     try:
-        os.kill(target.pid, sig)
-    except (OSError, ProcessLookupError):
-        return False, target.pid
-    return True, target.pid
+        os.kill(pid, sig)
+    except OSError:
+        return False, pid
+    return True, pid
 
 
 def do_pause_task(params):
-    """暂停当前长任务（pauseTask）：Linux 下给 runner 发 SIGSTOP，
-    进程冻住不动，显存/已写文件原样保留；点“继续”发 SIGCONT 接着跑。
-    注意这不是“断点续跑”：runner 内部没有断点，暂停只是冻住进程，
-    恢复后从冻住的那一刻继续，不用重头来。
-    Windows 没有 SIGSTOP：回 state:unsupported，界面提示用户改点“取消”
-    （取消是真停止，半成品不完整，重跑要从头来）。"""
-    global _current_task
+    """暂停当前长任务（pauseTask）：真暂停，不是摆设。
+    - 有 runner/ffmpeg 子进程：冻住整棵子进程树（Linux SIGSTOP，
+      Windows NtSuspendProcess），显存/已写文件原样保留；
+    - 桥进程内跑的步骤（导出写帧等）：置 paused，工作线程在
+      _check_stop / 导出逐帧检查处等，点继续才往下走；
+    - 冻失败（权限/已退出）：回 state:error + 中文原因，不假装暂停了。
+    这不是断点续跑：恢复后从冻住的那一刻继续，不用重头来。"""
     with _task_lock:
         task = _current_task
     if task is None:
@@ -454,23 +519,22 @@ def do_pause_task(params):
     if task.get("paused"):
         return {"paused": True, "state": "paused", "task": task["method"],
                 "message": "任务已经暂停了，点“继续”接着跑。"}
-    if not hasattr(signal, "SIGSTOP"):
-        return {"paused": False, "state": "unsupported",
-                "task": task["method"],
-                "message": "这个系统不支持暂停任务（没有 SIGSTOP）："
-                "想停就点“取消”，取消后重跑要从头来。"}
-    ok, _pid = _signal_current_proc(signal.SIGSTOP)
-    if not ok:
-        return {"paused": False, "state": "idle", "task": task["method"],
-                "message": "任务还没真正开始跑（子进程没起来），不用暂停。"}
+    pid = _current_child_pid()
+    if pid:
+        ok, why = _suspend_child(pid)
+        if not ok:
+            return {"paused": False, "state": "error",
+                    "task": task["method"], "message": why}
     with _task_lock:
         task["paused"] = True
+        task["paused_pid"] = pid
     return {"paused": True, "state": "paused", "task": task["method"],
             "message": "已暂停：%s 冻住了，点“继续”接着跑。" % task["method"]}
 
 
 def do_resume_task(params):
-    """继续被暂停的任务（resumeTask）：发 SIGCONT 解冻。"""
+    """继续被暂停的任务（resumeTask）：解冻子进程树 + 放行桥内步骤。
+    解冻失败不清除 paused 标志（任务还冻着，不能报“已继续”）。"""
     with _task_lock:
         task = _current_task
     if task is None:
@@ -482,16 +546,22 @@ def do_resume_task(params):
     if not task.get("paused"):
         return {"resumed": False, "state": "running", "task": task["method"],
                 "message": "任务没有暂停，正在跑。"}
-    if not hasattr(signal, "SIGCONT"):
-        return {"resumed": False, "state": "unsupported",
-                "task": task["method"],
-                "message": "这个系统不支持继续任务（没有 SIGCONT）。"}
-    ok, _pid = _signal_current_proc(signal.SIGCONT)
+    pid = task.get("paused_pid") or _current_child_pid()
+    if pid:
+        ok, why = _resume_child(pid)
+        if not ok:
+            # 子进程已退出：任务自己会收尾，清掉暂停别卡住工作线程。
+            if "已经退出" in why:
+                with _task_lock:
+                    task["paused"] = False
+                    task["paused_pid"] = 0
+                return {"resumed": False, "state": "idle",
+                        "task": task["method"], "message": why}
+            return {"resumed": False, "state": "error",
+                    "task": task["method"], "message": why}
     with _task_lock:
         task["paused"] = False
-    if not ok:
-        return {"resumed": False, "state": "idle", "task": task["method"],
-                "message": "子进程已经没了，任务可能已经结束了。"}
+        task["paused_pid"] = 0
     return {"resumed": True, "state": "running", "task": task["method"],
             "message": "已继续：%s 从暂停的地方接着跑。" % task["method"]}
 
@@ -528,12 +598,16 @@ def do_stop_task(params):
         return {"stopped": False, "state": "idle", "task": task["method"],
                 "message": "任务还没真正开始跑，不用停。"}
     task["stop_event"].set()
-    # 暂停中的任务要先解冻（SIGCONT）再杀：被 SIGSTOP 冻住的进程收不到
-    # SIGTERM，terminate 会等满 3 秒才升级成 SIGKILL，白白多等。
-    if task.get("paused") and hasattr(signal, "SIGCONT"):
-        _signal_current_proc(signal.SIGCONT)
+    # 暂停中的任务要先解冻再杀：被冻住的进程收不到 SIGTERM（Linux），
+    # Windows 挂起的进程 terminate 虽然能杀，解冻后收尾更干净；
+    # 桥内步骤也靠清掉 paused 才能从 _check_stop 的等待里出来。
+    if task.get("paused"):
+        pid = task.get("paused_pid") or _current_child_pid()
+        if pid:
+            _resume_child(pid)
         with _task_lock:
             task["paused"] = False
+            task["paused_pid"] = 0
     _kill_current_proc()
     thread.join(timeout=10)
     partial = dict(task["partial"])

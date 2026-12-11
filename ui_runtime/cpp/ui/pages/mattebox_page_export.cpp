@@ -19,6 +19,7 @@
 #include "../controls/task_progress.h"
 #include "../controls/text_input.h"
 #include <QDesktopServices>
+#include <QDoubleValidator>
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -69,12 +70,15 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     m_prefixEdit = new TextInput(this);
     m_prefixEdit->setText(QStringLiteral("clip"));
     m_prefixEdit->setToolTip(tr("文件名前缀：如 clip_fg_0000.png。"));
-    m_fpsSpin = new NumberInput(this);
-    // C-M2：帧率上限从 120 放宽到 240——240fps 慢动作以前直接被拦，
-    // 桥侧校验也同步放宽到 240。
-    m_fpsSpin->setRange(1, 240);
-    m_fpsSpin->setValue(25);
-    m_fpsSpin->setToolTip(tr("帧率：跟原片走；没读到原片帧率时默认 25。"));
+    m_fpsEdit = new TextInput(this);
+    // 帧率可输小数：23.976/29.97 这种广播帧率以前整数框直接取整，
+    // 导出的 ProRes/MP4 时长就对不上。范围 1~240（240 慢动作），
+    // 最多 3 位小数；桥侧按小数收。
+    auto *fpsValidator = new QDoubleValidator(1.0, 240.0, 3, m_fpsEdit);
+    fpsValidator->setNotation(QDoubleValidator::StandardNotation);
+    m_fpsEdit->setValidator(fpsValidator);
+    setFpsValue(25);
+    m_fpsEdit->setToolTip(tr("帧率：跟原片走，可输小数（如 23.976、29.97）；没读到原片帧率时默认 25。"));
     m_fgCheck = new CheckBox(tr("前景序列"), this);
     m_fgCheck->setChecked(true);
     m_alphaCheck = new CheckBox(tr("alpha 序列"), this);
@@ -141,7 +145,8 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     connect(m_bridge, &MatteboxBridgeClient::pauseFinished, this,
             [this](bool ok, const QJsonObject &payload) {
                 const QString state = payload.value(QStringLiteral("state")).toString();
-                const QString message = payload.value(QStringLiteral("message")).toString();
+                const QString message = PageShared::displayText(
+                    payload.value(QStringLiteral("message")).toString());
                 if (ok && state == QStringLiteral("paused")) {
                     m_timeline->setPrimaryState(PageShared::TimelineBar::PrimaryPaused);
                 } else if (ok && state == QStringLiteral("running")) {
@@ -201,8 +206,8 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     outCard->addLayout(dirBtnRow);
     outCard->addLayout(PageShared::labeledRow(tr("文件名前缀"), m_prefixEdit,
                                   tr("文件名前缀：如 clip_fg_0000.png。")));
-    outCard->addLayout(PageShared::labeledRow(tr("帧率"), m_fpsSpin,
-                                  tr("帧率：跟原片走；没读到原片帧率时默认 25。")));
+    outCard->addLayout(PageShared::labeledRow(tr("帧率"), m_fpsEdit,
+                                  tr("帧率：跟原片走，可输小数（如 23.976、29.97）；没读到原片帧率时默认 25。")));
     shell.rightContent->addWidget(outCardBox);
 
     QVBoxLayout *contentCard = nullptr;
@@ -243,10 +248,19 @@ ExportPage::ExportPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
             this, &ExportPage::saveParams);
     connect(m_compressionCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &ExportPage::saveParams);
-    // C-M5：帧率 spinbox 的 valueChanged 先置“用户改过”再存——
-    // loadParams 按原片帧率设值时也会触发 valueChanged，不能算用户改过。
-    connect(m_fpsSpin, QOverload<int>::of(&QSpinBox::valueChanged),
-            this, [this] { m_fpsUserEdited = true; saveParams(); });
+    // C-M5：用户在帧率框里改完（失焦/回车）才算“改过”并存——
+    // loadParams 按原片帧率设值不触发 editingFinished，不算改过。
+    connect(m_fpsEdit, &QLineEdit::editingFinished, this, [this] {
+        bool ok = false;
+        const double fps = fpsValue(&ok);
+        if (!ok) {
+            m_statusLabel->setText(tr("帧率不对：填 1 到 240 之间的数，可带小数（如 23.976）。"));
+            return;
+        }
+        setFpsValue(fps);  // 规范显示（29.970 → 29.97）
+        m_fpsUserEdited = true;
+        saveParams();
+    });
     connect(m_prefixEdit, &QLineEdit::textChanged, this, &ExportPage::saveParams);
     connect(m_outDirEdit, &QLineEdit::textChanged, this, &ExportPage::saveParams);
     connect(m_fgCheck, &QCheckBox::toggled, this, &ExportPage::saveParams);
@@ -337,6 +351,28 @@ void ExportPage::updateResultPreview() {
     }
 }
 
+double ExportPage::fpsValue(bool *ok) const {
+    bool parsed = false;
+    const double fps = m_fpsEdit->text().trimmed().toDouble(&parsed);
+    const bool valid = parsed && fps >= 1.0 && fps <= 240.0;
+    if (ok) {
+        *ok = valid;
+    }
+    return valid ? fps : 25.0;
+}
+
+void ExportPage::setFpsValue(double fps) {
+    // 去掉尾零：25 显示“25”，23.976 显示“23.976”，29.97 显示“29.97”。
+    QString text = QString::number(qBound(1.0, fps, 240.0), 'f', 3);
+    while (text.contains(QLatin1Char('.')) && text.endsWith(QLatin1Char('0'))) {
+        text.chop(1);
+    }
+    if (text.endsWith(QLatin1Char('.'))) {
+        text.chop(1);
+    }
+    m_fpsEdit->setText(text);
+}
+
 void ExportPage::loadParams() {
     const QString format = PageShared::settingsValue("mattebox/export/format", "png_sequence").toString();
     const int idx = m_formatCombo->findData(format);
@@ -347,11 +383,11 @@ void ExportPage::loadParams() {
     // B5：帧率跟原片走——以前写死默认 25，30/60fps 的片子导出会变慢速。
     // 用户自己改过就用改过的值；没改过就跟导入时读到的原片帧率。
     if (RuntimePaths::settings().contains(QStringLiteral("mattebox/export/fps"))) {
-        m_fpsSpin->setValue(PageShared::settingsValue("mattebox/export/fps", 25).toInt());
+        setFpsValue(PageShared::settingsValue("mattebox/export/fps", 25).toDouble());
     } else if (m_project->fps > 0) {
-        m_fpsSpin->setValue(qBound(1, static_cast<int>(qRound(m_project->fps)), 240));
+        setFpsValue(qBound(1.0, m_project->fps, 240.0));
     } else {
-        m_fpsSpin->setValue(25);
+        setFpsValue(25);
     }
     m_prefixEdit->setText(PageShared::settingsValue("mattebox/export/prefix", "clip").toString());
     m_outDirEdit->setText(PageShared::settingsValue("mattebox/export/out_dir", "").toString());
@@ -373,7 +409,7 @@ void ExportPage::saveParams() {
     // C-M5：只有用户改过帧率才存——以前第一次导出（onExportClicked 调
     // saveParams）就把当前值存下来，换个帧率不同的片子再导出还沿用旧值。
     if (m_fpsUserEdited) {
-        PageShared::setSettingsValue("mattebox/export/fps", m_fpsSpin->value());
+        PageShared::setSettingsValue("mattebox/export/fps", fpsValue());
     }
     PageShared::setSettingsValue("mattebox/export/prefix", m_prefixEdit->text());
     PageShared::setSettingsValue("mattebox/export/out_dir", m_outDirEdit->text());
@@ -472,6 +508,14 @@ void ExportPage::onExportClicked() {
                                  tr("先跑完抠像，再来导出。"));
         return;
     }
+    bool fpsOk = false;
+    const double fps = fpsValue(&fpsOk);
+    if (!fpsOk) {
+        m_statusLabel->setText(tr("帧率不对：填 1 到 240 之间的数，可带小数（如 23.976），改好再导出。"));
+        m_fpsEdit->setFocus();
+        m_fpsEdit->selectAll();
+        return;
+    }
     saveParams();
     QJsonObject params;
     params[QStringLiteral("window")] = QStringLiteral("导出");
@@ -491,7 +535,7 @@ void ExportPage::onExportClicked() {
     params[QStringLiteral("prefix")] = m_prefixEdit->text().isEmpty()
                                            ? m_project->prefix
                                            : m_prefixEdit->text();
-    params[QStringLiteral("fps")] = m_fpsSpin->value();
+    params[QStringLiteral("fps")] = fps;  // 小数原样传给桥（23.976 不取整）
     params[QStringLiteral("exr_bit_depth")] = m_bitDepthCombo->currentData().toString();
     params[QStringLiteral("exr_compression")] = m_compressionCombo->currentData().toString();
     params[QStringLiteral("dwa_quality")] = m_dwaQuality->value();

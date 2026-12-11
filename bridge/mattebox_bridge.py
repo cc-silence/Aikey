@@ -46,7 +46,7 @@ from video_io import do_import_video
 import exporters
 from exporters import list_exr_compressions  # noqa: E402
 from download_manager import DownloadManager
-from models_catalog import MODELS
+from models_catalog import MODELS, download_urls
 
 # 兼容：老测试直接 import mattebox_bridge 取这些名字（_expand_pattern /
 # do_apply_refined / do_get_error_log），它们现在住在别的模块里，
@@ -83,6 +83,11 @@ def do_get_model_status(params):
             "file": model["file"], "size_mb": model.get("size_mb"),
             "remark": model["remark"], "license": model["license"],
             "url": model.get("url"), "mirror_url": model.get("mirror_url"),
+            "extra_mirror_urls": model.get("extra_mirror_urls") or [],
+            "download_urls": download_urls(model),
+            "manual_url": model.get("manual_url"),
+            "manual_mirror_url": model.get("manual_mirror_url"),
+            "source_note": model.get("source_note") or "",
             "gated": model.get("gated", False),
             "recommended": model.get("recommended", False),
             "supported": model_supported(model),
@@ -128,6 +133,8 @@ def _on_download_progress(task):
         "percent": round(percent, 1),
         "speed_bps": task.speed_bps,
         "error": task.error,
+        "message": getattr(task, "message", ""),
+        "already_installed": bool(getattr(task, "already_installed", False)),
     }})
 
 
@@ -136,6 +143,14 @@ def do_download_model(params):
     if model is None:
         raise BridgeError("MODEL_UNKNOWN",
                           "不认识这个模型：%s" % (params.get("model_id") or "（没给模型名）"))
+    # 已装且校验通过：直接回报已安装，不重下；门控模型手动装好后
+    # 点下载也走这里，不会误报“门控下不了”。
+    installed_ok, installed_why = _manager().check_installed(model)
+    if installed_ok:
+        task = _manager().start(model)  # 只登记 done 状态，不起下载
+        return {"model_id": model["id"], "status": "already_installed",
+                "message": installed_why,
+                "downloaded": task.downloaded, "total": task.total}
     if model.get("gated"):
         # B10：以前说“批了之后 hf auth login 登录一次再回来下载”——
         # 是假承诺。下载器是 urllib 裸请求，没有任何 Authorization /
@@ -146,7 +161,11 @@ def do_download_model(params):
             "批了之后手动去仓库页面下载 %s，放到 models/%s/ 里。\n"
             "应用内下载不支持登录/token，别在这里等。" % (
                 model["name"], model["file"], model["module"]))
-    _manager().start(model)
+    task = _manager().start(model)
+    if task.status == "done" and task.already_installed:
+        return {"model_id": model["id"], "status": "already_installed",
+                "message": task.message,
+                "downloaded": task.downloaded, "total": task.total}
     return {"model_id": model["id"], "status": "started"}
 
 
@@ -162,6 +181,38 @@ def do_pause_download(params):
 def do_cancel_download(params):
     task = _manager().cancel(params.get("model_id", ""))
     return {"model_id": params.get("model_id"), "status": task.status if task else "idle"}
+
+
+def _error_response(req_id, method, params, e, task=None):
+    """异常 → NDJSON 错误回包（长/短请求共用一份，别写两遍漂移）。
+    OSError 按 errno 分码：磁盘满/没权限/路径太长都讲中文人话，
+    别一律 INTERNAL_ERROR。"""
+    if isinstance(e, BridgeError):
+        _log_error(params.get("window"), method, e.code, e.message)
+        payload = {"code": e.code, "message": e.message}
+        if e.code == "TASK_STOPPED" and task is not None:
+            payload["partial"] = dict(task["partial"])
+        return {"id": req_id, "ok": False, "error": payload}
+    if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+        code, message = "DISK_FULL", (
+            "磁盘满了，写不进去了：%s\n"
+            "腾点地方再试（解帧、导出都要几百 MB 到几 GB）。" % e)
+    elif isinstance(e, OSError) and e.errno == errno.EACCES:
+        code, message = "NO_WRITE_PERMISSION", (
+            "没有写入权限，写不进去：%s\n"
+            "换个能写的地方（比如换个输出目录），或者右键文件夹看"
+            "一下是不是只读/被别的程序占住了。" % e)
+    elif isinstance(e, OSError) and e.errno == errno.ENAMETOOLONG:
+        code, message = "PATH_TOO_LONG", (
+            "路径太长了，写不进去：%s\n"
+            "Windows 路径上限是 260 个字符，把视频/输出目录挪到"
+            "磁盘根目录下短路径再试。" % e)
+    else:
+        log("method %s failed: %r" % (method, e))
+        code, message = "INTERNAL_ERROR", "内部错误：%s（看桥日志）" % e
+    _log_error(params.get("window"), method, code, str(e))
+    return {"id": req_id, "ok": False,
+            "error": {"code": code, "message": message}}
 
 
 def _run_task(req_id, method, fn, params, task):
@@ -184,49 +235,10 @@ def _run_task(req_id, method, fn, params, task):
     except BridgeError as e:
         # D-6：被停的任务 outcome 是 stopped，别的错是 error。
         task["outcome"] = ("stopped" if e.code == "TASK_STOPPED" else "error")
-        _log_error(params.get("window"), method, e.code, e.message)
-        payload = {"code": e.code, "message": e.message}
-        if e.code == "TASK_STOPPED":
-            payload["partial"] = dict(task["partial"])
-        response = {"id": req_id, "ok": False, "error": payload}
-    except OSError as e:
-        task["outcome"] = "error"
-        if e.errno == errno.ENOSPC:
-            _log_error(params.get("window"), method, "DISK_FULL", str(e))
-            response = {"id": req_id, "ok": False, "error": {
-                "code": "DISK_FULL",
-                "message": "磁盘满了，写不进去了：%s\n"
-                "腾点地方再试（解帧、导出都要几百 MB 到几 GB）。" % e}}
-        elif e.errno == errno.EACCES:
-            # R20：输出目录只读/没写入权限，以前报含糊的 INTERNAL_ERROR。
-            _log_error(params.get("window"), method, "NO_WRITE_PERMISSION",
-                       str(e))
-            response = {"id": req_id, "ok": False, "error": {
-                "code": "NO_WRITE_PERMISSION",
-                "message": "没有写入权限，写不进去：%s\n"
-                "换个能写的地方（比如换个输出目录），或者右键文件夹看"
-                "一下是不是只读/被别的程序占住了。" % e}}
-        elif e.errno == errno.ENAMETOOLONG:
-            # C-M3：路径太长（Windows 260 字符上限）别报 INTERNAL_ERROR。
-            _log_error(params.get("window"), method, "PATH_TOO_LONG", str(e))
-            response = {"id": req_id, "ok": False, "error": {
-                "code": "PATH_TOO_LONG",
-                "message": "路径太长了，写不进去：%s\n"
-                "Windows 路径上限是 260 个字符，把视频/输出目录挪到"
-                "磁盘根目录下短路径再试。" % e}}
-        else:
-            log("method %s failed: %r" % (method, e))
-            _log_error(params.get("window"), method, "INTERNAL_ERROR", str(e))
-            response = {"id": req_id, "ok": False, "error": {
-                "code": "INTERNAL_ERROR",
-                "message": "内部错误：%s（看桥日志）" % e}}
+        response = _error_response(req_id, method, params, e, task=task)
     except Exception as e:  # noqa: BLE001 - 桥不能因为一个请求崩掉
         task["outcome"] = "error"
-        log("method %s failed: %r" % (method, e))
-        _log_error(params.get("window"), method, "INTERNAL_ERROR", str(e))
-        response = {"id": req_id, "ok": False, "error": {
-            "code": "INTERNAL_ERROR",
-            "message": "内部错误：%s（看桥日志）" % e}}
+        response = _error_response(req_id, method, params, e, task=task)
     finally:
         # 先清槽再发回包（见上面 docstring）：客户端读到回包时槽已空，
         # 紧接着的下一个请求不会撞 TASK_ALREADY_RUNNING。
@@ -258,6 +270,93 @@ METHODS = {
 }
 
 
+# 只读请求：长任务跑着时也要能立刻处理（模型管理打开看状态、
+# 下载进度、错误日志），不占长任务位、不等长任务。
+READONLY_METHODS = {"ping", "listModules", "getModelStatus", "getDefaults",
+                    "listExrCompressions", "getDownloadStatus", "getErrorLog",
+                    # downloadModel 校验已装要算大文件 sha256，不能占
+                    # 控制锁挡住暂停/停止；它自己有管理器锁保线程安全。
+                    "downloadModel"}
+# 控制请求（暂停/继续/停止/下载控制）：互相之间要保序（先暂停后继续
+# 不能乱序执行），用一把锁串行；但不挡只读请求——stopTask 等工作
+# 线程收尾最长 10 秒，这期间 getModelStatus 照样回。
+_control_lock = threading.Lock()
+
+
+def _handle_short(req_id, method, fn, params):
+    """短请求在自己的线程里跑：主循环只读 stdin 分发，长任务和
+    stopTask 的 join 都挡不住只读请求。回包可能乱序，靠 id 对应
+    （NDJSON 协议本来就带 id，C++ 侧按 id 收）。"""
+    def run():
+        try:
+            result = fn(params)
+            _emit({"id": req_id, "ok": True, "result": result})
+        except Exception as e:  # noqa: BLE001 - 桥不能因为一个请求崩掉
+            _emit(_error_response(req_id, method, params, e))
+    if method in READONLY_METHODS:
+        run()
+    else:
+        with _control_lock:
+            run()
+
+
+def dispatch_request(req):
+    """分发一个已解析的请求对象（main 和单测共用）。"""
+    # D-2：合法 JSON 但不是对象（比如 [1, 2]、"abc"、42）——
+    # 以前直接 req.get() 打崩整个桥进程，界面跟着断连。
+    if not isinstance(req, dict):
+        _emit({"id": None, "ok": False,
+               "error": {"code": "BAD_JSON",
+                         "message": "请求必须是一个 JSON 对象，收到的是：%s"
+                         % type(req).__name__}})
+        return
+    req_id = req.get("id")
+    # D-17：id 必须是整数（字符串 id "12" 不认）。
+    if req_id is not None and (isinstance(req_id, bool)
+                               or not isinstance(req_id, int)):
+        _emit({"id": None, "ok": False,
+               "error": {"code": "BAD_JSON",
+                         "message": "请求 id 必须是整数，收到的是：%r" % (req_id,)}})
+        return
+    method = req.get("method", "")
+    params = req.get("params") or {}
+    if not isinstance(params, dict):
+        _emit({"id": req_id, "ok": False,
+               "error": {"code": "BAD_JSON",
+                         "message": "请求 params 必须是一个 JSON 对象。"}})
+        return
+    fn = METHODS.get(method)
+    if fn is None:
+        _emit({"id": req_id, "ok": False, "error": {
+            "code": "METHOD_UNKNOWN",
+            "message": "桥没有这个方法：%s（Phase 1 未接通）" % method}})
+        return
+    if method in LONG_METHODS:
+        # 长任务放工作线程跑、只占一个任务位（互斥不变）；
+        # 主循环继续读 stdin，stopTask/只读请求才能进来。
+        task = try_start_task(req_id, method)
+        if task is None:
+            cur = current_task()
+            _emit({"id": req_id, "ok": False, "error": {
+                "code": "TASK_ALREADY_RUNNING",
+                "message": "已经有一个任务在跑（%s），等它跑完"
+                "或者点“停止”再开始。" % (cur["method"] if cur else "?")}})
+            return
+        thread = threading.Thread(
+            target=_run_task, args=(req_id, method, fn, params, task),
+            daemon=True)
+        task["thread"] = thread
+        thread.start()
+        return
+    # 短请求也放线程：downloadModel 校验已装模型要算 sha256（大文件
+    # 几秒）、stopTask 要等收尾（最长 10 秒），在主循环里跑会把
+    # 后面的 getModelStatus/getDownloadStatus 全挡住——模型管理
+    # 在任务中打不开就是这么来的。
+    threading.Thread(target=_handle_short,
+                     args=(req_id, method, fn, params),
+                     daemon=True).start()
+
+
 def main():
     log("MatteBox bridge %s started, app_dir=%s" % (VERSION, APP_DIR))
     for line in sys.stdin:
@@ -270,105 +369,7 @@ def main():
             _emit({"id": None, "ok": False,
                    "error": {"code": "BAD_JSON", "message": "请求不是合法 JSON"}})
             continue
-        # D-2：合法 JSON 但不是对象（比如 [1, 2]、"abc"、42）——
-        # 以前直接 req.get() 打崩整个桥进程，界面跟着断连。
-        # 不是 dict 就回错，不崩。
-        if not isinstance(req, dict):
-            _emit({"id": None, "ok": False,
-                   "error": {"code": "BAD_JSON",
-                             "message": "请求必须是一个 JSON 对象，收到的是：%s"
-                             % type(req).__name__}})
-            continue
-        req_id = req.get("id")
-        # D-17：id 必须是整数（字符串 id "12" 不认）——C++ 侧
-        # toInt(-1) 会把带字符串 id 的回包直接忽略，这里的校验
-        # 是桥侧最后一道，别让错 id 的请求占住任务位。
-        if req_id is not None and (isinstance(req_id, bool)
-                                   or not isinstance(req_id, int)):
-            _emit({"id": None, "ok": False,
-                   "error": {"code": "BAD_JSON",
-                             "message": "请求 id 必须是整数，收到的是：%r" % (req_id,)}})
-            continue
-        method = req.get("method", "")
-        params = req.get("params") or {}
-        if not isinstance(params, dict):
-            _emit({"id": req_id, "ok": False,
-                   "error": {"code": "BAD_JSON",
-                             "message": "请求 params 必须是一个 JSON 对象。"}})
-            continue
-        fn = METHODS.get(method)
-        if fn is None:
-            _emit({"id": req_id, "ok": False, "error": {
-                "code": "METHOD_UNKNOWN",
-                "message": "桥没有这个方法：%s（Phase 1 未接通）" % method}})
-            continue
-        if method in LONG_METHODS:
-            # 长任务放工作线程跑，主循环继续读 stdin，stopTask 才能进来。
-            # 以前长任务直接在主循环里跑，stop 请求排在 stdin 里要等
-            # 任务自己跑完（最长 1 小时）才轮到，停止按钮等于摆设。
-            task = try_start_task(req_id, method)
-            if task is None:
-                cur = current_task()
-                _emit({"id": req_id, "ok": False, "error": {
-                    "code": "TASK_ALREADY_RUNNING",
-                    "message": "已经有一个任务在跑（%s），等它跑完"
-                    "或者点“停止”再开始。" % (cur["method"] if cur else "?")}})
-                continue
-            thread = threading.Thread(
-                target=_run_task, args=(req_id, method, fn, params, task),
-                daemon=True)
-            task["thread"] = thread
-            thread.start()
-            continue
-        try:
-            result = fn(params)
-            _emit({"id": req_id, "ok": True, "result": result})
-        except BridgeError as e:
-            _log_error(params.get("window"), method, e.code, e.message)
-            _emit({"id": req_id, "ok": False,
-                   "error": {"code": e.code, "message": e.message}})
-        except OSError as e:
-            # R14-5：磁盘满了是最常见的 OSError——别让它变成含糊的
-            # INTERNAL_ERROR。导出、解帧、下载校验都可能在这里炸，
-            # 一个地方拦，全都讲清楚。
-            if e.errno == errno.ENOSPC:
-                _log_error(params.get("window"), method, "DISK_FULL", str(e))
-                _emit({"id": req_id, "ok": False, "error": {
-                    "code": "DISK_FULL",
-                    "message": "磁盘满了，写不进去了：%s\n"
-                    "腾点地方再试（解帧、导出都要几百 MB 到几 GB）。"
-                    % e}})
-            elif e.errno == errno.EACCES:
-                # R20：没写入权限，和上面长任务里的处理一样，别报 INTERNAL_ERROR。
-                _log_error(params.get("window"), method,
-                           "NO_WRITE_PERMISSION", str(e))
-                _emit({"id": req_id, "ok": False, "error": {
-                    "code": "NO_WRITE_PERMISSION",
-                    "message": "没有写入权限，写不进去：%s\n"
-                    "换个能写的地方，或者右键文件夹看一下是不是只读/"
-                    "被别的程序占住了。" % e}})
-            elif e.errno == errno.ENAMETOOLONG:
-                # C-M3：同上，路径太长别报 INTERNAL_ERROR。
-                _log_error(params.get("window"), method,
-                           "PATH_TOO_LONG", str(e))
-                _emit({"id": req_id, "ok": False, "error": {
-                    "code": "PATH_TOO_LONG",
-                    "message": "路径太长了，写不进去：%s\n"
-                    "Windows 路径上限是 260 个字符，把视频/输出目录挪到"
-                    "磁盘根目录下短路径再试。" % e}})
-            else:
-                log("method %s failed: %r" % (method, e))
-                _log_error(params.get("window"), method,
-                           "INTERNAL_ERROR", str(e))
-                _emit({"id": req_id, "ok": False, "error": {
-                    "code": "INTERNAL_ERROR",
-                    "message": "内部错误：%s（看桥日志）" % e}})
-        except Exception as e:  # noqa: BLE001 - 桥不能因为一个请求崩掉
-            log("method %s failed: %r" % (method, e))
-            _log_error(params.get("window"), method, "INTERNAL_ERROR", str(e))
-            _emit({"id": req_id, "ok": False, "error": {
-                "code": "INTERNAL_ERROR",
-                "message": "内部错误：%s（看桥日志）" % e}})
+        dispatch_request(req)
     log("MatteBox bridge exiting (stdin closed)")
 
 

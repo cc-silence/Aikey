@@ -3,6 +3,7 @@
 #include "mattebox_main_window.h"
 
 #include "../controls/action_button.h"
+#include "../controls/app_dialog.h"
 #include "../controls/app_toast.h"
 #include "../controls/color_palette_popup.h"
 #include "../controls/navigation_splitter.h"
@@ -11,6 +12,7 @@
 #include "../controls/title_status.h"
 #include "../pages/files_page.h"
 #include "../pages/mattebox_pages.h"
+#include "../pages/mattebox_page_utils.h"
 #include "../../runtime/mattebox_bridge_client.h"
 #include "../../runtime/mattebox_error_log.h"
 #include "../theme/icons.h"
@@ -118,18 +120,16 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge, QWidget *pa
     // 缺 matanyone2 置灰“抠像”页，缺 vitmatte 置灰“精修”页。
     // 置灰不是藏起来（CC 2026-12-10 决定）：导航项一直可见，
     // 点不了，tooltip 写清缺什么、去哪下。
-    // 以前没人调 setPageAvailable，缺模块也能点进去，到跑的时候才报错。
-    auto startupReqId = std::make_shared<int>(-1);
     connect(m_bridge, &MatteboxBridgeClient::requestFinished, this,
-            [this, startupReqId](int id, bool ok, const QJsonObject &payload) {
-                if (id != *startupReqId) {
+            [this](int id, bool ok, const QJsonObject &payload) {
+                if (id != m_modulesReqId) {
                     return;
                 }
+                m_modulesReqId = -1;
                 if (!ok) {
-                    // B4：以前 listModules 失败就静默 return，缺模块的页
-                    // 照常能进，到跑的时候才报错。现在明确提示。
                     AppToast::show(this, tr("读模块列表失败：%1，缺模块的页可能没置灰。")
-                                       .arg(payload.value(QStringLiteral("message")).toString()),
+                                       .arg(PageShared::displayText(
+                                           payload.value(QStringLiteral("message")).toString())),
                                    AppToast::Level::Error);
                     return;
                 }
@@ -149,11 +149,21 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge, QWidget *pa
                 // 正在看的页刚变成缺模块（比如上次保存的页是粗选，
                 // 这次 SAM2 文件夹没了）：别让用户留在置灰的页里，
                 // 回到导入页。导入页不依赖任何模块，永远可用。
-                if (m_page >= 0 && !m_navigation->pageAvailable(m_page)) {
+                // 任务跑着时不切页（导航锁着，showPage 也会拦）。
+                if (!m_navLocked && m_page >= 0 &&
+                    !m_navigation->pageAvailable(m_page)) {
                     showPage(SideNavigation::ImportPage);
                 }
             });
-    *startupReqId = m_bridge->sendRequest(QStringLiteral("listModules"), {});
+    refreshModuleAvailability();
+    // 模型下载完立刻刷新：左导航置灰状态 + 当前页模型下拉，
+    // 不用重启、不用切页。别的页切过去时本来就会重建并重读。
+    connect(m_bridge, &MatteboxBridgeClient::modelInstalledChanged, this,
+            [this](const QString &modelId) {
+                Q_UNUSED(modelId)
+                refreshModuleAvailability();
+                refreshCurrentPageModels();
+            });
 
     setContent(shell);
     showPage(0);
@@ -191,8 +201,9 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge, QWidget *pa
     menus->addMenu("file", tr("文件"), {goImport, quitApp});
     menus->addMenu("edit", tr("编辑"), {shortcutSettings});
     menus->addMenu("view", tr("视图"), {toggleNav});
-    menus->addMenu("window", tr("窗口"), {openModels});
     menus->addMenu("help", tr("帮助"), {aboutApp});
+    // “打开模型管理”只在下面“模型管理”菜单里出现一次：以前
+    // “窗口”菜单里也放了一份，同一个动作两个入口，是重复项。
     menus->addMenu("models", tr("模型管理"), {openModels});
     connect(goImport, &QAction::triggered, this, [this] {
         navigateToPage(SideNavigation::ImportPage);
@@ -263,6 +274,31 @@ void MatteBoxMainWindow::onTaskRunningChanged(bool running) {
     m_navLocked = running;
     if (m_navigation) {
         m_navigation->setNavigationLocked(running);
+    }
+    if (!running) {
+        // 任务跑着时下完的模型，任务一结束再刷一次导航和下拉，
+        // 保证状态是最新的（下载完当时其实也刷过，这里兜底）。
+        refreshModuleAvailability();
+        refreshCurrentPageModels();
+    }
+}
+
+void MatteBoxMainWindow::refreshModuleAvailability() {
+    if (m_modulesReqId != -1) {
+        return;  // 已经在问了，别叠发。
+    }
+    m_modulesReqId =
+        m_bridge->sendQueryRequest(QStringLiteral("listModules"), {});
+}
+
+void MatteBoxMainWindow::refreshCurrentPageModels() {
+    QWidget *page = m_viewport ? m_viewport->widget() : nullptr;
+    if (auto *select = qobject_cast<SelectPage *>(page)) {
+        select->refreshModels();
+    } else if (auto *matte = qobject_cast<MattePage *>(page)) {
+        matte->refreshModels();
+    } else if (auto *refine = qobject_cast<RefinePage *>(page)) {
+        refine->refreshModels();
     }
 }
 
@@ -501,10 +537,54 @@ void MatteBoxMainWindow::showSavedState() {
 }
 
 void MatteBoxMainWindow::closeEvent(QCloseEvent *event) {
-    if (m_bridge) {
-        m_bridge->stop();
+    if (m_closeConfirmed) {
+        if (m_bridge) {
+            m_bridge->stop();
+        }
+        FramelessWindow::closeEvent(event);
+        return;
     }
-    FramelessWindow::closeEvent(event);
+    // 关主窗口先确认（CC 要求）：没任务也要确认；有任务/下载时
+    // 写清正在跑什么、关了会停。取消则窗口保留，什么都不停。
+    event->ignore();
+    if (m_closeDialogOpen) {
+        return;
+    }
+    const QString task = m_bridge ? m_bridge->currentTaskDescription()
+                                  : QString();
+    const QStringList downloads =
+        m_bridge ? m_bridge->activeDownloadDescriptions() : QStringList();
+    QString message;
+    if (task.isEmpty() && downloads.isEmpty()) {
+        message = tr("确定要关闭 MatteBox 吗？");
+    } else {
+        QStringList lines;
+        if (!task.isEmpty()) {
+            lines.append(tr("正在跑的任务：%1").arg(task));
+        }
+        for (const QString &download : downloads) {
+            lines.append(tr("正在下载的模型：%1").arg(download));
+        }
+        message = lines.join(QStringLiteral("\n")) +
+                  tr("\n\n关了会停掉上面的任务和下载。已下载的部分会保留，"
+                     "下次能断点续传；任务的半成品不完整，别当正式结果用。");
+    }
+    m_closeDialogOpen = true;
+    auto *dialog = AppDialog::choice(
+        this, tr("关闭 MatteBox"), message, tr("关闭"),
+        [this] {
+            m_closeConfirmed = true;
+            close();
+        },
+        tr("取消"), [] {});
+    if (!dialog) {
+        m_closeDialogOpen = false;
+        return;
+    }
+    // 点外面/按 Esc 关掉弹窗不走回调：靠 destroyed 复位，
+    // 不然下次关窗弹窗再也出不来。
+    connect(dialog, &QObject::destroyed, this,
+            [this] { m_closeDialogOpen = false; });
 }
 
 void MatteBoxMainWindow::onBridgeError(const QString &message) {

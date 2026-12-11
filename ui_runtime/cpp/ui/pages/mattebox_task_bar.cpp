@@ -1,6 +1,7 @@
 // MatteBox：停止 + 导出日志任务栏实现。见 mattebox_task_bar.h。
 
 #include "mattebox_task_bar.h"
+#include "mattebox_page_utils.h"
 
 #include "../../runtime/mattebox_bridge_client.h"
 #include "../../runtime/mattebox_error_log.h"
@@ -103,7 +104,8 @@ void MatteTaskBar::onStopFinished(bool ok, const QJsonObject &payload) {
     if (!m_statusLabel) {
         return;
     }
-    const QString message = payload.value(QStringLiteral("message")).toString();
+    const QString message = PageShared::displayText(
+                    payload.value(QStringLiteral("message")).toString());
     if (ok) {
         // 桥的 stopTask 回包：message 已经是中文人话，带着半成品位置。
         m_statusLabel->setText(message.isEmpty() ? tr("已停止。")

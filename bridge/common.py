@@ -152,6 +152,13 @@ def require_model(model_id):
     return model, path
 
 
+def _short(value):
+    """报错里引用用户给的值：截断，别把一万位数字/超长字符串整段
+    塞进错误消息（界面弹框会被撑爆，日志也刷屏）。"""
+    text = repr(value)
+    return text if len(text) <= 60 else text[:57] + "…"
+
+
 def _as_int(params, key, default, minimum, maximum, label):
     """取整型参数：不是数字、超出范围都报清楚错，不让它在后面炸成
     INTERNAL_ERROR 或静默变成别的值。
@@ -160,25 +167,26 @@ def _as_int(params, key, default, minimum, maximum, label):
     raw = params.get(key, default)
     if isinstance(raw, bool):
         raise BridgeError("PARAM_INVALID",
-                          "参数 %s 不是整数：收到的是布尔值 %r，请改成 %d 到 %d 之间的整数。"
-                          % (label, raw, minimum, maximum))
+                          "参数 %s 不是整数：收到的是布尔值 %s，请改成 %d 到 %d 之间的整数。"
+                          % (label, _short(raw), minimum, maximum))
     if isinstance(raw, float) and not (raw == raw and abs(raw) != float("inf")):
         raise BridgeError("PARAM_INVALID",
-                          "参数 %s 不是有限数字：%r。" % (label, raw))
+                          "参数 %s 不是有限数字：%s，请改成 %d 到 %d 之间的整数。"
+                          % (label, _short(raw), minimum, maximum))
     if isinstance(raw, float) and not raw.is_integer():
         raise BridgeError("PARAM_INVALID",
-                          "参数 %s 必须是整数，收到的是小数 %r，请改成 %d 到 %d 之间的整数。"
-                          % (label, raw, minimum, maximum))
+                          "参数 %s 必须是整数，收到的是小数 %s，请改成 %d 到 %d 之间的整数。"
+                          % (label, _short(raw), minimum, maximum))
     try:
         value = int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise BridgeError("PARAM_INVALID",
-                          "参数 %s 不是数字：%r，请改成 %d 到 %d 之间的整数。"
-                          % (label, raw, minimum, maximum))
+                          "参数 %s 不是数字：%s，请改成 %d 到 %d 之间的整数。"
+                          % (label, _short(raw), minimum, maximum))
     if value < minimum or value > maximum:
         raise BridgeError("PARAM_INVALID",
-                          "参数 %s 超出范围：%d，只能在 %d 到 %d 之间。"
-                          % (label, value, minimum, maximum))
+                          "参数 %s 超出范围：%s，只能在 %d 到 %d 之间。"
+                          % (label, _short(value), minimum, maximum))
     return value
 
 
@@ -186,19 +194,24 @@ def _as_float(params, key, default, minimum, maximum, label):
     raw = params.get(key, default)
     if isinstance(raw, bool):
         raise BridgeError("PARAM_INVALID",
-                          "参数 %s 不是数字：收到的是布尔值 %r。" % (label, raw))
+                          "参数 %s 不是数字：收到的是布尔值 %s，请改成 %s 到 %s 之间的数字。"
+                          % (label, _short(raw), minimum, maximum))
     try:
         value = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError：10**400 这种极大整数 float() 会溢出，
+        # 以前冒泡成英文 INTERNAL_ERROR，现在报中文人话。
         raise BridgeError("PARAM_INVALID",
-                          "参数 %s 不是数字：%r。" % (label, raw))
+                          "参数 %s 不是数字（或大得离谱）：%s，请改成 %s 到 %s 之间的数字。"
+                          % (label, _short(raw), minimum, maximum))
     if value != value or abs(value) == float("inf"):
         raise BridgeError("PARAM_INVALID",
-                          "参数 %s 不是有限数字：%r。" % (label, raw))
+                          "参数 %s 不是有限数字：%s，请改成 %s 到 %s 之间的数字。"
+                          % (label, _short(raw), minimum, maximum))
     if value < minimum or value > maximum:
         raise BridgeError("PARAM_INVALID",
                           "参数 %s 超出范围：%s，只能在 %s 到 %s 之间。"
-                          % (label, value, minimum, maximum))
+                          % (label, _short(value), minimum, maximum))
     return value
 
 

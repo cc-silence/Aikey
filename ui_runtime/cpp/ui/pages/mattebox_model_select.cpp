@@ -19,6 +19,9 @@ int fillInstalledModels(OptionSelect *combo, const QJsonArray &models,
     // （supported==false）一律不列——以前列出来还标“（未下载）”，
     // 用户选了才报错，是假可选。现在一个都没装就返回 0，页面显示
     // “未安装模型，去模型管理下载”的提示行。
+    // 刷新时保住用户当前选的那个（下载完自动刷新不能把选择跳回
+    // 上次存的）；当前选的没了才回落到存档的 savedId。
+    const QString keepId = combo->currentData().toString();
     combo->clear();
     int count = 0;
     for (const QJsonValue &v : models) {
@@ -44,7 +47,8 @@ int fillInstalledModels(OptionSelect *combo, const QJsonArray &models,
             combo->setItemData(index, remark, Qt::ToolTipRole);
         }
         ++count;
-        if (m.value(QStringLiteral("id")).toString() == savedId) {
+        const QString id = m.value(QStringLiteral("id")).toString();
+        if (id == keepId || (keepId.isEmpty() && id == savedId)) {
             combo->setCurrentIndex(combo->count() - 1);
         }
     }

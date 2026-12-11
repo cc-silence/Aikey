@@ -26,6 +26,8 @@ class SelectPage final : public QWidget {
 public:
     explicit SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                         QWidget *parent = nullptr);
+    // 模型下载完主窗口调它立刻刷新下拉（并发短查询，任务跑着也能刷）。
+    void refreshModels();
 
 signals:
     // 没装模型时提示行里的“打开模型管理”按钮点的：主窗口接住开弹窗。
@@ -61,7 +63,6 @@ private:
     void saveParams();
     void savePoints();
     void loadPoints();
-    void refreshModels();
     MatteboxBridgeClient *m_bridge = nullptr;
     MatteBoxProjectPtr m_project;
     // 界面重设计：打点画布换成 CompareViewer（单窗口看原片打点，
@@ -87,5 +88,6 @@ private:
     QList<QPoint> m_fgPoints;
     QList<QPoint> m_bgPoints;
     int m_pendingRequest = -1;
+    int m_modelsRequest = -1;  // 读模型列表的并发查询 id（不占任务位）
     QString m_pendingAction;
 };

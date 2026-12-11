@@ -1,6 +1,7 @@
 // 精修页实现：ViTMatte 修 alpha。
 
 #include "mattebox_page_refine.h"
+#include "../windows/mattebox_shortcuts.h"
 #include "mattebox_page_utils.h"
 #include "mattebox_param_card.h"
 #include "mattebox_model_select.h"
@@ -130,15 +131,25 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     // 工具快捷键真接上（以前 tooltip 写 B/E/Ctrl+Z 但没注册，按了没反应；
     // I/J 的工具本版置灰，不给快捷键）。
     {
-        auto addToolShortcut = [this](const QString &seq, const QString &id) {
-            auto *sc = new QShortcut(QKeySequence(seq), this);
+        // 键位走登记表（MatteboxShortcuts），快捷键设置里改了这里跟着变；
+        // 以前硬编码 B/E/Ctrl+Z，表里还没这三行，对不上。
+        auto addToolShortcut = [this](const QString &actionId, const QString &id) {
+            const QKeySequence seq = MatteboxShortcuts::sequence(actionId);
+            if (seq.isEmpty()) {
+                return;
+            }
+            auto *sc = new QShortcut(seq, this);
             connect(sc, &QShortcut::activated, this,
                     [this, id] { m_viewer->setCurrentTool(id); });
         };
-        addToolShortcut(QStringLiteral("B"), QStringLiteral("brush"));
-        addToolShortcut(QStringLiteral("E"), QStringLiteral("eraser"));
-        auto *undo = new QShortcut(QKeySequence(QStringLiteral("Ctrl+Z")), this);
-        connect(undo, &QShortcut::activated, this, &RefinePage::onUndoClicked);
+        addToolShortcut(QStringLiteral("brush"), QStringLiteral("brush"));
+        addToolShortcut(QStringLiteral("eraser"), QStringLiteral("eraser"));
+        const QKeySequence undoSeq =
+            MatteboxShortcuts::sequence(QStringLiteral("undo"));
+        if (!undoSeq.isEmpty()) {
+            auto *undo = new QShortcut(undoSeq, this);
+            connect(undo, &QShortcut::activated, this, &RefinePage::onUndoClicked);
+        }
     }
     connect(m_viewer, &PageShared::CompareViewer::trimapChanged, this,
             &RefinePage::onTrimapChanged);
@@ -176,7 +187,8 @@ RefinePage::RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     connect(m_bridge, &MatteboxBridgeClient::pauseFinished, this,
             [this](bool ok, const QJsonObject &payload) {
                 const QString state = payload.value(QStringLiteral("state")).toString();
-                const QString message = payload.value(QStringLiteral("message")).toString();
+                const QString message = PageShared::displayText(
+                    payload.value(QStringLiteral("message")).toString());
                 if (ok && state == QStringLiteral("paused")) {
                     m_timeline->setPrimaryState(PageShared::TimelineBar::PrimaryPaused);
                 } else if (ok && state == QStringLiteral("running")) {
@@ -497,16 +509,21 @@ void RefinePage::saveParams() {
 }
 
 void RefinePage::refreshModels() {
-    if (m_pendingRequest != -1) {
+    if (m_modelsRequest != -1) {
         return;
     }
+    // 并发短查询：长任务跑着也能读模型列表（下载完立刻刷新下拉），
+    // 不占 m_pendingRequest 的任务位，也不动 busy 状态。
     PageShared::sendWithRetry(this, [this] {
-        if (m_pendingRequest != -1 || !m_bridge->isRunning()) {
-            return 0;  // 有别的请求在跑，或桥没起来：别发也别重试
+        if (m_modelsRequest != -1) {
+            return 0;
         }
-        m_pendingAction = QStringLiteral("loadModels");
-        m_pendingRequest = m_bridge->sendRequest(QStringLiteral("getModelStatus"), {});
-        return m_pendingRequest;
+        if (!m_bridge->isRunning()) {
+            return -1;  // 桥还没起来：等一下重试
+        }
+        m_modelsRequest =
+            m_bridge->sendQueryRequest(QStringLiteral("getModelStatus"), {});
+        return m_modelsRequest;
     });
 }
 
@@ -765,12 +782,8 @@ void RefinePage::onBridgeEvent(const QString &name, const QJsonObject &data) {
 }
 
 void RefinePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &payload) {
-    if (id != m_pendingRequest) {
-        return;
-    }
-    m_pendingRequest = -1;
-    setBusy(false);
-    if (m_pendingAction == QStringLiteral("loadModels")) {
+    if (id == m_modelsRequest) {
+        m_modelsRequest = -1;
         if (!ok) {
             MatteBoxErrorLog::recordError(QStringLiteral("refine"),
                                          tr("读模型列表"), payload);
@@ -783,10 +796,17 @@ void RefinePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
             // 显示提示行（不是模型条目），“对这帧精修”也禁用。
             const int installedCount = PageShared::applyInstalledModels(
                 m_modelCombo, models, QStringLiteral("vitmatte"), saved, m_modelHint);
-            m_timeline->setPrimaryEnabled(installedCount > 0);
+            if (m_pendingRequest == -1) {
+                m_timeline->setPrimaryEnabled(installedCount > 0);
+            }
         }
         return;
     }
+    if (id != m_pendingRequest) {
+        return;
+    }
+    m_pendingRequest = -1;
+    setBusy(false);
     if (m_pendingAction == QStringLiteral("applyRefined")) {
         if (!ok) {
             if (payload.value(QStringLiteral("code")).toString() ==

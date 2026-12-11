@@ -28,6 +28,9 @@ void setSettingsValue(const QString &key, const QVariant &value);
 QHBoxLayout *labeledRow(const QString &label, QWidget *control,
                         const QString &tooltip = QString());
 QString bridgeErrorText(const QJsonObject &error);
+// 桥回来的文字里偶尔带字面 \n（两个字符，不是换行）：显示前还原成
+// 真换行，别让用户在报错里看到 \n。所有直接显示桥文字的地方都过它。
+QString displayText(const QString &text);
 void sendWithRetry(QWidget *owner, const std::function<int()> &trySend);
 // 导出日志（各页/弹窗共用的收尾：调 MatteBoxErrorLog::exportLog，
 // 有消息就写进状态栏；空字符串 = 用户在保存框里点了取消，状态不动）。

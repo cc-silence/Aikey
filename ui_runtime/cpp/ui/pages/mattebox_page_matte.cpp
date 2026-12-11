@@ -333,8 +333,9 @@ MattePage::MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
         saveParams();
         m_statusLabel->setText(tr("已保存"));
     });
-    auto *startShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+R")), this);
-    connect(startShortcut, &QShortcut::activated, this, &MattePage::onMatteClicked);
+    // 开始抠像和粗选页开始跟踪共用登记表里的 track 键（默认 Ctrl+R）：
+    // 以前这里硬编码，用户改了键粗选页变了、抠像页不变，表里也只写跟踪。
+    addShortcut(QStringLiteral("track"), false, [this] { onMatteClicked(); });
     loadParams();
     // B7：预设从桥的 getDefaults 读（loadModels 回来后接着问），
     // 别在界面里另写一份硬编码，否则两边迟早漂移。
@@ -479,16 +480,21 @@ void MattePage::saveParams() {
 }
 
 void MattePage::refreshModels() {
-    if (m_pendingRequest != -1) {
+    if (m_modelsRequest != -1) {
         return;
     }
+    // 并发短查询：长任务跑着也能读模型列表（下载完立刻刷新下拉），
+    // 不占 m_pendingRequest 的任务位，也不动 busy 状态。
     PageShared::sendWithRetry(this, [this] {
-        if (m_pendingRequest != -1 || !m_bridge->isRunning()) {
-            return 0;  // 有别的请求在跑，或桥没起来：别发也别重试
+        if (m_modelsRequest != -1) {
+            return 0;
         }
-        m_pendingAction = QStringLiteral("loadModels");
-        m_pendingRequest = m_bridge->sendRequest(QStringLiteral("getModelStatus"), {});
-        return m_pendingRequest;
+        if (!m_bridge->isRunning()) {
+            return -1;  // 桥还没起来：等一下重试
+        }
+        m_modelsRequest =
+            m_bridge->sendQueryRequest(QStringLiteral("getModelStatus"), {});
+        return m_modelsRequest;
     });
 }
 
@@ -663,7 +669,8 @@ void MattePage::onResumeClicked() {
 
 void MattePage::onPauseFinished(bool ok, const QJsonObject &payload) {
     const QString state = payload.value(QStringLiteral("state")).toString();
-    const QString message = payload.value(QStringLiteral("message")).toString();
+    const QString message = PageShared::displayText(
+                    payload.value(QStringLiteral("message")).toString());
     if (!ok) {
         // 15 秒没回 / 桥退了：按钮状态不动，用户再点一次。
         m_statusLabel->setText(message.isEmpty() ? tr("暂停/继续没确认，再点一次试试。")
@@ -748,6 +755,33 @@ void MattePage::setChannel(int channel) {
 }
 
 void MattePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &payload) {
+    if (id == m_modelsRequest) {
+        m_modelsRequest = -1;
+        if (!ok) {
+            MatteBoxErrorLog::recordError(QStringLiteral("matte"),
+                                         tr("读模型列表"), payload);
+        }
+        if (ok) {
+            const QJsonArray models = payload.value(QStringLiteral("models")).toArray();
+            // CC 2026-12-10 确认：下拉只列已下载的模型。applyInstalledModels
+            // 一次做完填下拉 + 提示行显隐（一个都没装时显示提示行，
+            // 而不是把“（未下载）”的条目列出来当可选）。
+            const int installedCount = PageShared::applyInstalledModels(
+                m_modelCombo, models, QStringLiteral("matanyone2"),
+                PageShared::settingsValue("mattebox/matte/model",
+                                          "matanyone2").toString(),
+                m_modelHint);
+            if (m_pendingRequest == -1) {
+                m_timeline->setPrimaryEnabled(installedCount > 0);
+            }
+            // 模型读回来了，接着问桥要预设（getDefaults）：预设不能在
+            // 界面里硬编码，见 loadPresets。
+            if (m_presets.isEmpty()) {
+                loadPresets();
+            }
+        }
+        return;
+    }
     if (id != m_pendingRequest) {
         return;
     }
@@ -763,28 +797,6 @@ void MattePage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &payl
             MatteBoxErrorLog::recordError(QStringLiteral("matte"),
                                          tr("读预设"), payload);
             m_statusLabel->setText(tr("预设没读到：%1").arg(PageShared::bridgeErrorText(payload)));
-        }
-        return;
-    }
-    if (m_pendingAction == QStringLiteral("loadModels")) {
-        if (!ok) {
-            MatteBoxErrorLog::recordError(QStringLiteral("matte"),
-                                         tr("读模型列表"), payload);
-        }
-        if (ok) {
-            const QJsonArray models = payload.value(QStringLiteral("models")).toArray();
-            // CC 2026-12-10 确认：下拉只列已下载的模型。applyInstalledModels
-            // 一次做完填下拉 + 提示行显隐（一个都没装时显示提示行，
-            // 而不是把“（未下载）”的条目列出来当可选）。
-            const int installedCount = PageShared::applyInstalledModels(
-                m_modelCombo, models, QStringLiteral("matanyone2"),
-                PageShared::settingsValue("mattebox/matte/model",
-                                          "matanyone2").toString(),
-                m_modelHint);
-            m_timeline->setPrimaryEnabled(installedCount > 0);
-            // 模型读回来了，接着问桥要预设（getDefaults）：预设不能在
-            // 界面里硬编码，见 loadPresets。
-            loadPresets();
         }
         return;
     }

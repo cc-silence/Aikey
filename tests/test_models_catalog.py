@@ -20,10 +20,10 @@ class TestCatalog(unittest.TestCase):
         for m in MODELS:
             for f in ("id", "module", "name", "file", "remark", "license"):
                 self.assertTrue(m.get(f), f"{m.get('id')} 缺字段 {f}")
-            # 手动下载的三个不给 url 是设计如此，不是缺失：
-            # mematte_vitb 只有 Google Drive；videomama 是文件夹下载，
-            # 仓库主页不是文件链接；birefnet 同理，仓库主页下到的是 HTML。
-            if m["id"] not in ("mematte_vitb", "videomama", "birefnet"):
+            # 手动下载的两个不给 url 是设计如此，不是缺失：
+            # mematte_vitb 只有 Google Drive；videomama 是文件夹下载。
+            # birefnet 已找到官方 GitHub release 直链，不再手动。
+            if m["id"] not in ("mematte_vitb", "videomama"):
                 self.assertTrue(m.get("url"), f"{m['id']} 缺下载地址")
                 self.assertTrue(m["url"].startswith("http"),
                                 f"{m['id']} 的下载地址不是 http(s)：{m['url']}")
@@ -65,9 +65,15 @@ class TestCatalog(unittest.TestCase):
         self.assertFalse(by_id("sam2.1_hiera_base_plus")["gated"])
 
     def test_mirror_url_pattern(self):
+        # 国内镜像两种：HF 模型走 hf-mirror.com；GitHub release 模型
+        # （MatAnyone2/RVM）走 gh-proxy/ghfast 加速前缀。
         for m in MODELS:
             if m.get("mirror_url"):
-                self.assertIn("hf-mirror.com", m["mirror_url"])
+                self.assertTrue(
+                    "hf-mirror.com" in m["mirror_url"]
+                    or "gh-proxy.com" in m["mirror_url"]
+                    or "ghfast.top" in m["mirror_url"],
+                    f"{m['id']} 的国内镜像不是已知镜像：{m['mirror_url']}")
 
     def test_unknown_id_returns_none(self):
         self.assertIsNone(by_id("not_a_model"))

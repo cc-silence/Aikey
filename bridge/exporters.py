@@ -41,19 +41,52 @@ class ExportStopped(Exception):
         self.written = written
 
 
-def _check_stop_event(stop_event, written=0):
+def _fps_str(fps):
+    """帧率写给 ffmpeg 的字符串：23.976 / 29.97 原样保留，
+    25.0 写成 25（别写 25.0 让日志看着别扭）。"""
+    value = float(fps)
+    if value == int(value):
+        return str(int(value))
+    return ("%.6f" % value).rstrip("0").rstrip(".")
+
+
+def _check_stop_event(stop_event, written=0, pause_check=None):
+    # 暂停时逐帧在这里等（桥内写帧的真暂停）；等的时候继续看停止，
+    # 暂停中点停止要能立刻停，不能等用户先点继续。
+    import time
+    while pause_check is not None and pause_check():
+        if stop_event is not None and stop_event.is_set():
+            raise ExportStopped(written)
+        time.sleep(0.1)
     if stop_event is not None and stop_event.is_set():
         raise ExportStopped(written)
 
 
-def _run_ffmpeg(cmd, stop_event=None, label="导出"):
+def _suspend_pid(pid, suspend):
+    """冻/解冻 ffmpeg 子进程（导出暂停用）：Windows 走 win_process
+    冻整棵树，Linux 发 SIGSTOP/SIGCONT。失败不抛——暂停检查循环
+    还在，解冻失败时上层停止逻辑会杀掉它。"""
+    import os as _os
+    try:
+        if _os.name == "nt":
+            from win_process import resume_process_tree, suspend_process_tree
+            (suspend_process_tree if suspend else resume_process_tree)(pid)
+        else:
+            import signal as _signal
+            _os.kill(pid, _signal.SIGSTOP if suspend else _signal.SIGCONT)
+    except Exception:
+        pass
+
+
+def _run_ffmpeg(cmd, stop_event=None, label="导出", pause_check=None):
     """跑 ffmpeg，能被停止打断：轮询等它，停了就杀掉、删掉半截输出。
     没人能停它时（stop_event 是 None，比如测试）就走原来的
     subprocess.run，行为和以前一模一样。"""
-    if stop_event is None:
+    if stop_event is None and pause_check is None:
         return subprocess.run(cmd, capture_output=True, text=True)
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True)
+    frozen = False
     try:
         import time
         while True:
@@ -61,7 +94,20 @@ def _run_ffmpeg(cmd, stop_event=None, label="导出"):
                 out, err = proc.communicate(timeout=0.2)
                 return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
             except subprocess.TimeoutExpired:
+                # 导出暂停：ffmpeg 子进程也要冻住，不然界面说暂停了、
+                # 后台还在全速编码；继续时解冻。停止优先于暂停。
+                if pause_check is not None:
+                    if pause_check() and not frozen and not (
+                            stop_event is not None and stop_event.is_set()):
+                        _suspend_pid(proc.pid, True)
+                        frozen = True
+                    elif not pause_check() and frozen:
+                        _suspend_pid(proc.pid, False)
+                        frozen = False
                 if stop_event is not None and stop_event.is_set():
+                    if frozen:
+                        _suspend_pid(proc.pid, False)
+                        frozen = False
                     try:
                         proc.terminate()
                         proc.wait(timeout=3)
@@ -161,7 +207,7 @@ def _load_pair(fg_path, al_path):
 
 
 def write_png_sequence(fg_files, alpha_files, out_dir, prefix, start=0,
-                       which="both", stop_event=None):
+                       which="both", stop_event=None, pause_check=None):
     """fg_files / alpha_files：排好序的 PNG 文件路径列表。
     一帧一帧读、写、释放，不把整段片子全读进内存
     （10 秒 1080p 全读进来要 1.4 GB 以上，4K 更会爆内存）。
@@ -188,7 +234,7 @@ def write_png_sequence(fg_files, alpha_files, out_dir, prefix, start=0,
              else [(p, None) for p in fg_files] if which == "fg"
              else [(None, p) for p in alpha_files])
     for i, (fg_path, al_path) in enumerate(pairs):
-        _check_stop_event(stop_event, len(written))
+        _check_stop_event(stop_event, len(written), pause_check)
         from PIL import Image as _Image
         import numpy as _np
         idx = start + i
@@ -214,7 +260,7 @@ def write_png_sequence(fg_files, alpha_files, out_dir, prefix, start=0,
 
 def write_exr_sequence(fg_files, alpha_files, out_dir, prefix,
                        bit_depth="16f", compression="ZIP", dwa_quality=45,
-                       start=0, stop_event=None):
+                       start=0, stop_event=None, pause_check=None):
     """写 EXR 序列（RGBA 半浮点/全浮点）。需要 OpenEXR，没装就报清楚错。
     一帧一帧读、写、释放，不把整段片子全读进内存。
     bit_depth 只能是 16f 或 32f，别的直接报错，不静默当成 32f。"""
@@ -243,7 +289,7 @@ def write_exr_sequence(fg_files, alpha_files, out_dir, prefix,
                   else Imath.PixelType(Imath.PixelType.FLOAT))
     written = []
     for i, (fg_path, al_path) in enumerate(zip(fg_files, alpha_files)):
-        _check_stop_event(stop_event, len(written))
+        _check_stop_event(stop_event, len(written), pause_check)
         fg, al = _load_pair(fg_path, al_path)
         fg = np.asarray(fg, dtype=np.float32) / 255.0
         al = np.asarray(al, dtype=np.float32) / 255.0
@@ -328,7 +374,8 @@ def _first_frame_number(pattern, files):
 
 
 def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25,
-                       stop_event=None, in_frame=0, out_frame=-1):
+                       stop_event=None, pause_check=None,
+                       in_frame=0, out_frame=-1):
     """前景 + alpha 序列 → MP4 合成预览（只看效果，不当正式输出）。
     黑底上合成，方便一眼看边缘和漏抠；不走 ProRes 那条重编码。
     R14-3：以前黑底是 `color=black` 不写尺寸——ffmpeg 的 color 源
@@ -359,9 +406,9 @@ def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25,
     start = _first_frame_number(fg_pattern, first_files) + in_frame
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
            "-start_number", str(start),
-           "-framerate", str(fps), "-i", fg_pattern,
+           "-framerate", _fps_str(fps), "-i", fg_pattern,
            "-start_number", str(_first_frame_number(alpha_pattern, alpha_files) + in_frame),
-           "-framerate", str(fps), "-i", alpha_pattern,
+           "-framerate", _fps_str(fps), "-i", alpha_pattern,
             "-filter_complex",
             "[0:v][1:v]alphamerge[fg];"
             "color=black:s=%dx%d[bg];"
@@ -373,7 +420,7 @@ def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25,
             out_path,
             ]
     try:
-        result = _run_ffmpeg(cmd, stop_event=stop_event, label="MP4 预览")
+        result = _run_ffmpeg(cmd, stop_event=stop_event, pause_check=pause_check, label="MP4 预览")
     except ExportStopped:
         # 停了：半截 MP4 不能留着当“预览完成”，删掉它。
         try:
@@ -398,7 +445,8 @@ def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25,
 
 
 def export_prores4444(fg_pattern, alpha_pattern, out_path, fps=25,
-                      stop_event=None, in_frame=0, out_frame=-1):
+                      stop_event=None, pause_check=None,
+                      in_frame=0, out_frame=-1):
     """前景 + alpha 序列 → ProRes 4444 MOV（带 alpha）。
     命令与 matting-pipeline/scripts/export_prores.py 一致。
     先检查两路序列确实存在且帧数一致，ffmpeg 报错才说得清。
@@ -415,9 +463,9 @@ def export_prores4444(fg_pattern, alpha_pattern, out_path, fps=25,
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
         "-start_number", str(_first_frame_number(fg_pattern, seq_files["前景"]) + in_frame),
-        "-framerate", str(fps), "-i", fg_pattern,
+        "-framerate", _fps_str(fps), "-i", fg_pattern,
         "-start_number", str(_first_frame_number(alpha_pattern, seq_files["alpha"]) + in_frame),
-        "-framerate", str(fps), "-i", alpha_pattern,
+        "-framerate", _fps_str(fps), "-i", alpha_pattern,
             "-filter_complex", "[0:v][1:v]alphamerge[out]",
             "-map", "[out]"]
     if out_frame >= 0 and out_frame >= in_frame:
@@ -427,7 +475,7 @@ def export_prores4444(fg_pattern, alpha_pattern, out_path, fps=25,
             out_path,
     ]
     try:
-        result = _run_ffmpeg(cmd, stop_event=stop_event, label="ProRes 导出")
+        result = _run_ffmpeg(cmd, stop_event=stop_event, pause_check=pause_check, label="ProRes 导出")
     except ExportStopped:
         # 停了：半截 MOV 不能留着当“导出完成”，删掉它。
         try:

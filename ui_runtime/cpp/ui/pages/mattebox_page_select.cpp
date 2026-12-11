@@ -195,7 +195,8 @@ SelectPage::SelectPage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
     connect(m_bridge, &MatteboxBridgeClient::pauseFinished, this,
             [this](bool ok, const QJsonObject &payload) {
                 const QString state = payload.value(QStringLiteral("state")).toString();
-                const QString message = payload.value(QStringLiteral("message")).toString();
+                const QString message = PageShared::displayText(
+                    payload.value(QStringLiteral("message")).toString());
                 if (ok && state == QStringLiteral("paused")) {
                     m_timeline->setPrimaryState(PageShared::TimelineBar::PrimaryPaused);
                 } else if (ok && state == QStringLiteral("running")) {
@@ -395,16 +396,21 @@ void SelectPage::loadPoints() {
 }
 
 void SelectPage::refreshModels() {
-    if (m_pendingRequest != -1) {
+    if (m_modelsRequest != -1) {
         return;
     }
+    // 并发短查询：长任务跑着也能读模型列表（下载完立刻刷新下拉），
+    // 不占 m_pendingRequest 的任务位，也不动 busy 状态。
     PageShared::sendWithRetry(this, [this] {
-        if (m_pendingRequest != -1 || !m_bridge->isRunning()) {
-            return 0;  // 有别的请求在跑，或桥没起来：别发也别重试
+        if (m_modelsRequest != -1) {
+            return 0;
         }
-        m_pendingAction = QStringLiteral("loadModels");
-        m_pendingRequest = m_bridge->sendRequest(QStringLiteral("getModelStatus"), {});
-        return m_pendingRequest;
+        if (!m_bridge->isRunning()) {
+            return -1;  // 桥还没起来：等一下重试
+        }
+        m_modelsRequest =
+            m_bridge->sendQueryRequest(QStringLiteral("getModelStatus"), {});
+        return m_modelsRequest;
     });
 }
 
@@ -705,12 +711,8 @@ void SelectPage::setBusy(bool busy) {
 }
 
 void SelectPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &payload) {
-    if (id != m_pendingRequest) {
-        return;
-    }
-    m_pendingRequest = -1;
-    setBusy(false);
-    if (m_pendingAction == QStringLiteral("loadModels")) {
+    if (id == m_modelsRequest) {
+        m_modelsRequest = -1;
         if (!ok) {
             MatteBoxErrorLog::recordError(QStringLiteral("select"),
                                          tr("读模型列表"), payload);
@@ -723,10 +725,17 @@ void SelectPage::onBridgeRequestFinished(int id, bool ok, const QJsonObject &pay
             // “开始跟踪”也禁用（时间轴主按钮）。
             const int installedCount = PageShared::applyInstalledModels(
                 m_modelCombo, models, QStringLiteral("sam2"), saved, m_modelHint);
-            m_timeline->setPrimaryEnabled(installedCount > 0);
+            if (m_pendingRequest == -1) {
+                m_timeline->setPrimaryEnabled(installedCount > 0);
+            }
         }
         return;
     }
+    if (id != m_pendingRequest) {
+        return;
+    }
+    m_pendingRequest = -1;
+    setBusy(false);
     if (!ok) {
         if (payload.value(QStringLiteral("code")).toString() ==
             QStringLiteral("TASK_STOPPED")) {

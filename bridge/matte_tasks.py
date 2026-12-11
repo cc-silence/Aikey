@@ -59,9 +59,12 @@ def _check_points_labels_box(params, frame_dir):
                                   "第 %d 个点不是 [x, y] 两个数字：%r。" % (i, pt))
             try:
                 x, y = float(pt[0]), float(pt[1])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 raise BridgeError("PARAM_INVALID",
                                   "第 %d 个点不是数字：%r。" % (i, pt))
+            if x != x or y != y or abs(x) == float("inf") or abs(y) == float("inf"):
+                raise BridgeError("PARAM_INVALID",
+                                  "第 %d 个点不是有限数字：%r，点要落在画面里。" % (i, pt))
             if size and not (0 <= x < size[0] and 0 <= y < size[1]):
                 raise BridgeError(
                     "PARAM_INVALID",
@@ -74,8 +77,11 @@ def _check_points_labels_box(params, frame_dir):
                               "框选 box 必须是 [x1, y1, x2, y2] 四个数字：%r。" % (box,))
         try:
             x1, y1, x2, y2 = (float(v) for v in box)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise BridgeError("PARAM_INVALID", "框选 box 里有不是数字的：%r。" % (box,))
+        if any(v != v or abs(v) == float("inf") for v in (x1, y1, x2, y2)):
+            raise BridgeError("PARAM_INVALID",
+                              "框选 box 里有不是有限数字的：%r，框要落在画面里。" % (box,))
         if not (x1 < x2 and y1 < y2):
             raise BridgeError("PARAM_INVALID",
                               "框选不对：x1 必须小于 x2、y1 必须小于 y2，收到的是 %r。" % (box,))
@@ -100,7 +106,7 @@ def do_sam2_track(params):
         if _vh is not None and int(_vh) < 0:
             raise BridgeError("PARAM_INVALID",
                               "video_height 不能是负数：%s。" % (_vh,))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise BridgeError("PARAM_INVALID",
                           "video_width / video_height 不是数字：%s x %s。"
                           % (_vw, _vh))
@@ -123,7 +129,7 @@ def do_sam2_track(params):
     if not _frames:
         raise BridgeError(
             "NO_FRAME_DIR",
-            "帧文件夹里一帧都没有：%s\\n先在导入页重新导入一次视频。" % frame_dir)
+            "帧文件夹里一帧都没有：%s\n先在导入页重新导入一次视频。" % frame_dir)
     if frame_idx >= len(_frames):
         raise BridgeError(
             "PARAM_INVALID",
@@ -151,8 +157,11 @@ def do_sam2_track(params):
     try:
         target_w = int(target_w) if target_w else 0
         target_h = int(target_h) if target_h else 0
-    except (TypeError, ValueError):
-        target_w = target_h = 0
+    except (TypeError, ValueError, OverflowError):
+        raise BridgeError("PARAM_INVALID",
+                          "video_width / video_height 不是数字：%s x %s。"
+                          % (params.get("video_width"),
+                             params.get("video_height")))
     if target_w < 0 or target_h < 0:
         raise BridgeError("PARAM_INVALID",
                           "video_width / video_height 不能是负数：%s x %s。"
@@ -228,9 +237,9 @@ def _synth_matte_input_video(frame_dir, video, fps):
             "帧文件夹里一帧都没有：先在导入页重新导入一次视频。")
     try:
         fps_f = float(fps) if fps else 25.0
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         fps_f = 25.0
-    if fps_f <= 0:
+    if fps_f <= 0 or fps_f != fps_f or abs(fps_f) == float("inf"):
         fps_f = 25.0
     try:
         newest = max(os.path.getmtime(f) for f in frames)
@@ -294,7 +303,7 @@ def _synth_matte_input_video(frame_dir, video, fps):
                 vw.release()
                 raise BridgeError(
                     "VIDEO_EXTRACT_FAILED",
-                    "第 %d 帧读不出来，没法拼临时视频：%s\\n"
+                    "第 %d 帧读不出来，没法拼临时视频：%s\n"
                     "先在导入页重新导入一次。" % (i, f))
             vw.write(img)
         vw.release()
@@ -309,7 +318,7 @@ def _synth_matte_input_video(frame_dir, video, fps):
         raise BridgeError(
             "NO_EXTRACT_TOOL",
             "导入截了范围，抠像要先拼一段临时视频，但没有 ffmpeg 也没有 "
-            "OpenCV。%s\\n要么装 ffmpeg，要么回导入页选整段再跟踪。"
+            "OpenCV。%s\n要么装 ffmpeg，要么回导入页选整段再跟踪。"
             % ffmpeg_err)
 
 
@@ -333,7 +342,7 @@ def do_matanyone2_matte(params):
                           "参数 最大边 必须是整数，收到的是：%r。" % (max_size,))
     try:
         max_size = int(max_size)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise BridgeError("PARAM_INVALID", "参数 最大边 不是数字：%r。" % (max_size,))
     if max_size != -1 and max_size < 64:
         raise BridgeError("PARAM_INVALID",

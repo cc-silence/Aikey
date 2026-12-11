@@ -1977,3 +1977,43 @@ PNG + .ico；`icons/ui/light|dark` 建空目录（glob 找不到文件也能编�
   （桥回中文提示）、快捷键表个别条目与实际不完全一致。
 - 未验证：Windows 编译、5060 Ti 推理、真实素材抠像质量、
   真实拖入。
+
+## 2026-12-11 19:44 轮（审计剩余 6 条全修 + 国内源 + 下载状态显眼）
+
+- 下载中状态：暂停/取消放大到 46×40、蓝底/红底、暂停中绿底播放图标，
+  模型名加粗，进度行“正在下载 · % · 已下/总量 · 速度”（截图 68）。
+- 国内源逐个核对：SAM2.1 四档新增 hf-mirror（facebook 官方仓库 +
+  camenduru 兜底）；MatAnyone2/RVM 新增 gh-proxy→ghfast 两级；
+  BiRefNet 改为 GitHub release 直链 + hf-mirror 兜底（885MB，带 sha256）；
+  EfficientTAM/SAM3/SAM3.1/MatAnyone1/ViTMatte/MEMatte ViT-S 原有
+  hf-mirror；VideoMaMa 只有手动页（国外 HF + 国内 hf-mirror）；
+  MEMatte ViT-B 无国内源（官方只在 Google Drive），source_note 写清。
+  下载器按国外→国内→更多国内顺序逐个试，大小/sha/网页拦截失败也试下一个；
+  模拟国外源连不上、国内源本地服务器的单测验证真的切换。
+- 模型装完自动刷新：桥客户端监听 downloadProgress done 发
+  modelInstalledChanged，主窗口刷新左导航置灰 + 当前页模型下拉；
+  下拉刷新保住当前选择。
+- 任务中开模型管理：C++ 新增并发查询通道（白名单短方法、按 id 对应、
+  缓存先画列表），桥短请求改独立线程、只读并行、控制类保序不挡只读；
+  长任务互斥不变。
+- 关主窗口确认：没任务也弹中文确认；有任务/下载列出正在跑什么、
+  关了会停、已下部分保留断点续传（截图 69，点取消窗口保留实测）。
+- Windows 真暂停：新增 bridge/win_process.py，ctypes Toolhelp 枚举
+  子进程树 + NtSuspendProcess/NtResumeProcess 挂起/恢复，失败回滚、
+  中文报错；Linux SIGSTOP/SIGCONT 不变。本机 Linux 未实机验证
+  Windows，需 CC 在 Windows 测暂停/继续/暂停后取消。
+- 已装不重下：check_installed 校验大小/sha/非网页，已装直接
+  already_installed 不起下载；断网文案只在真有下一个源时说换源，
+  全试完逐条列失败原因。
+- 小问题：类型极值中文报错、导出错误码映射（EXPORT_TOOL_MISSING/
+  FRAME_MISMATCH/NO_FRAMES/FAILED）、字面 \n 改真换行（桥 + 显示层）、
+  MKV 帧数估算回填、快捷键表对齐（Ctrl+Z/B/E/Ctrl+R）、菜单去重
+  （删“窗口”菜单）、导出帧率小数全链路（23.976 实测存档）、
+  代理对图片序列真生效（半代理 64×48→32×24 单测）。
+- 复测：Python 133 过、3 跳过（新增 26 单测）；Qt 6.8.2 编译通过
+  （门禁既有失败，临时绕过后还原 CMakeLists，提交无绕过）；
+  桥 NDJSON 冒烟：ping/getModelStatus（17 模型、15 个有下载源链、
+  2 个手动）/已装模型 downloadModel 回 already_installed。
+- 未验证：Windows 编译与 Windows 真暂停、5060 Ti 推理、真实素材
+  抠像质量、真实拖入、下载完成自动刷新与长任务中开模型管理的
+  端到端实测（信号/并发路径已走通）。

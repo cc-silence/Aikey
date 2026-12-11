@@ -42,6 +42,11 @@ private slots:
 
 private:
     void showPage(int page);
+    // 问桥哪些模块装了，按结果置灰/解灰左导航。启动时、模型下载
+    // 完、长任务结束时都调它（并发短查询，任务跑着也能问）。
+    void refreshModuleAvailability();
+    // 当前页的模型下拉立刻刷新（下载完不用切页/重启）。
+    void refreshCurrentPageModels();
     void releasePage();
     void openModelManagerWindow();
     void openShortcutSettingsWindow();
@@ -57,4 +62,9 @@ private:
     // 任务进行中左导航锁住（onTaskRunningChanged 设）：navigateToPage
     // 在这里再拦一道，防着快捷键/程序调用绕开导航按钮直接切页。
     bool m_navLocked = false;
+    // 关窗口确认：用户在弹窗里点了“关闭”才置 true，closeEvent
+    // 第二次进来才真关（停桥）。弹窗开着时重复关窗不叠弹窗。
+    bool m_closeConfirmed = false;
+    bool m_closeDialogOpen = false;
+    int m_modulesReqId = -1;  // refreshModuleAvailability 的查询 id
 };

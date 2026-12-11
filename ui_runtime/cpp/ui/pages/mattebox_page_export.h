@@ -54,6 +54,10 @@ private:
     void loadParams();
     void saveParams();
     void refreshCompressions();
+    // 帧率小数读写：框里是模板 TextInput + 小数校验（模板没有
+    // 小数数字框，NumberInput 只能整数，23.976 会被取整）。
+    double fpsValue(bool *ok = nullptr) const;
+    void setFpsValue(double fps);
     // 按视图换 B 显示的图片：前景/alpha 序列取当前帧。
     void updateResultPreview();
     MatteboxBridgeClient *m_bridge = nullptr;
@@ -70,7 +74,7 @@ private:
     QLabel *m_dwaValueLabel = nullptr;  // DWAA 质量滑条行的当前值
     TextInput *m_outDirEdit = nullptr;
     TextInput *m_prefixEdit = nullptr;
-    NumberInput *m_fpsSpin = nullptr;
+    TextInput *m_fpsEdit = nullptr;  // 帧率可输小数（23.976/29.97）
     CheckBox *m_fgCheck = nullptr;
     CheckBox *m_alphaCheck = nullptr;
     CheckBox *m_previewCheck = nullptr;

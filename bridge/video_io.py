@@ -20,6 +20,43 @@ from task_control import _check_stop, _run_interruptible, _set_partial
 _SEQ_SUFFIXES = (".png", ".jpg", ".jpeg")
 
 
+def _copy_sequence_frame_proxy(src, dest, proxy):
+    """图片序列帧按代理缩放后写成 PNG：优先 ffmpeg scale，
+    没有 ffmpeg 用 Pillow；两个都没有就报清楚错，不静默按原尺寸拷
+    （那等于代理没生效还不告诉用户）。"""
+    scale = "iw/2:ih/2" if proxy == "half" else "iw/4:ih/4"
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", src,
+             "-vf", "scale=%s" % scale, dest],
+            capture_output=True, text=True, timeout=120)
+        if proc.returncode == 0 and os.path.isfile(dest):
+            return
+        ffmpeg_err = (proc.stderr or "").strip()[-300:]
+    except (OSError, subprocess.SubprocessError):
+        ffmpeg_err = "没找到 ffmpeg"
+    try:
+        from PIL import Image
+    except ImportError:
+        raise BridgeError(
+            "NO_EXTRACT_TOOL",
+            "图片序列用代理模式要缩放帧，但没有 ffmpeg 也没有 Pillow：%s\n"
+            "装 ffmpeg（加进 PATH）或 Pillow 再试；或者导入时选“原片”代理。"
+            % ffmpeg_err)
+    factor = 2 if proxy == "half" else 4
+    try:
+        with Image.open(src) as img:
+            img = img.convert("RGB")
+            img.resize((max(1, img.width // factor),
+                        max(1, img.height // factor)),
+                       Image.LANCZOS).save(dest)
+    except Exception as e:
+        raise BridgeError(
+            "SEQUENCE_PROXY_FAILED",
+            "这帧按代理缩放失败：%s\n%s\n文件可能坏了，换一帧再试；"
+            "EXR 帧 Pillow 读不了，要装 ffmpeg 才能用代理。" % (src, e))
+
+
 def _import_image_sequence(params, seq_files, path):
     """图片序列当素材导入：返回和视频导入一样的 info（frame_dir /
     frame_count / first_frame / fps / frames），界面不用分两路。
@@ -62,6 +99,12 @@ def _import_image_sequence(params, seq_files, path):
             "这里面没有图片序列帧：%s\n只认 PNG / JPG / EXR，文件名按顺序排"
             "（比如 frame_0001.png、frame_0002.png……）。" % (path or base_dir))
     fps = _as_float(params, "fps", 25.0, 0.1, 240.0, "帧率") if params.get("fps") else 25.0
+    # 代理对图片序列同样生效（以前序列导入根本不看 proxy，选了 1/2
+    # 还是原尺寸拷进来，界面不提示、显存照样爆）。先校验再动文件。
+    proxy = params.get("proxy", "none")
+    if proxy not in ("none", "half", "quarter"):
+        raise BridgeError("PARAM_INVALID",
+                          "代理模式只能是 none / half / quarter，收到的是：%s" % proxy)
     # 帧范围（界面上的开始/结束帧）对序列同样生效：只取这一段。
     start0 = _as_int(params, "start_frame", 0, 0, 10 ** 9, "起始帧")
     end0 = _as_int(params, "end_frame", -1, -1, 10 ** 9, "结束帧")
@@ -90,7 +133,9 @@ def _import_image_sequence(params, seq_files, path):
         _check_stop("导入序列帧")
         dest = os.path.join(frame_dir, "frame_%04d.png" % idx)
         suffix = os.path.splitext(src)[1].lower()
-        if suffix in (".jpg", ".jpeg"):
+        if proxy != "none":
+            _copy_sequence_frame_proxy(src, dest, proxy)
+        elif suffix in (".jpg", ".jpeg"):
             # JPG 也要转成真 PNG：以前直接改名拷贝，frame_0000.png
             # 里装的是 JPEG，后面按 PNG 解就炸、报错还误导。
             proc = subprocess.run(
@@ -138,11 +183,48 @@ def _import_image_sequence(params, seq_files, path):
         "duration": len(chosen) / fps if fps else 0,
         "width": width, "height": height,
         "codec": "sequence",
+        "proxy": proxy,
     }
     if fps and len(chosen) / fps > 10:
         info["warning"] = ("这段序列 %.1f 秒，超过 10 秒：建议先切成 5-10 秒一段跑，"
                            "显存和稳定性都好很多。" % (len(chosen) / fps))
     return info
+
+
+def _parse_frame_rate(text):
+    """ffprobe 的 "30000/1001" → 29.97；"0/0"/缺失/坏值回 0.0。"""
+    try:
+        num, den = str(text).split("/")
+        return float(num) / float(den) if float(den) else 0.0
+    except (TypeError, ValueError, ZeroDivisionError):
+        return 0.0
+
+
+def _parse_duration(*values):
+    for value in values:
+        try:
+            duration = float(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if duration > 0 and duration == duration \
+                and abs(duration) != float("inf"):
+            return duration
+    return 0.0
+
+
+def _parse_nb_frames(nb_frames, duration, fps):
+    """(帧数, 是不是估的)：nb_frames 是数字就用它；是 "N/A"/缺失
+    （MKV 常见）就按时长×帧率估；估不出来回 (0, True)，
+    解帧后用实际帧数回填。"""
+    try:
+        frames = int(nb_frames)
+        if frames > 0:
+            return frames, False
+    except (TypeError, ValueError, OverflowError):
+        pass
+    if duration > 0 and fps > 0:
+        return int(round(duration * fps)), True
+    return 0, True
 
 
 def do_import_video(params):
@@ -173,8 +255,15 @@ def do_import_video(params):
         if proc.returncode == 0:
             data = json.loads(proc.stdout)
             stream = next(s for s in data["streams"] if s["codec_type"] == "video")
-            num, den = stream["avg_frame_rate"].split("/")
-            fps = float(num) / float(den) if float(den) else 0.0
+            fps = _parse_frame_rate(stream.get("avg_frame_rate"))
+            if not fps:
+                # MKV 等容器 avg_frame_rate 常是 0/0，r_frame_rate 里有。
+                fps = _parse_frame_rate(stream.get("r_frame_rate"))
+            duration = _parse_duration(
+                (data.get("format") or {}).get("duration"),
+                stream.get("duration"))
+            frames, frames_estimated = _parse_nb_frames(
+                stream.get("nb_frames"), duration, fps)
             # 有些手机 VFR 视频 avg_frame_rate 是 0/0：fps 算出来是 0，
             # 后面不能拿它当“没有帧率”直接走 cv2（ffmpeg 明明在）。
             # fps 为 0 只表示“读不到帧率”，解帧时按帧号走，不走 -ss 秒数。
@@ -182,8 +271,12 @@ def do_import_video(params):
                 "path": path,
                 "width": int(stream["width"]), "height": int(stream["height"]),
                 "fps": fps,
-                "duration": float(data["format"].get("duration", 0)),
-                "frames": int(stream.get("nb_frames") or 0),
+                "duration": duration,
+                # MKV 的 nb_frames 常是 "N/A"（以前 int() 直接炸，
+                # 整段导入被误报打不开）；没有就按时长×帧率估，
+                # 解帧后用实际帧数回填（见下面 frame_count 处）。
+                "frames": frames,
+                "frames_estimated": frames_estimated,
                 "codec": stream.get("codec_name", ""),
             }
     except StopIteration:
@@ -194,7 +287,7 @@ def do_import_video(params):
         # 在这里直接讲清楚。
         raise BridgeError(
             "NO_VIDEO_STREAM",
-            "这个文件里没有视频画面：%s\\n只有音频、或者根本不是视频文件。"
+            "这个文件里没有视频画面：%s\n只有音频、或者根本不是视频文件。"
             "换个 MP4/MOV 再试。" % path)
     except (ValueError, KeyError, OSError, subprocess.SubprocessError):
         # KeyError：ffprobe 的 JSON 里缺 streams / width / avg_frame_rate
@@ -285,6 +378,13 @@ def do_import_video(params):
         proxy=params.get("proxy", "none"))
     info["frame_dir"] = frame_dir
     info["frame_count"] = frame_count
+    # 帧数回填：MKV 等容器探不到 nb_frames 时 info["frames"] 只是
+    # 按时长×帧率估的；整段导入时解出来多少帧就是总帧数，用真数
+    # 回填。截了范围时 frames 保持总帧数口径（估算就仍标估算），
+    # 截取段帧数看 frame_count，别把两个口径混成一个。
+    if info.get("frames_estimated") and not _start0 and _end0 < 0:
+        info["frames"] = frame_count
+        info["frames_estimated"] = False
     # A-L4：超过 10 秒的提示按截取段算，不是按原片全长算——
     # 原片 1 分钟、只截 5 秒跑，根本不用提示先切段。
     if info.get("fps"):

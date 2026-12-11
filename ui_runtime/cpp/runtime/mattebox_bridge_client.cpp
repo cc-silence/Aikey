@@ -7,6 +7,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QJsonParseError>
 
 MatteboxBridgeClient::MatteboxBridgeClient(const QString &appDir,
@@ -58,8 +59,9 @@ bool MatteboxBridgeClient::start() {
     }
     m_process->start(m_pythonExecutable, QStringList{script});
     if (!m_process->waitForStarted(5000)) {
-        emit bridgeError(QStringLiteral("Python 桥启动失败：%1")
-                             .arg(m_process->errorString()));
+        // 不把 QProcess::errorString 的英文原文弹给用户（CC 英文不好）。
+        emit bridgeError(QStringLiteral("Python 桥启动失败：Python 起不来，"
+                                        "检查 runtime/common 里的 Python 在不在。"));
         return false;
     }
     // R23：记下这次启动的时间，重启计数在 onProcessFinished 里
@@ -80,6 +82,7 @@ void MatteboxBridgeClient::stop() {
     m_stopId = -1;
     m_pauseTimer.stop();
     m_pauseId = -1;
+    failQueries(QStringLiteral("正在退出"));
     failPending(QStringLiteral("正在退出"));
     m_timedOutId = -1;  // 桥都要停了，没有“还在跑的旧任务”了
     // 先关 stdin，让桥自己收尾退出；等 2 秒，超时 terminate，再超时 kill。
@@ -126,11 +129,15 @@ int MatteboxBridgeClient::sendRequest(const QString &method,
     const QByteArray line =
         QJsonDocument(request).toJson(QJsonDocument::Compact) + "\n";
     m_pendingId = id;
+    m_pendingMethod = method;
+    m_pendingModelId = params.value(QStringLiteral("model_id")).toString();
     m_pendingTimeoutMs = timeoutMs;
     // D-14：QProcess::write 的返回值要查——管道满了/桥死了会短写，
     // 以前不查，请求发一半丢了，界面还以为发出去了，一直等回包等到超时。
     if (m_process->write(line) != line.size()) {
         m_pendingId = -1;
+        m_pendingMethod.clear();
+        m_pendingModelId.clear();
         emit bridgeError(QStringLiteral("发给桥的请求没写完（管道可能断了），请重试。"));
         return -1;
     }
@@ -139,6 +146,154 @@ int MatteboxBridgeClient::sendRequest(const QString &method,
     // 只有写出去成功了才算开始；上面任何一步返回 -1 都不会到这里。
     setTaskRunning(isLongTaskMethod(method));
     return id;
+}
+
+bool MatteboxBridgeClient::isQueryMethod(const QString &method) {
+    // 短查询白名单：这些方法在桥主循环里直接回，不占工作线程，
+    // 长任务跑着也能并发问。长任务（跟踪/抠像/导出等）不在名单里。
+    static const QStringList kQueries = {
+        QStringLiteral("ping"), QStringLiteral("listModules"),
+        QStringLiteral("getModelStatus"), QStringLiteral("getDefaults"),
+        QStringLiteral("listExrCompressions"),
+        QStringLiteral("getDownloadStatus"), QStringLiteral("downloadModel"),
+        QStringLiteral("pauseDownload"), QStringLiteral("cancelDownload")};
+    return kQueries.contains(method);
+}
+
+int MatteboxBridgeClient::sendQueryRequest(const QString &method,
+                                           const QJsonObject &params,
+                                           int timeoutMs) {
+    if (!isQueryMethod(method)) {
+        return -1;  // 长任务不许走并发通道，调用方走 sendRequest。
+    }
+    if (!isRunning() && !start()) {
+        return -1;
+    }
+    const int id = m_nextId++;
+    QJsonObject request;
+    request[QStringLiteral("id")] = id;
+    request[QStringLiteral("method")] = method;
+    request[QStringLiteral("params")] = params;
+    const QByteArray line =
+        QJsonDocument(request).toJson(QJsonDocument::Compact) + "\n";
+    if (m_process->write(line) != line.size()) {
+        return -1;
+    }
+    auto *timer = new QTimer(this);
+    timer->setSingleShot(true);
+    connect(timer, &QTimer::timeout, this, [this, id, timeoutMs] {
+        auto it = m_queries.find(id);
+        if (it == m_queries.end()) {
+            return;
+        }
+        const Query query = it.value();
+        m_queries.erase(it);
+        query.timer->deleteLater();
+        QJsonObject error;
+        error[QStringLiteral("code")] = QStringLiteral("QUERY_TIMEOUT");
+        error[QStringLiteral("message")] =
+            QStringLiteral("这次查询 %1 秒没回，算失败了（桥还在跑）。")
+                .arg(timeoutMs / 1000);
+        noteRequestResult(query.method, query.modelId, false, error);
+        emit requestFinished(id, false, error);
+    });
+    m_queries.insert(id, Query{method,
+                               params.value(QStringLiteral("model_id")).toString(),
+                               timer});
+    timer->start(timeoutMs);
+    return id;
+}
+
+void MatteboxBridgeClient::failQueries(const QString &message) {
+    if (m_queries.isEmpty()) {
+        return;
+    }
+    const QMap<int, Query> queries = m_queries;
+    m_queries.clear();
+    for (auto it = queries.constBegin(); it != queries.constEnd(); ++it) {
+        it.value().timer->stop();
+        it.value().timer->deleteLater();
+        QJsonObject error;
+        error[QStringLiteral("code")] = QStringLiteral("BRIDGE_GONE");
+        error[QStringLiteral("message")] = message;
+        emit requestFinished(it.key(), false, error);
+    }
+}
+
+QString MatteboxBridgeClient::taskDescriptionForMethod(const QString &method) {
+    if (method == QStringLiteral("importVideo")) return QStringLiteral("导入解帧");
+    if (method == QStringLiteral("sam2Track")) return QStringLiteral("粗选跟踪");
+    if (method == QStringLiteral("matanyone2Matte")) return QStringLiteral("抠像");
+    if (method == QStringLiteral("vitmatteRefine")) return QStringLiteral("精修");
+    if (method == QStringLiteral("applyRefined")) return QStringLiteral("应用精修到导出");
+    if (method == QStringLiteral("export")) return QStringLiteral("导出");
+    return QString();
+}
+
+QString MatteboxBridgeClient::currentTaskDescription() const {
+    if (m_taskRunning || m_timedOutId != -1) {
+        const QString name = taskDescriptionForMethod(m_pendingMethod);
+        return name.isEmpty() ? QStringLiteral("任务") : name;
+    }
+    return QString();
+}
+
+QStringList MatteboxBridgeClient::activeDownloadDescriptions() const {
+    QStringList out;
+    for (auto it = m_activeDownloads.constBegin();
+         it != m_activeDownloads.constEnd(); ++it) {
+        const QString state = it.value() == QStringLiteral("paused")
+                                  ? QStringLiteral("已暂停")
+                              : it.value() == QStringLiteral("queued")
+                                  ? QStringLiteral("排队等待下载")
+                                  : QStringLiteral("下载中");
+        out.append(QStringLiteral("%1（%2）")
+                       .arg(m_modelNames.value(it.key(), it.key()), state));
+    }
+    return out;
+}
+
+void MatteboxBridgeClient::noteRequestResult(const QString &method,
+                                             const QString &modelId, bool ok,
+                                             const QJsonObject &payload) {
+    if (!ok) {
+        return;
+    }
+    if (method == QStringLiteral("getModelStatus")) {
+        m_cachedModelStatus = payload;
+        m_hasCachedModelStatus = true;
+        for (const QJsonValue &v :
+             payload.value(QStringLiteral("models")).toArray()) {
+            const QJsonObject m = v.toObject();
+            m_modelNames[m.value(QStringLiteral("id")).toString()] =
+                m.value(QStringLiteral("name")).toString();
+        }
+    } else if (method == QStringLiteral("getDownloadStatus")) {
+        m_cachedDownloadStatus = payload;
+        m_hasCachedDownloadStatus = true;
+        const QJsonObject downloads =
+            payload.value(QStringLiteral("downloads")).toObject();
+        for (auto it = downloads.constBegin(); it != downloads.constEnd(); ++it) {
+            const QString state =
+                it.value().toObject().value(QStringLiteral("status")).toString();
+            if (state == QStringLiteral("downloading") ||
+                state == QStringLiteral("queued") ||
+                state == QStringLiteral("paused")) {
+                m_activeDownloads[it.key()] = state;
+            } else {
+                m_activeDownloads.remove(it.key());
+            }
+        }
+    } else if (method == QStringLiteral("downloadModel") && !modelId.isEmpty()) {
+        // 桥回了 started：先记成下载中，进度事件来了再细化状态。
+        if (!m_activeDownloads.contains(modelId)) {
+            m_activeDownloads[modelId] = QStringLiteral("downloading");
+        }
+    } else if (method == QStringLiteral("pauseDownload") && !modelId.isEmpty()) {
+        m_activeDownloads[modelId] = QStringLiteral("paused");
+    } else if (method == QStringLiteral("cancelDownload") && !modelId.isEmpty()) {
+        m_activeDownloads.remove(modelId);
+    }
 }
 
 bool MatteboxBridgeClient::stopCurrentTask() {
@@ -288,8 +443,44 @@ void MatteboxBridgeClient::handleLine(const QByteArray &line) {
     }
     const QJsonObject obj = doc.object();
     if (obj.contains(QStringLiteral("event"))) {
-        emit bridgeEvent(obj.value(QStringLiteral("event")).toString(),
-                         obj.value(QStringLiteral("data")).toObject());
+        const QString eventName = obj.value(QStringLiteral("event")).toString();
+        const QJsonObject data = obj.value(QStringLiteral("data")).toObject();
+        bool installedNow = false;
+        QString installedId;
+        if (eventName == QStringLiteral("downloadProgress")) {
+            // 下载状态记在桥客户端这一份：关窗口确认、模型管理缓存
+            // 都看它，不用各窗口自己记一份。
+            installedId = data.value(QStringLiteral("model_id")).toString();
+            const QString state = data.value(QStringLiteral("status")).toString();
+            if (state == QStringLiteral("downloading") ||
+                state == QStringLiteral("queued") ||
+                state == QStringLiteral("paused")) {
+                m_activeDownloads[installedId] = state;
+            } else {
+                m_activeDownloads.remove(installedId);
+            }
+            if (state == QStringLiteral("done")) {
+                installedNow = true;
+                // 缓存里的 installed 也同步改掉：下次开模型管理
+                // 先画缓存时，这行直接就是“已安装”。
+                if (m_hasCachedModelStatus) {
+                    QJsonArray models =
+                        m_cachedModelStatus.value(QStringLiteral("models")).toArray();
+                    for (int i = 0; i < models.size(); ++i) {
+                        QJsonObject m = models.at(i).toObject();
+                        if (m.value(QStringLiteral("id")).toString() == installedId) {
+                            m[QStringLiteral("installed")] = true;
+                            models[i] = m;
+                        }
+                    }
+                    m_cachedModelStatus[QStringLiteral("models")] = models;
+                }
+            }
+        }
+        emit bridgeEvent(eventName, data);
+        if (installedNow) {
+            emit modelInstalledChanged(installedId);
+        }
         return;
     }
     const int id = obj.value(QStringLiteral("id")).toInt(-1);
@@ -300,6 +491,18 @@ void MatteboxBridgeClient::handleLine(const QByteArray &line) {
         // 页面以为用户点了停止。没 id 的行直接忽略。
         emit bridgeError(QStringLiteral("桥回了一行没有 id 的数据，已忽略"
                                         "（看桥日志）。"));
+        return;
+    }
+    if (m_queries.contains(id)) {
+        const Query query = m_queries.take(id);
+        query.timer->stop();
+        query.timer->deleteLater();
+        const bool queryOk = obj.value(QStringLiteral("ok")).toBool(false);
+        const QJsonObject queryPayload =
+            queryOk ? obj.value(QStringLiteral("result")).toObject()
+                    : obj.value(QStringLiteral("error")).toObject();
+        noteRequestResult(query.method, query.modelId, queryOk, queryPayload);
+        emit requestFinished(id, queryOk, queryPayload);
         return;
     }
     if (m_pauseId != -1 && id == m_pauseId) {
@@ -341,6 +544,8 @@ void MatteboxBridgeClient::handleLine(const QByteArray &line) {
         // B15：超时那个旧任务终于跑完了——放行重发，并告诉用户一声，
         // 它跑完的结果已经被丢了（界面当时已经算它失败了），要重跑。
         m_timedOutId = -1;
+        m_pendingMethod.clear();
+        m_pendingModelId.clear();
         emit bridgeError(QStringLiteral("上一个超时的任务在桥里跑完了，"
                                         "结果已丢弃，现在可以重新点了。"));
         return;
@@ -350,14 +555,20 @@ void MatteboxBridgeClient::handleLine(const QByteArray &line) {
     }
     m_pendingId = -1;
     m_timeoutTimer.stop();
+    const QString finishedMethod = m_pendingMethod;
+    const QString finishedModelId = m_pendingModelId;
+    m_pendingMethod.clear();
+    m_pendingModelId.clear();
     // 长任务的回包到了：先解开导航锁，再把结果发给等它的页面。
     // 顺序别反——页面 setBusy(false) 之后用户立刻就能点别的页，
     // 锁必须已经解开了。
     clearTaskRunning();
     const bool ok = obj.value(QStringLiteral("ok")).toBool(false);
-    emit requestFinished(id, ok,
-                         ok ? obj.value(QStringLiteral("result")).toObject()
-                            : obj.value(QStringLiteral("error")).toObject());
+    const QJsonObject payload =
+        ok ? obj.value(QStringLiteral("result")).toObject()
+           : obj.value(QStringLiteral("error")).toObject();
+    noteRequestResult(finishedMethod, finishedModelId, ok, payload);
+    emit requestFinished(id, ok, payload);
 }
 
 void MatteboxBridgeClient::failPending(const QString &message) {
@@ -391,6 +602,7 @@ void MatteboxBridgeClient::onProcessFinished(int exitCode,
                                              QProcess::ExitStatus status) {
     Q_UNUSED(exitCode)
     Q_UNUSED(status)
+    failQueries(QStringLiteral("Python 桥退出了"));
     failPending(QStringLiteral("Python 桥退出了"));
     // R19：桥死了，超时的旧任务也跟着死了，再也不会回包——
     // m_timedOutId 必须清掉，不然 sendRequest 会一直拒绝新请求

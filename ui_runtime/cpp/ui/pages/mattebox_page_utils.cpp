@@ -92,9 +92,17 @@ QHBoxLayout *labeledRow(const QString &label, QWidget *control,
 }
 
 
+QString displayText(const QString &text) {
+    QString out = text;
+    out.replace(QStringLiteral("\\n"), QStringLiteral("\n"));
+    out.replace(QStringLiteral("\\t"), QStringLiteral(" "));
+    return out;
+}
+
 QString bridgeErrorText(const QJsonObject &error) {
     const QString code = error.value(QStringLiteral("code")).toString();
-    const QString message = error.value(QStringLiteral("message")).toString();
+    const QString message =
+        displayText(error.value(QStringLiteral("message")).toString());
     if (message.isEmpty()) {
         return QStringLiteral("失败了（%1），看桥日志。").arg(code);
     }

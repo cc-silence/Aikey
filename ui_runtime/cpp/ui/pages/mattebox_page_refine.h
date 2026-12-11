@@ -24,6 +24,8 @@ class RefinePage final : public QWidget {
 public:
     explicit RefinePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                         QWidget *parent = nullptr);
+    // 模型下载完主窗口调它立刻刷新下拉（并发短查询，任务跑着也能刷）。
+    void refreshModels();
 
 signals:
     // 没装模型时提示行里的“打开模型管理”按钮点的：主窗口接住开弹窗。
@@ -59,7 +61,6 @@ private:
     void setBusy(bool busy);
     void loadParams();
     void saveParams();
-    void refreshModels();
     // 按关键帧换查看器：A 是那帧的原片，B 是那帧的 alpha（精修版优先）。
     void updateViewerForFrame();
     MatteboxBridgeClient *m_bridge = nullptr;
@@ -85,5 +86,6 @@ private:
     TaskProgress *m_progress = nullptr;  // B-L3：精修进度指示
     QLabel *m_statusLabel = nullptr;
     int m_pendingRequest = -1;
+    int m_modelsRequest = -1;  // 读模型列表的并发查询 id（不占任务位）
     QString m_pendingAction;
 };

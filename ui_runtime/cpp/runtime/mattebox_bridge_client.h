@@ -15,7 +15,9 @@
 #pragma once
 
 #include <QJsonObject>
+#include <QMap>
 #include <QObject>
+#include <QStringList>
 #include <QProcess>
 #include <QTimer>
 
@@ -47,6 +49,27 @@ public:
     // 返回请求的 id，启动失败返回 -1。
     int sendRequest(const QString &method, const QJsonObject &params,
                     int timeoutMs = 30000);
+    // 短查询请求：和正在跑的长任务并发发（桥主循环在长任务跑着时
+    // 也继续读 stdin，短方法在主循环里直接回）。只许白名单里的
+    // 短方法（读模型/模块/下载状态、下载的开始/暂停/取消等）；
+    // 长任务不许走这里。回包同样走 requestFinished(id, ...)。
+    // 任务跑着时打开模型管理、下载完刷新导航/下拉都靠它，
+    // 不再被“上一个请求还没回”挡住。失败返回 -1（不弹桥错误，
+    // 调用方自己在状态栏写人话）。
+    int sendQueryRequest(const QString &method, const QJsonObject &params,
+                         int timeoutMs = 30000);
+    // 上一次成功读到的模型列表 / 下载状态（缓存）：模型管理打开时
+    // 先用缓存把列表画出来，再发查询刷新，不用干等、任务跑着也能看。
+    bool hasCachedModelStatus() const { return m_hasCachedModelStatus; }
+    QJsonObject cachedModelStatus() const { return m_cachedModelStatus; }
+    bool hasCachedDownloadStatus() const { return m_hasCachedDownloadStatus; }
+    QJsonObject cachedDownloadStatus() const { return m_cachedDownloadStatus; }
+    // 正在跑的长任务的中文名（“抠像”这种），没任务返回空。
+    // 关窗口确认弹窗用它告诉用户关了会停什么。
+    QString currentTaskDescription() const;
+    // 正在下载/排队/暂停的模型（“名字（下载中）”这种中文描述）。
+    QStringList activeDownloadDescriptions() const;
+    bool hasActiveDownloads() const { return !m_activeDownloads.isEmpty(); }
     // 正在跑长任务（导入解帧 / 跟踪 / 抠像 / 精修 / 应用到导出 / 导出）
     // 时为 true。短请求（读模型列表、读预设、读压缩列表）不算长任务，
     // 不锁导航。见 taskRunningChanged。
@@ -97,6 +120,9 @@ signals:
     void pauseFinished(bool ok, const QJsonObject &payload);
     // 桥主动推的事件（无 id 的行），如 downloadProgress / taskProgress。
     void bridgeEvent(const QString &name, const QJsonObject &data);
+    // 某个模型刚下载完装好了：主窗口据此立刻刷新左导航置灰和
+    // 当前页的模型下拉，不用重启、不用切页。
+    void modelInstalledChanged(const QString &modelId);
 
 private slots:
     void onReadyReadStdout();
@@ -120,6 +146,13 @@ private:
     // downloadModel 也不算：它立刻回“started”，下载本身在模型管理
     // 窗口里后台跑，切页不销毁那个窗口，所以不用锁导航。
     static bool isLongTaskMethod(const QString &method);
+    static bool isQueryMethod(const QString &method);
+    static QString taskDescriptionForMethod(const QString &method);
+    // 任意一条请求（主请求/短查询）回包后统一收尾：更新缓存、
+    // 下载状态。ok=false 时只清下载的乐观状态。
+    void noteRequestResult(const QString &method, const QString &modelId,
+                           bool ok, const QJsonObject &payload);
+    void failQueries(const QString &message);
     void setTaskRunning(bool running);
     void clearTaskRunning();
 
@@ -136,6 +169,22 @@ private:
     // 不清的话桥重启后 sendRequest 永远拒掉新请求，只能重启软件。
     int m_timedOutId = -1;
     int m_pendingTimeoutMs = 30000;  // 当前等的那次请求的超时（报错里要写对秒数）
+    QString m_pendingMethod;   // 当前主请求的方法名（缓存/任务名靠它）
+    QString m_pendingModelId;  // 主请求是下载类时带的 model_id
+    // 并发短查询：id → 方法/模型/超时定时器。回包按 id 对号。
+    struct Query {
+        QString method;
+        QString modelId;
+        QTimer *timer = nullptr;
+    };
+    QMap<int, Query> m_queries;
+    // 模型列表/下载状态缓存（见 hasCachedModelStatus）。
+    QJsonObject m_cachedModelStatus;
+    bool m_hasCachedModelStatus = false;
+    QJsonObject m_cachedDownloadStatus;
+    bool m_hasCachedDownloadStatus = false;
+    QMap<QString, QString> m_modelNames;       // model_id → 显示名
+    QMap<QString, QString> m_activeDownloads;  // model_id → 状态
     // 长任务进行中（见 taskRunningChanged）：只在长任务请求发出后置 true，
     // 回包/超时/桥退出/stop() 时清掉。短请求不碰它。
     bool m_taskRunning = false;

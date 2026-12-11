@@ -29,6 +29,8 @@ class MattePage final : public QWidget {
 public:
     explicit MattePage(MatteboxBridgeClient *bridge, MatteBoxProjectPtr project,
                        QWidget *parent = nullptr);
+    // 模型下载完主窗口调它立刻刷新下拉（并发短查询，任务跑着也能刷）。
+    void refreshModels();
 
 public slots:
     // F12（渲染）从主窗口调进来：和点时间轴的“开始抠像”同一个动作。
@@ -63,7 +65,6 @@ private:
     void setBusy(bool busy);
     void loadParams();
     void saveParams();
-    void refreshModels();
     void loadPresets();
     void applyPreset(const QJsonObject &preset);
     // 按视图（原片/前景/Alpha/合成）换 B 显示的图片：从工程里的
@@ -106,5 +107,6 @@ private:
     QLabel *m_statusLabel = nullptr;
     MarkdownView *m_outputView = nullptr;
     int m_pendingRequest = -1;
+    int m_modelsRequest = -1;  // 读模型列表的并发查询 id（不占任务位）
     QString m_pendingAction;
 };

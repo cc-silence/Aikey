@@ -72,6 +72,7 @@ class TestDownloadManager(unittest.TestCase):
         m["file"] = "test.bin"
         m["url"] = url
         m["mirror_url"] = None
+        m["extra_mirror_urls"] = []  # 别让测试去真下目录里的国内镜像
         # 假模型的大小必须和实际内容一致，否则下载器的“大小对不上目录”
         # 校验会（正确地）报错。
         m["size_mb"] = len(PAYLOAD) / 1000000  # R23：size_mb 是十进制 MB

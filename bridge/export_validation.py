@@ -13,7 +13,7 @@ from common import (
     BridgeError, _expand_pattern,
 )
 from process_tools import _pid_alive  # noqa: F401  (_pid_alive 供测试/兼容保留)
-from task_control import _set_partial, current_stop_event
+from task_control import _set_partial, _task_paused, current_stop_event
 # do_apply_refined 已搬到 bridge/apply_refined.py（第 27 轮拆分：
 # export_validation.py 只管导出参数校验 + 导出编排；精修合并是精修的事）。
 # 老测试/老代码从这里 import 它，下面重新导出一行，不用改调用方。
@@ -28,8 +28,13 @@ def _validate_export_params(params):
     fmt = params.get("format", "png_sequence")
     if fmt not in ("png_sequence", "exr_sequence", "prores4444",
                   "mp4_preview"):
-        raise BridgeError("EXPORT_UNKNOWN_FORMAT", "不支持的导出格式：%s" % fmt)
+        raise BridgeError("EXPORT_UNKNOWN_FORMAT",
+                          "不支持的导出格式：%s，只能是 PNG 序列 / EXR 序列 / "
+                          "ProRes 4444 / MP4 预览。" % (fmt,))
     out_dir = params.get("out_dir", "")
+    if not isinstance(out_dir, str):
+        raise BridgeError("EXPORT_NO_OUT_DIR",
+                          "导出目录不是文件夹路径：%r，重新选一个文件夹。" % (out_dir,))
     if not out_dir:
         raise BridgeError("EXPORT_NO_OUT_DIR",
                           "没给导出目录：先在导出页选一个输出文件夹。")
@@ -48,6 +53,10 @@ def _validate_export_params(params):
             "Windows 路径上限是 260 个字符，换个短一点的目录再导出。"
             % (len(out_dir), out_dir))
     prefix = params.get("prefix", "clip")
+    if not isinstance(prefix, str):
+        raise BridgeError("EXPORT_BAD_PREFIX",
+                          "文件名前缀不是文字：%r，前缀只能用字母、数字、中文、"
+                          "下划线、横杠、空格。" % (prefix,))
     if (not prefix or prefix in (".", "..") or ".." in prefix.split(os.sep)
             or any(c in _PREFIX_BAD for c in prefix)):
         raise BridgeError("EXPORT_BAD_PREFIX",
@@ -55,32 +64,42 @@ def _validate_export_params(params):
                           "下划线、横杠、空格，不能带 / \\ : * ? \" < > |，"
                           "也不能是 ..。" % prefix)
     raw_fps = params.get("fps", 25)
-    # 25.9 这种小数以前 int() 直接截成 25，静默改了用户的帧率：
-    # 必须是整数，小数就报错，别猜。bool 也一样（True 会被 int 成 1）。
-    if isinstance(raw_fps, bool) or (
-            isinstance(raw_fps, float) and raw_fps != int(raw_fps)):
+    # 帧率支持小数（23.976 / 29.97 这种广播帧率）：以前只认整数，
+    # 23.976 直接被拦、或被 int() 截成 23，导出来音画就对不上了。
+    # 现在全链路按 float 走（校验 → exporters 的 -framerate）。
+    # bool、NaN、无穷、极大整数都报中文 PARAM_INVALID，不静默改值。
+    if isinstance(raw_fps, bool):
         raise BridgeError("PARAM_INVALID",
-                          "参数 帧率 必须是整数，收到的是：%s。" % (raw_fps,))
+                          "参数 帧率 不是数字：收到的是布尔值 %r，"
+                          "请改成 1 到 240 之间的数字（可以带小数，如 23.976）。"
+                          % (raw_fps,))
     try:
-        fps = int(raw_fps)
-    except (TypeError, ValueError):
+        fps = float(raw_fps)
+    except (TypeError, ValueError, OverflowError):
         raise BridgeError("PARAM_INVALID",
-                          "参数 帧率 不是数字：%r。" % (params.get("fps"),))
-    # C-M2：帧率上限从 120 放宽到 240——120fps 以上的片子（240fps
-    # 慢动作）以前直接被拦，界面 spinbox 也只到 120。
+                          "参数 帧率 不是数字：%r，请改成 1 到 240 之间的"
+                          "数字（可以带小数，如 23.976）。" % (raw_fps,))
+    if fps != fps or abs(fps) == float("inf"):
+        raise BridgeError("PARAM_INVALID",
+                          "参数 帧率 不是有限数字：%r，请改成 1 到 240 之间的"
+                          "数字（可以带小数，如 23.976）。" % (raw_fps,))
+    # C-M2：帧率上限 240——240fps 慢动作以前直接被拦。
     if fps < 1 or fps > 240:
         raise BridgeError("PARAM_INVALID",
-                          "参数 帧率 超出范围：%d，只能在 1 到 240 之间。" % fps)
+                          "参数 帧率 超出范围：%s，只能在 1 到 240 之间"
+                          "（可以带小数，如 23.976）。" % (fps,))
     dwa = params.get("dwa_quality", 45)
     # C-M1：dwa_quality 和 fps 一个规矩——小数静默截断、bool 当 1，
     # 都是悄悄改用户参数，报 PARAM_INVALID。
     if isinstance(dwa, bool) or (
-            isinstance(dwa, float) and dwa != int(dwa)):
+            isinstance(dwa, float)
+            and (dwa != dwa or abs(dwa) == float("inf")
+                 or dwa != int(dwa))):
         raise BridgeError("PARAM_INVALID",
-                          "参数 DWAA 质量 必须是整数，收到的是：%s。" % (dwa,))
+                          "参数 DWAA 质量 必须是 0 到 100 之间的整数，收到的是：%s。" % (dwa,))
     try:
         dwa = int(dwa)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise BridgeError("PARAM_INVALID",
                           "参数 DWAA 质量 不是数字：%r。" % (dwa,))
     if dwa < 0 or dwa > 100:
@@ -130,12 +149,20 @@ def do_export(params):
     # in_frame/out_frame 是导出页时间轴的范围，记在工程 rangeIn/rangeOut。
     in_frame = params.get("in_frame", 0)
     out_frame = params.get("out_frame", -1)
+    if isinstance(in_frame, bool) or isinstance(out_frame, bool) or (
+            isinstance(in_frame, float) and not in_frame.is_integer()) or (
+            isinstance(out_frame, float) and not out_frame.is_integer()):
+        raise BridgeError("PARAM_INVALID",
+                          "导出范围 in_frame/out_frame 必须是整数帧号，"
+                          "收到的是 in_frame=%r out_frame=%r。"
+                          % (in_frame, out_frame))
     try:
         in_frame = int(in_frame)
         out_frame = int(out_frame)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise BridgeError("PARAM_INVALID",
-                          "导出范围 in_frame/out_frame 不是数字。")
+                          "导出范围 in_frame/out_frame 不是数字："
+                          "in_frame=%r out_frame=%r。" % (in_frame, out_frame))
     if in_frame < 0 or out_frame < -1 or (out_frame >= 0 and out_frame < in_frame):
         raise BridgeError("PARAM_INVALID",
                           "导出范围不对：in_frame=%d out_frame=%d（out_frame=-1 表示到段尾）。"
@@ -154,6 +181,21 @@ def do_export(params):
             "已停止：导出被用户停掉了，已写出 %d 帧（不完整），"
             "在 %s 里，不能当正式结果用；想继续就重新点导出。"
             % (e.written, out_dir))
+    except (RuntimeError, ValueError) as e:
+        # exporters 抛的是 RuntimeError/ValueError（没装 Pillow/OpenEXR、
+        # 没找到 ffmpeg、尺寸不一致、ffmpeg 失败）：以前冒泡到桥变成
+        # INTERNAL_ERROR，界面只看到“内部错误”，不知道缺什么。
+        # 按原因映射成对的错误码，中文消息原样透传。
+        msg = str(e)
+        if "没装" in msg or "没找到 ffmpeg" in msg:
+            code = "EXPORT_TOOL_MISSING"
+        elif "尺寸不一致" in msg:
+            code = "EXPORT_FRAME_MISMATCH"
+        elif "没找到" in msg and "序列" in msg:
+            code = "EXPORT_NO_FRAMES"
+        else:
+            code = "EXPORT_FAILED"
+        raise BridgeError(code, msg)
 
 
 def _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
@@ -177,8 +219,9 @@ def _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
         _check_sequences(fg_files, al_files, fg_pattern, alpha_pattern)
         exporters.export_mp4_preview(
             fg_pattern, alpha_pattern, out_path, fps=fps,
-            stop_event=stop_event, in_frame=in_frame, out_frame=out_frame)
-        return {"files": [out_path], "frames": len(fg_files),
+            stop_event=stop_event, pause_check=_task_paused,
+            in_frame=in_frame, out_frame=out_frame)
+        return {"files": [out_path], "frames": len(fg_files), "fps": fps,
                 "out_path": out_path, "preview_mp4": out_path}
     if fmt == "prores4444":
         out_path = os.path.join(out_dir, prefix + "_prores4444.mov")
@@ -189,8 +232,9 @@ def _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
         _check_sequences(fg_files, al_files, fg_pattern, alpha_pattern)
         exporters.export_prores4444(fg_pattern, alpha_pattern, out_path,
                                     fps=fps, stop_event=stop_event,
+                                    pause_check=_task_paused,
                                     in_frame=in_frame, out_frame=out_frame)
-        result = {"files": [out_path], "frames": len(fg_files),
+        result = {"files": [out_path], "frames": len(fg_files), "fps": fps,
                   "out_path": out_path}
     elif fmt == "png_sequence":
         fg_files = _slice(_expand_pattern(fg_pattern))
@@ -209,11 +253,11 @@ def _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
                  else "fg" if export_fg else "alpha")
         written = exporters.write_png_sequence(
             fg_files, al_files, out_dir, prefix, which=which,
-            stop_event=stop_event)
+            stop_event=stop_event, pause_check=_task_paused)
         files = []
         for pair in written:
             files.extend([p for p in pair if p])
-        result = {"files": files, "frames": len(written), "out_path": out_dir}
+        result = {"files": files, "frames": len(written), "fps": fps, "out_path": out_dir}
     else:  # exr_sequence
         fg_files = _slice(_expand_pattern(fg_pattern))
         al_files = _slice(_expand_pattern(alpha_pattern))
@@ -221,8 +265,8 @@ def _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
         written = exporters.write_exr_sequence(
             fg_files, al_files, out_dir, prefix,
             bit_depth=bit_depth, compression=compression, dwa_quality=dwa,
-            stop_event=stop_event)
-        result = {"files": written, "frames": len(written), "out_path": out_dir}
+            stop_event=stop_event, pause_check=_task_paused)
+        result = {"files": written, "frames": len(written), "fps": fps, "out_path": out_dir}
     # MP4 预览（导出页勾选时才出）：黑底合成，只看效果，不当正式输出。
     # 格式本身就是 MP4 预览时不再重复出一份。
     preview_mp4 = params.get("preview_mp4", False)
@@ -239,7 +283,7 @@ def _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
         try:
             exporters.export_mp4_preview(
                 fg_pattern, alpha_pattern, preview_path, fps=fps,
-                stop_event=stop_event,
+                stop_event=stop_event, pause_check=_task_paused,
                 in_frame=in_frame, out_frame=out_frame)
         except exporters.ExportStopped:
             raise

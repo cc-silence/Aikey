@@ -6,7 +6,10 @@
 
 行为：
   - 每个模型一个任务，可同时跑多个（默认并行 3，1-5 可调）。
-  - 先试 url（国外直链），HTTP 失败或超时就换 mirror_url 再试一次。
+  - 已装且校验通过（大小对、不是网页、有 sha256 时对上）直接回报
+    已安装，不重新下载整包。
+  - 按 models_catalog.download_urls 的顺序逐个试：国外官方源优先，
+    失败自动切国内镜像兜底；文案只在真有下一个源时才说“换下一个”。
   - 支持 Range 断点续传：已有 .part 文件就从断点接着下。
   - 下完先校验 SHA256（目录里有值才校验，没有就跳过并在状态里写明）。
   - 校验通过才把 .part 改名成正式文件；失败就删掉 .part，等用户重试。
@@ -28,6 +31,52 @@ CHUNK = 1024 * 256  # 256 KiB 一块
 
 class DownloadError(Exception):
     """下载失败，message 已经是给用户看的人话（桥原样透传）。"""
+
+
+def _sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_installed(model, dest):
+    """已装文件校验：存在、不是空/网页、大小和目录对得上（容差同下载
+    校验 max(256KB, 1%)）、有 sha256 时对上。返回 (ok, 中文说明)。
+    ok=False 时说明写清哪不对，调用方决定重下还是报错，别假装已装。"""
+    if not os.path.isfile(dest):
+        return False, "还没下载"
+    size = os.path.getsize(dest)
+    if size == 0:
+        return False, "已装文件是空的"
+    try:
+        with open(dest, "rb") as f:
+            head = f.read(64)
+    except OSError as e:
+        return False, "已装文件读不出来：%s" % e
+    if head.lstrip()[:1] == b"<":
+        return False, "已装文件看起来是网页，不是权重"
+    expected = model.get("size_mb")
+    if expected:
+        want = expected * 1000 * 1000
+        if abs(size - want) > max(256 * 1000, want * 0.01):
+            return False, ("已装文件大小不对：%.1f MB，目录里写的是 %.1f MB"
+                           % (size / 1000000, want / 1000000))
+    sha = model.get("sha256")
+    if sha:
+        try:
+            if _sha256_of(dest).lower() != sha.lower():
+                return False, "已装文件 SHA256 对不上，文件可能坏了"
+        except OSError as e:
+            return False, "已装文件读不出来：%s" % e
+        return True, "已安装，大小和 SHA256 校验通过，不用重新下载。"
+    if expected:
+        return True, "已安装，大小校验通过（目录里没有 SHA256，没法验哈希），不用重新下载。"
+    return True, "已安装（目录里没写大小和 SHA256，只能确认文件在、不是网页），不用重新下载。"
 
 
 class DownloadTask:
@@ -60,6 +109,8 @@ class DownloadTask:
         # 旧线程可能还卡在 resp.read()（socket 超时 60 秒），
         # 立刻重下会起新线程写同一个 .part，两个线程交错写坏文件。
         self.sha256_verified = False  # 下完且有 SHA256 对上才 True
+        self.message = ""  # 给界面看的人话（已安装/正在换源等）
+        self.already_installed = False  # 点下载时发现已装且校验通过
 
     def start(self):
         self._stop.clear()
@@ -180,14 +231,7 @@ class DownloadTask:
         sha = self.model.get("sha256")
         if not sha:
             return True  # 没核对过校验值：跳过，并在状态里写明
-        h = hashlib.sha256()
-        with open(self.part, "rb") as f:
-            while True:
-                chunk = f.read(1024 * 1024)
-                if not chunk:
-                    break
-                h.update(chunk)
-        return h.hexdigest().lower() == sha.lower()
+        return _sha256_of(self.part).lower() == sha.lower()
 
     def _run(self):
         try:
@@ -296,82 +340,128 @@ class DownloadTask:
                 except OSError:
                     pass
 
+    def _source_label(self, index, total):
+        if index == 0:
+            return "国外官方源"
+        return "国内镜像（第 %d/%d 个源）" % (index + 1, total)
+
     def _run_inner_locked(self):
-        self.status = "downloading"
-        urls = [u for u in (self.model.get("url"), self.model.get("mirror_url")) if u]
-        if not urls:
-            self.status = "error"
-            self.error = "这个模型没有可用的下载链接，请手动下载后放到 models/%s/ 里。" % self.model["module"]
+        # 已装且校验通过：直接回报已安装，绝不整包重下（断网点下载
+        # 也一样）。校验不过（空文件/网页/大小或 sha 不对）才真下载，
+        # 下完 os.replace 覆盖坏文件。
+        ok, why = check_installed(self.model, self.dest)
+        if ok:
+            self.already_installed = True
+            self.sha256_verified = bool(self.model.get("sha256"))
+            self.downloaded = os.path.getsize(self.dest)
+            self.total = self.downloaded
+            self.message = why
+            self.error = ""
+            self.status = "done"
             self._report()
             return
-        last_error = ""
-        for url in urls:
+        self.status = "downloading"
+        # 源顺序：国外官方源 → 国内镜像 → 更多国内镜像（目录里定义）。
+        try:
+            from models_catalog import download_urls
+            urls = download_urls(self.model)
+        except Exception:
+            urls = [u for u in (self.model.get("url"),
+                                self.model.get("mirror_url")) if u]
+        if not urls:
+            self.status = "error"
+            note = self.model.get("source_note") or ""
+            self.error = ("这个模型没有可用的下载链接，请手动下载后放到 "
+                          "models/%s/ 里。%s" % (self.model["module"], note))
+            self._report()
+            return
+        errors = []
+        for index, url in enumerate(urls):
             if self._stop.is_set():
                 self.status = "cancelled"
                 self._report()
                 return
+            label = self._source_label(index, len(urls))
+            has_next = index + 1 < len(urls)
             try:
                 if self._download_from(url):
-                    # 大小对不上目录里写的：很可能下错了文件（比如 404 页面），
-                    # 别等 SHA256 才发现，先拦下来。
                     expected = self.model.get("size_mb")
                     if expected:
                         got = os.path.getsize(self.part) if os.path.exists(self.part) else 0
-                        # R23：同上，size_mb 是十进制 MB，别按 MiB 算。
+                        # R23：size_mb 是十进制 MB，别按 MiB 算。
+                        # 容差 max(256KB, 1%)：目录里是四舍五入的 MB 数，
+                        # 差几百 KB 正常，差 1% 以上一定是下错/下断了。
                         want = expected * 1000 * 1000
-                        # B11：以前容差 max(5MB, 10%) 太松——SAM3 下到
-                        # 3.1GB（短了 345MB）照样算“下完”，截断文件还
-                        # 会被 os.replace 成正式权重。收紧到 max(1MB, 2%)：
-                        # 目录里的 size_mb 是四舍五入的 MB 数，真实文件
-                        # 差几百 KB 正常，差 2% 以上一定是下错/下断了。
-                        # 第 27 轮（C-S2）：容差从 max(1MB, 2%) 收紧到
-                        # max(256KB, 1%)——1MB 下限会让小文件（比如 16MB 的
-                        # RVM，下到 15MB 也算过）蒙混过关。
                         if abs(got - want) > max(256 * 1000, want * 0.01):
-                            last_error = (
-                                "下载的大小和目录里写的不一样：下了 %.1f MB，"
-                                "目录里写的是 %.1f MB，可能下错了文件，"
-                                "已删除，请重试或手动下载。" % (got / 1000000, want / 1000000))
+                            errors.append(
+                                "%s下载的大小和目录里写的不一样：下了 %.1f MB，"
+                                "目录里写的是 %.1f MB，可能下错了文件，已删除。"
+                                % (label, got / 1000000, want / 1000000))
                             if os.path.exists(self.part):
                                 os.remove(self.part)
                             self.downloaded = 0
+                            self._note_switch(errors[-1], has_next, index, len(urls))
                             continue
                     if self._verify():
-                        # B11：没 SHA 的模型不要谎称“已校验”——
-                        # sha256_verified 只在真的对上 SHA 时才 True，
-                        # 界面和状态里要写明“大小对上了，SHA 没法验”。
+                        # B11：没 SHA 的模型不要谎称“已校验”。
                         self.sha256_verified = bool(self.model.get("sha256"))
                         os.replace(self.part, self.dest)
+                        self.message = ("下载完成（%s）%s。" % (
+                            label,
+                            "，SHA256 校验通过" if self.sha256_verified
+                            else "，大小校验通过，目录里没有 SHA256 没法验哈希"))
+                        self.error = ""
                         self.status = "done"
                         self._report()
                         return
-                    last_error = "下载完了但 SHA256 对不上，文件可能下坏了，已删除，请重试。"
+                    errors.append("%s下载完了但 SHA256 对不上，文件可能下坏了，已删除。" % label)
                     if os.path.exists(self.part):
                         os.remove(self.part)
                     self.downloaded = 0
+                    self._note_switch(errors[-1], has_next, index, len(urls))
                 else:
                     self.status = "cancelled"
                     self._report()
                     return
             except DownloadError as e:
-                # 下到网页、链接是目录页这种：换镜像也没用，直接报错，
-                # 别拿第二个链接再下一遍网页。
-                last_error = str(e)
-                break
+                # 下到网页说明这个源的链接不对；还有下一个源就换下一个
+                # 真试，没有才报错（以前直接 break，有镜像也不试）。
+                errors.append("%s：%s" % (label, e))
+                self._note_switch(errors[-1], has_next, index, len(urls))
+                continue
             except (urllib.error.URLError, TimeoutError, OSError) as e:
-                # R14-5：磁盘满了换镜像也没用，别再拿第二个链接
-                # 白下一遍，直接讲清楚要腾地方（.part 留着，腾完能续传）。
+                # R14-5：磁盘满了换镜像也没用，直接讲清楚要腾地方
+                #（.part 留着，腾完能续传）。
                 if isinstance(e, OSError) and e.errno == errno.ENOSPC:
-                    last_error = (
+                    errors.append(
                         "磁盘满了：%s 所在的磁盘没空间了（这个模型要 %.1f MB）。"
                         "腾点地方再点下载，已下的部分还在，能断点续传。"
-                        % (self.dest_dir,
-                           (self.model.get("size_mb") or 0)))
+                        % (self.dest_dir, (self.model.get("size_mb") or 0)))
                     break
-                last_error = "下载失败：%s，正在换下一个下载源试。" % e
+                errors.append("%s下载失败：%s" % (label, e))
+                self._note_switch(errors[-1], has_next, index, len(urls))
                 continue
         self.status = "error"
-        self.error = last_error or "下载失败，请检查网络后重试。"
+        if errors:
+            # 文案说实话：试完所有源就说试完了、没有下一个了，
+            # 别写“正在换下一个源”却根本没有下一个。
+            self.error = ("下载失败，已试完所有下载源（共 %d 个），没有下一个了。\n%s\n"
+                          "检查网络后重试；也可以手动下载 %s 放到 models/%s/ 里。"
+                          % (len(urls), "\n".join(errors),
+                             self.model["file"], self.model["module"]))
+        else:
+            self.error = "下载失败，请检查网络后重试。"
+        self._report()
+
+    def _note_switch(self, err, has_next, index, total):
+        """一个源失败后的人话进度：真有下一个才说换下一个。"""
+        if has_next:
+            self.message = "%s 正在换下一个下载源试（第 %d/%d 个）。" % (
+                err, index + 2, total)
+            self.error = self.message
+        else:
+            self.message = err
+            self.error = err
         self._report()
 
 
@@ -385,6 +475,7 @@ class DownloadManager:
         self._tasks = {}
         self._queue = []  # 排队等空位的任务 id（按点下载的顺序）
         self._lock = threading.Lock()
+        self._installed_cache = {}  # (路径,大小,mtime) → (ok, 说明)
 
     def start(self, model):
         """开始（或继续）下载一个模型。返回任务。
@@ -392,12 +483,28 @@ class DownloadManager:
         不会一下子起几十个线程抢带宽、抢磁盘。"""
         with self._lock:
             task = self._tasks.get(model["id"])
-            if task is not None and task.status == "done" \
-                    and os.path.isfile(task.dest):
-                # B9：已经下完了就别重下——以前 done 状态会新建任务
-                # 完整重下 141MB（SAM3 是 3.45GB）。
-                return task
             if task is not None and task.status in ("downloading", "queued"):
+                return task
+            # 已装且校验通过就直接回报已安装，不起下载线程、不整包重下
+            #（以前只有本进程里 done 过的任务才拦；重启软件后文件明明
+            # 在、校验也过，点下载还是会完整重下 141MB~3.45GB）。
+            dest_dir0 = os.path.join(self.models_dir, model["module"])
+            dest0 = os.path.join(dest_dir0, model["file"])
+            ok, why = self.check_installed(model)
+            if ok:
+                if task is None:
+                    task = DownloadTask(model, dest_dir0,
+                                        on_progress=self.on_progress,
+                                        on_done=self._task_finished)
+                    self._tasks[model["id"]] = task
+                task.already_installed = True
+                task.sha256_verified = bool(model.get("sha256"))
+                task.downloaded = os.path.getsize(dest0)
+                task.total = task.downloaded
+                task.message = why
+                task.error = ""
+                task.status = "done"
+                task._report()
                 return task
             if task is not None and task.status == "paused":
                 if task._thread is not None and task._thread.is_alive():
@@ -453,6 +560,24 @@ class DownloadManager:
                     nxt.status = "downloading"
                     nxt.start()
 
+    def check_installed(self, model):
+        """(ok, 说明)：桥在门控校验前先问它——已手动装好的门控模型
+        点下载应回报已安装，而不是报“门控下不了”。
+        带缓存：桥问一次、start 再问一次，大模型 sha256 别算两遍；
+        文件大小/mtime 变了缓存自动失效。"""
+        dest = os.path.join(self.models_dir, model["module"], model["file"])
+        try:
+            st = os.stat(dest)
+            key = (dest, st.st_size, st.st_mtime_ns)
+        except OSError:
+            return check_installed(model, dest)
+        cached = self._installed_cache.get(key)
+        if cached is not None:
+            return cached
+        result = check_installed(model, dest)
+        self._installed_cache = {key: result}
+        return result
+
     def pause(self, model_id):
         task = self._tasks.get(model_id)
         if task:
@@ -480,13 +605,17 @@ class DownloadManager:
     def status(self, model_id):
         task = self._tasks.get(model_id)
         if task is None:
-            return {"status": "idle", "downloaded": 0, "total": 0, "speed_bps": 0}
+            return {"status": "idle", "downloaded": 0, "total": 0,
+                    "speed_bps": 0, "error": "", "message": "",
+                    "already_installed": False}
         return {
             "status": task.status,
             "downloaded": task.downloaded,
             "total": task.total,
             "speed_bps": task.speed_bps,
             "error": task.error,
+            "message": task.message,
+            "already_installed": bool(task.already_installed),
             "sha256_verified": bool(task.sha256_verified),
             "sha256_available": bool(task.model.get("sha256")),
         }
