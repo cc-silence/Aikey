@@ -331,7 +331,17 @@ def _check_continuous(files, pattern, name):
     if not nums:
         return
     if nums != list(range(nums[0], nums[0] + len(nums))):
-        missing = [n for n in range(nums[0], nums[-1] + 1) if n not in set(nums)]
+        # 第三轮：只收集前 10 个缺帧号，别把整个缺口展开成列表——
+        # 帧号差极大时（比如混进 frame_99999999.png）以前会造一个
+        # 上亿元素的列表，桥直接卡死/爆内存。
+        missing = []
+        for prev, cur in zip(nums, nums[1:]):
+            for n in range(prev + 1, min(cur, prev + 11)):
+                missing.append(n)
+                if len(missing) >= 10:
+                    break
+            if len(missing) >= 10:
+                break
         raise BridgeError(
             "EXPORT_FRAME_MISMATCH",
             "%s序列帧号不连续：共 %d 帧，从 %d 到 %d，中间缺了 %s，"

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import errno
 import json
+import queue
 import os
 import sys
 import threading
@@ -282,31 +283,59 @@ METHODS = {
 # 只读请求：长任务跑着时也要能立刻处理（模型管理打开看状态、
 # 下载进度、错误日志），不占长任务位、不等长任务。
 READONLY_METHODS = {"ping", "listModules", "getModelStatus", "getDefaults",
-                    "listExrCompressions", "getDownloadStatus", "getErrorLog",
-                    # downloadModel 校验已装要算大文件 sha256，不能占
-                    # 控制锁挡住暂停/停止；它自己有管理器锁保线程安全。
-                    "downloadModel"}
+                    "listExrCompressions", "getDownloadStatus", "getErrorLog"}
 # 控制请求（暂停/继续/停止/下载控制）：互相之间要保序（先暂停后继续
 # 不能乱序执行），用一把锁串行；但不挡只读请求——stopTask 等工作
 # 线程收尾最长 10 秒，这期间 getModelStatus 照样回。
 _control_lock = threading.Lock()
 
+# 下载操作（开始/暂停/取消）必须按发出的顺序执行：第三轮实测，
+# downloadModel 以前走只读通道、pause/cancel 走控制锁，快速连点
+# “下载→取消”时取消可能先处理（任务还不存在，回 idle），随后
+# 下载才真正开始——用户明明取消了，后台却在下。反过来“取消→下载”
+# 也会乱序。改成单队列一个工作线程按序执行；它不占控制锁，
+# downloadModel 算 sha256 的几秒不会挡住 stopTask。
+DOWNLOAD_METHODS = {"downloadModel", "pauseDownload", "cancelDownload"}
+_download_queue = queue.Queue()
+_download_worker_started = False
+_download_worker_lock = threading.Lock()
+
+
+def _run_short(req_id, method, fn, params):
+    try:
+        result = fn(params)
+        _emit({"id": req_id, "ok": True, "result": result})
+    except Exception as e:  # noqa: BLE001 - 桥不能因为一个请求崩掉
+        _emit(_error_response(req_id, method, params, e))
+
+
+def _download_worker():
+    while True:
+        item = _download_queue.get()
+        try:
+            _run_short(*item)
+        finally:
+            _download_queue.task_done()
+
 
 def _handle_short(req_id, method, fn, params):
     """短请求在自己的线程里跑：主循环只读 stdin 分发，长任务和
     stopTask 的 join 都挡不住只读请求。回包可能乱序，靠 id 对应
-    （NDJSON 协议本来就带 id，C++ 侧按 id 收）。"""
-    def run():
-        try:
-            result = fn(params)
-            _emit({"id": req_id, "ok": True, "result": result})
-        except Exception as e:  # noqa: BLE001 - 桥不能因为一个请求崩掉
-            _emit(_error_response(req_id, method, params, e))
-    if method in READONLY_METHODS:
-        run()
+    （NDJSON 协议本来就带 id，C++ 侧按 id 收）。
+    下载操作例外：进单队列保序（见 DOWNLOAD_METHODS 上面的说明）。"""
+    if method in DOWNLOAD_METHODS:
+        global _download_worker_started
+        with _download_worker_lock:
+            if not _download_worker_started:
+                _download_worker_started = True
+                threading.Thread(target=_download_worker, daemon=True,
+                                 name="download-control").start()
+        _download_queue.put((req_id, method, fn, params))
+    elif method in READONLY_METHODS:
+        _run_short(req_id, method, fn, params)
     else:
         with _control_lock:
-            run()
+            _run_short(req_id, method, fn, params)
 
 
 def dispatch_request(req):

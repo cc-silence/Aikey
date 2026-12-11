@@ -512,7 +512,15 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                         if (cancelReqs->contains(id)) {
                             const QString modelId = cancelReqs->take(id);
                             const bool wasPaused = cancelWasPaused->take(modelId);
-                            if (!ok) {
+                            // 第三轮：取消后用户又点了下载/继续，这条
+                            // 取消回包就是过期的——别把新下载的行重置
+                            // 成等待，也别按旧状态恢复。
+                            const bool superseded =
+                                startReqs->values().contains(modelId) ||
+                                resumeReqs->values().contains(modelId);
+                            if (ok && !superseded) {
+                                resetRowToWaiting(modelId);
+                            } else if (!ok && !superseded) {
                                 if (wasPaused) {
                                     setRowPaused(modelId, true);
                                 } else {
@@ -933,7 +941,8 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                                 // 下次点“下载”断点续传，按钮变回“下载”。
                                 QObject::connect(cancelButton, &ActionButton::clicked, body,
                                                   [bridge, rows, status, modelId, cancelReqs,
-                                                   cancelWasPaused, resetRowToWaiting] {
+                                                   cancelWasPaused, resetRowToWaiting,
+                                                   pauseReqs, resumeReqs] {
                                                       auto it = rows->find(modelId);
                                                       if (it == rows->end()) {
                                                           return;
@@ -951,6 +960,20 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                                                       }
                                                       cancelReqs->insert(req, modelId);
                                                       cancelWasPaused->insert(modelId, it->paused);
+                                                      // 第三轮：先点的暂停/继续回包
+                                                      // 还没到就点了取消——那条回包
+                                                      // 到时会把行改回暂停/下载中，
+                                                      // 和桥里已取消对不上。作废它。
+                                                      for (auto pit = pauseReqs->begin();
+                                                           pit != pauseReqs->end();) {
+                                                          pit = pit.value() == modelId
+                                                              ? pauseReqs->erase(pit) : ++pit;
+                                                      }
+                                                      for (auto rit = resumeReqs->begin();
+                                                           rit != resumeReqs->end();) {
+                                                          rit = rit.value() == modelId
+                                                              ? resumeReqs->erase(rit) : ++rit;
+                                                      }
                                                       resetRowToWaiting(modelId);
                                                       status->setText(
                                                           QStringLiteral("正在取消下载…"));

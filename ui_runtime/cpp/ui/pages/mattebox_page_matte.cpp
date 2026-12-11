@@ -400,7 +400,7 @@ void MattePage::updateResultPreview() {
     auto source = QPixmap();
     if (!m_project->frameDir.isEmpty()) {
         source = QPixmap(QDir(m_project->frameDir)
-                             .filePath(QStringLiteral("frame_%04d.png").arg(frame)));
+                             .filePath(PageShared::frameFileName(QStringLiteral("frame_%04d.png"), frame)));
     }
     if (source.isNull() && !m_project->firstFramePath.isEmpty()) {
         source = QPixmap(m_project->firstFramePath);

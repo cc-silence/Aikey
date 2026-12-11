@@ -178,16 +178,17 @@ def do_sam2_track(params):
     if target_w and target_h and result.get("masks"):
         try:
             from PIL import Image
-            first = Image.open(result["masks"][0])
-            if first.size != (target_w, target_h):
+            with Image.open(result["masks"][0]) as first:
+                first_size = first.size
+            if first_size != (target_w, target_h):
                 log("mask 是 %s，原片是 %dx%d，放大回原片尺寸"
-                    % (first.size, target_w, target_h))
+                    % (first_size, target_w, target_h))
                 for mask_path in result["masks"]:
                     _check_stop("跟踪")
-                    img = Image.open(mask_path)
-                    if img.size != (target_w, target_h):
-                        img.resize((target_w, target_h),
-                                   Image.NEAREST).save(mask_path)
+                    with Image.open(mask_path) as img:
+                        if img.size != (target_w, target_h):
+                            img.resize((target_w, target_h),
+                                       Image.NEAREST).save(mask_path)
         except Exception as e:  # noqa: BLE001 - 放大失败不能静默出半尺寸 mask
             raise BridgeError("RUNNER_FAILED",
                               "mask 放大回原片尺寸失败了：%s\n"
@@ -201,13 +202,17 @@ def _matte_input_valid(tmp, expected_frames):
     mtime 比帧还新，以前会直接复用它，抠出来是坏片还不报错。
     读不出帧数就当不能用，重拼一段（慢几秒，好过出坏片）。"""
     try:
-        proc = subprocess.run(
+        proc = _run_interruptible(
             ["ffprobe", "-v", "error", "-select_streams", "v:0",
              "-show_entries", "stream=nb_frames", "-of", "csv=p=0", tmp],
-            capture_output=True, text=True, timeout=30)
+            timeout=30, label="拼临时视频")
         if proc.returncode != 0:
             return False
         return int(proc.stdout.strip()) == expected_frames
+    except BridgeError as e:
+        if e.code == "TASK_STOPPED":
+            raise
+        return False
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
@@ -406,7 +411,8 @@ def _check_mask_video_size(video, mask):
         return
     try:
         from PIL import Image
-        mw, mh = Image.open(mask).size
+        with Image.open(mask) as _mask_img:
+            mw, mh = _mask_img.size
     except Exception:
         return  # mask 读不出来由 runner 去报，这里不抢
     vw = vh = 0
@@ -417,14 +423,20 @@ def _check_mask_video_size(video, mask):
         tmp = os.path.join(
             tempfile.gettempdir(),
             "mattebox_size_check_%d.png" % os.getpid())
-        proc = subprocess.run(
+        proc = _run_interruptible(
             ["ffmpeg", "-y", "-v", "error", "-i", video,
              "-frames:v", "1", tmp],
-            capture_output=True, text=True, timeout=60)
+            timeout=60, label="抠像")
         if proc.returncode == 0 and os.path.isfile(tmp):
             from PIL import Image as _Image
-            vw, vh = _Image.open(tmp).size
+            with _Image.open(tmp) as _tmp_img:
+                vw, vh = _tmp_img.size
         _remove_quiet(tmp)
+    except BridgeError as e:
+        _remove_quiet(tmp)
+        if e.code == "TASK_STOPPED":
+            raise
+        # 校验帧抽取超时：下面走 cv2 兜底读第一帧。
     except (OSError, subprocess.SubprocessError):
         pass
     if not vw or not vh:

@@ -118,6 +118,13 @@ QString exportLogFor(const QString &windowKey, QWidget *parent,
     return message;
 }
 
+QString frameFileName(const QString &stem, int frame) {
+    QString name = stem;
+    name.replace(QStringLiteral("%04d"),
+                 QStringLiteral("%1").arg(frame, 4, 10, QLatin1Char('0')));
+    return name;
+}
+
 QString trimapOverlayPath(const QString &outDir, int frame) {
     return QDir(outDir).filePath(
         QStringLiteral("trimap_overlay_%1.png").arg(frame, 4, 10, QLatin1Char('0')));

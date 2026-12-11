@@ -20,19 +20,101 @@ from task_control import _check_stop, _run_interruptible, _set_partial
 _SEQ_SUFFIXES = (".png", ".jpg", ".jpeg")
 
 
+def _acquire_frame_dir_lock(frame_dir):
+    """帧文件夹锁：两个 MatteBox 同时导同一个素材会抢同一个
+    frame_dir，一个删旧帧一个写新帧，跟踪拿到的帧是混的。
+    锁里写 PID；进程死了留下的锁算陈旧锁，删掉接着导。
+    返回锁文件路径，调用方 finally 里删掉。"""
+    os.makedirs(frame_dir, exist_ok=True)
+    lock = os.path.join(frame_dir, ".lock")
+    for _attempt in range(2):
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            pid = 0
+            try:
+                with open(lock, "r") as lf:
+                    pid = int(lf.read().strip() or 0)
+            except (OSError, ValueError):
+                pass
+            if _pid_alive(pid):
+                raise BridgeError(
+                    "IMPORT_IN_PROGRESS",
+                    "另一个 MatteBox（进程 %d）正在导入这个素材，等它导完"
+                    "再试；如果那个进程已经没了，删掉 %s 再试。"
+                    % (pid, lock))
+            try:
+                os.remove(lock)
+            except OSError:
+                pass
+    else:
+        raise BridgeError(
+            "IMPORT_IN_PROGRESS",
+            "另一个 MatteBox 正在导入这个素材，等它导完再试；"
+            "如果那个进程已经没了，删掉 %s 再试。" % lock)
+    try:
+        os.write(fd, str(os.getpid()).encode())
+    except OSError:
+        pass
+    os.close(fd)
+    return lock
+
+
+def _staging_dir(frame_dir):
+    """导入暂存区（第三轮）：新帧先写到旁边暂存文件夹，全部成功
+    才换进 frame_dir。以前先清旧帧再写，导入一半失败/被停，
+    上次导好的帧也被删光了，工程还指着 frame_dir。
+    拿到帧文件夹锁之后调用：顺手清掉上次被杀留下的暂存区。"""
+    import glob
+    import shutil
+    for stale in glob.glob(glob.escape(frame_dir) + ".staging-*"):
+        if os.path.isdir(stale):
+            shutil.rmtree(stale, ignore_errors=True)
+    staging = frame_dir + ".staging-%d" % os.getpid()
+    os.makedirs(staging, exist_ok=True)
+    return staging
+
+
+def _swap_staged_frames(staging, frame_dir):
+    """暂存区帧全部就绪后换进 frame_dir：清旧帧、移新帧、删暂存区。
+    只动纯数字帧号的 frame_*.png，用户放的备份文件不动。"""
+    import shutil
+    for old in _expand_pattern(os.path.join(frame_dir, "frame_%04d.png")):
+        try:
+            os.remove(old)
+        except OSError:
+            pass
+    for staged in _expand_pattern(os.path.join(staging, "frame_%04d.png")):
+        shutil.move(staged, os.path.join(frame_dir, os.path.basename(staged)))
+    shutil.rmtree(staging, ignore_errors=True)
+
+
+def _discard_staging(staging):
+    import shutil
+    if staging:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
 def _copy_sequence_frame_proxy(src, dest, proxy):
     """图片序列帧按代理缩放后写成 PNG：优先 ffmpeg scale，
     没有 ffmpeg 用 Pillow；两个都没有就报清楚错，不静默按原尺寸拷
     （那等于代理没生效还不告诉用户）。"""
     scale = "iw/2:ih/2" if proxy == "half" else "iw/4:ih/4"
     try:
-        proc = subprocess.run(
+        # 第三轮：走可中断通道——以前 subprocess.run 跑着时点停止
+        # 停不掉它，关窗口还会留孤儿 ffmpeg 继续写文件。
+        proc = _run_interruptible(
             ["ffmpeg", "-y", "-v", "error", "-i", src,
              "-vf", "scale=%s" % scale, dest],
-            capture_output=True, text=True, timeout=120)
+            timeout=120, label="代理缩放")
         if proc.returncode == 0 and os.path.isfile(dest):
             return
         ffmpeg_err = (proc.stderr or "").strip()[-300:]
+    except BridgeError as e:
+        if e.code == "TASK_STOPPED":
+            raise
+        ffmpeg_err = e.message
     except (OSError, subprocess.SubprocessError):
         ffmpeg_err = "没找到 ffmpeg"
     try:
@@ -182,55 +264,71 @@ def _import_image_sequence(params, seq_files, path):
     chosen = files[start0:] if end0 < 0 else files[start0:end0 + 1]
     _validate_sequence_frames(chosen)
     frame_dir = os.path.join(os.path.dirname(base_dir) or ".", stem + "_frames")
-    os.makedirs(frame_dir, exist_ok=True)
-    _set_partial(video=path or base_dir, frame_dir=frame_dir)
-    for old in _expand_pattern(os.path.join(frame_dir, "frame_%04d.png")):
+    # 第三轮：序列导入也要锁 + 暂存区（以前只有视频解帧有锁）——
+    # 两个 MatteBox 导同一序列会互删帧；导入一半失败/被停，
+    # 上次导好的帧也被清光。先写暂存区，全成功才换进去。
+    lock = _acquire_frame_dir_lock(frame_dir)
+    staging = None
+    try:
+        staging = _staging_dir(frame_dir)
+        _set_partial(video=path or base_dir, frame_dir=frame_dir)
+        for idx, src in enumerate(chosen):
+            _check_stop("导入序列帧")
+            dest = os.path.join(staging, "frame_%04d.png" % idx)
+            suffix = os.path.splitext(src)[1].lower()
+            if proxy != "none":
+                _copy_sequence_frame_proxy(src, dest, proxy)
+            elif suffix in (".jpg", ".jpeg", ".exr"):
+                # JPG/EXR 要转成真 PNG：以前直接改名拷贝，
+                # frame_0000.png 里装的是 JPEG，后面按 PNG 解就炸。
+                # 走可中断通道：点停止能停、关窗口不留孤儿 ffmpeg；
+                # 没装 ffmpeg 以前冒泡英文 INTERNAL_ERROR，现在讲中文。
+                try:
+                    proc = _run_interruptible(
+                        ["ffmpeg", "-y", "-v", "error", "-i", src, dest],
+                        timeout=120, label="导入序列帧")
+                except FileNotFoundError:
+                    raise BridgeError(
+                        "NO_EXTRACT_TOOL",
+                        "这帧是 %s，要用 ffmpeg 转成 PNG，但没找到 ffmpeg：%s\n"
+                        "装 ffmpeg（加进 PATH）再试，或先在外面转成 PNG 序列。"
+                        % (suffix.upper().lstrip("."), src))
+                if proc.returncode != 0 or not os.path.isfile(dest):
+                    if suffix == ".exr":
+                        raise BridgeError(
+                            "SEQUENCE_EXR_FAILED",
+                            "这帧 EXR 转不成 PNG：%s\n"
+                            "先在外面把 EXR 序列转成 PNG 序列再导（或装 ffmpeg 再试）。"
+                            % src)
+                    raise BridgeError(
+                        "SEQUENCE_JPG_FAILED",
+                        "这帧 JPG 转不成 PNG：%s\n文件可能坏了，换一帧再试。" % src)
+            else:
+                shutil.copyfile(src, dest)
+        _swap_staged_frames(staging, frame_dir)
+        staging = None
+    finally:
+        _discard_staging(staging)
         try:
-            os.remove(old)
+            os.remove(lock)
         except OSError:
             pass
-    for idx, src in enumerate(chosen):
-        _check_stop("导入序列帧")
-        dest = os.path.join(frame_dir, "frame_%04d.png" % idx)
-        suffix = os.path.splitext(src)[1].lower()
-        if proxy != "none":
-            _copy_sequence_frame_proxy(src, dest, proxy)
-        elif suffix in (".jpg", ".jpeg"):
-            # JPG 也要转成真 PNG：以前直接改名拷贝，frame_0000.png
-            # 里装的是 JPEG，后面按 PNG 解就炸、报错还误导。
-            proc = subprocess.run(
-                ["ffmpeg", "-y", "-v", "error", "-i", src, dest],
-                capture_output=True, text=True, timeout=120)
-            if proc.returncode != 0 or not os.path.isfile(dest):
-                raise BridgeError(
-                    "SEQUENCE_JPG_FAILED",
-                    "这帧 JPG 转不成 PNG：%s\n文件可能坏了，换一帧再试。" % src)
-        elif suffix == ".exr":
-            # EXR 先转 PNG：ffmpeg 能读 OpenEXR；转不动就明说，
-            # 别把 .exr 直接改名成 .png 骗过后面（那样读出来是坏图）。
-            proc = subprocess.run(
-                ["ffmpeg", "-y", "-v", "error", "-i", src, dest],
-                capture_output=True, text=True, timeout=120)
-            if proc.returncode != 0 or not os.path.isfile(dest):
-                raise BridgeError(
-                    "SEQUENCE_EXR_FAILED",
-                    "这帧 EXR 转不成 PNG：%s\n"
-                    "先在外面把 EXR 序列转成 PNG 序列再导（或装 ffmpeg 再试）。"
-                    % src)
-        else:
-            shutil.copyfile(src, dest)
     # 第一帧尺寸：ffprobe 读 frame_0000.png；读不到就只报帧数，
     # 尺寸留 0，界面按实际图算。
     width, height = 0, 0
     try:
-        proc = subprocess.run(
+        proc = _run_interruptible(
             ["ffprobe", "-v", "quiet", "-print_format", "json",
              "-show_streams", os.path.join(frame_dir, "frame_0000.png")],
-            capture_output=True, text=True, timeout=30)
+            timeout=30, label="导入序列帧")
         if proc.returncode == 0:
             stream = next(s for s in json.loads(proc.stdout)["streams"]
                           if s["codec_type"] == "video")
             width, height = int(stream["width"]), int(stream["height"])
+    except BridgeError as e:
+        if e.code == "TASK_STOPPED":
+            raise
+        width, height = 0, 0
     except (OSError, ValueError, KeyError, StopIteration, subprocess.SubprocessError):
         width, height = 0, 0
     info = {
@@ -326,10 +424,10 @@ def do_import_video(params):
     # 出文件，和 ffprobe 根本不在，这是两回事，报错不能混成一句
     # “没有 ffprobe 也没有 OpenCV”。
     try:
-        proc = subprocess.run(
+        proc = _run_interruptible(
             ["ffprobe", "-v", "quiet", "-print_format", "json",
              "-show_streams", "-show_format", path],
-            capture_output=True, text=True, timeout=30)
+            timeout=30, label="导入")
         ffprobe_ran = True
         if proc.returncode == 0:
             data = json.loads(proc.stdout)
@@ -368,6 +466,12 @@ def do_import_video(params):
             "NO_VIDEO_STREAM",
             "这个文件里没有视频画面：%s\n只有音频、或者根本不是视频文件。"
             "换个 MP4/MOV 再试。" % path)
+    except BridgeError as e:
+        # 停止要原样抛；ffprobe 超时则当读不到，走 cv2 兜底。
+        if e.code == "TASK_STOPPED":
+            raise
+        ffprobe_ran = True
+        info = None
     except (ValueError, KeyError, OSError, subprocess.SubprocessError):
         # KeyError：ffprobe 的 JSON 里缺 streams / width / avg_frame_rate
         # 这种字段——以前没抓，冒泡成含糊的 INTERNAL_ERROR，用户看不懂。
@@ -376,19 +480,22 @@ def do_import_video(params):
         try:
             import cv2
             cap = cv2.VideoCapture(path)
-            if not cap.isOpened():
-                raise BridgeError("VIDEO_UNREADABLE",
-                                  "打不开这个视频：%s\n换个 MP4/MOV 再试。" % path)
-            info = {
-                "path": path,
-                "width": int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
-                "height": int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
-                "fps": cap.get(cv2.CAP_PROP_FPS),
-                "duration": 0,
-                "frames": int(cap.get(cv2.CAP_PROP_FRAME_COUNT)),
-                "codec": "",
-            }
-            cap.release()
+            try:
+                if not cap.isOpened():
+                    raise BridgeError("VIDEO_UNREADABLE",
+                                      "打不开这个视频：%s\n换个 MP4/MOV 再试。" % path)
+                info = {
+                    "path": path,
+                    "width": int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                    "height": int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+                    "fps": cap.get(cv2.CAP_PROP_FPS),
+                    "duration": 0,
+                    "frames": int(cap.get(cv2.CAP_PROP_FRAME_COUNT)),
+                    "codec": "",
+                }
+            finally:
+                cap.release()
+
         except ImportError:
             if ffprobe_ran:
                 # ffprobe 明明在，跑了也读不出——是文件本身坏了，
@@ -438,12 +545,16 @@ def do_import_video(params):
         if _pre_vf:
             _pre_cmd += ["-vf", ",".join(_pre_vf)]
         _pre_cmd += ["-frames:v", "1", preview]
-        proc = subprocess.run(
-            _pre_cmd, capture_output=True, text=True, timeout=60)
+        proc = _run_interruptible(_pre_cmd, timeout=60, label="导入")
         if proc.returncode == 0 and os.path.isfile(preview):
             info["first_frame"] = preview
         else:
             _remove_quiet(preview)
+    except BridgeError as e:
+        _remove_quiet(preview)
+        if e.code == "TASK_STOPPED":
+            raise
+        # 预览超时不拦导入：没预览图照样解帧，界面按帧文件夹显示。
     except (OSError, subprocess.SubprocessError):
         _remove_quiet(preview)
     # 解帧：SAM2 跟踪要的是帧文件夹，不是视频文件。
@@ -486,56 +597,25 @@ def _extract_frames(path, info, start_frame=0, end_frame=-1, proxy="none"):
     锁里写 PID；进程死了留下的锁算陈旧锁，删掉接着导。"""
     stem = os.path.splitext(os.path.basename(path))[0]
     frame_dir = os.path.join(os.path.dirname(path) or ".", stem + "_frames")
-    os.makedirs(frame_dir, exist_ok=True)
-    lock = os.path.join(frame_dir, ".lock")
+    lock = _acquire_frame_dir_lock(frame_dir)
+    staging = None
     try:
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        pid = 0
-        try:
-            with open(lock, "r") as lf:
-                pid = int(lf.read().strip() or 0)
-        except (OSError, ValueError):
-            pass
-        if _pid_alive(pid):
-            raise BridgeError(
-                "IMPORT_IN_PROGRESS",
-                "另一个 MatteBox（进程 %d）正在导入这个视频，等它导完"
-                "再试；如果那个进程已经没了，删掉 %s 再试。"
-                % (pid, lock))
-        try:
-            os.remove(lock)
-        except OSError:
-            pass
-        # A-L7：清掉陈旧锁之后再建锁也可能被另一个进程抢先——
-        # 以前这里的 os.open 在 try 外面，FileExistsError 会直接
-        # 冒泡成 INTERNAL_ERROR。现在包进来，抢到了就老实报
-        # IMPORT_IN_PROGRESS。
-        try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            raise BridgeError(
-                "IMPORT_IN_PROGRESS",
-                "另一个 MatteBox 正在导入这个视频，等它导完再试；"
-                "如果那个进程已经没了，删掉 %s 再试。" % lock)
-    try:
-        os.write(fd, str(os.getpid()).encode())
-    except OSError:
-        pass
-    os.close(fd)
-    _set_partial(video=path, frame_dir=frame_dir)
-    try:
-        return _extract_frames_inner(path, info, frame_dir, start_frame,
-                                     end_frame, proxy)
+        staging = _staging_dir(frame_dir)
+        _set_partial(video=path, frame_dir=frame_dir)
+        result = _extract_frames_inner(path, info, frame_dir, staging,
+                                       start_frame, end_frame, proxy)
+        staging = None  # 已换进 frame_dir，暂存区没了
+        return result
     finally:
+        _discard_staging(staging)
         try:
             os.remove(lock)
         except OSError:
             pass
 
 
-def _extract_frames_inner(path, info, frame_dir, start_frame=0, end_frame=-1,
-                          proxy="none"):
+def _extract_frames_inner(path, info, frame_dir, staging, start_frame=0,
+                          end_frame=-1, proxy="none"):
     # A-M5：参数校验必须在清旧帧之前——以前先清帧再校验，代理写错
     # 一个字母、结束帧比起始帧小，旧帧已经被删光了，等于白丢一次导入。
     if proxy not in ("none", "half", "quarter"):
@@ -545,18 +625,11 @@ def _extract_frames_inner(path, info, frame_dir, start_frame=0, end_frame=-1,
         raise BridgeError("PARAM_INVALID",
                           "帧范围不对：结束帧 %d 比起始帧 %d 还小。"
                           % (end_frame, start_frame))
-    # 重复导入会复用同一个帧文件夹：先清掉上次的 frame_*.png，
-    # 否则这次范围更短（比如只取前 10 帧）时，旧的多余帧还留在里面，
-    # 帧数数出来是错的，SAM2 还会去跟踪那些根本不存在的旧帧。
-    # 只删纯数字帧号的文件（走 _expand_pattern）：用户放进去的
-    # frame_0005_backup.png 这种不是解出来的帧，别替他删掉。
-    import glob
-    for old in _expand_pattern(os.path.join(frame_dir, "frame_%04d.png")):
-        try:
-            os.remove(old)
-        except OSError:
-            pass
-    pattern = os.path.join(frame_dir, "frame_%04d.png")
+    # 第三轮：新帧先解到暂存区，全部成功才换进 frame_dir——
+    # 以前先清旧帧再解，解一半失败/被停，上次导好的帧也删光了。
+    # 换入时 _swap_staged_frames 会清旧帧（范围变短不多留尾巴），
+    # 只删纯数字帧号文件，用户放的备份文件不动。
+    pattern = os.path.join(staging, "frame_%04d.png")
     total = info.get("frames") or 0
     count = None
     if end_frame >= 0:
@@ -622,34 +695,38 @@ def _extract_frames_inner(path, info, frame_dir, start_frame=0, end_frame=-1,
                 "没有 ffmpeg 也没有 OpenCV，解不了帧。\n"
                 "装 ffmpeg（加进 PATH）或装 OpenCV 再试。")
         cap = cv2.VideoCapture(path)
-        if not cap.isOpened():
-            raise BridgeError("VIDEO_UNREADABLE",
-                              "打不开这个视频：%s\n换个 MP4/MOV 再试。" % path)
-        if start_frame:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
-        idx = 0
-        while count is None or idx < count:
-            _check_stop("解帧")
-            ok, frame = cap.read()
-            if not ok:
-                break
-            if proxy == "half":
-                frame = cv2.resize(frame, None, fx=0.5, fy=0.5,
-                                   interpolation=cv2.INTER_AREA)
-            elif proxy == "quarter":
-                frame = cv2.resize(frame, None, fx=0.25, fy=0.25,
-                                   interpolation=cv2.INTER_AREA)
-            cv2.imwrite(os.path.join(frame_dir, "frame_%04d.png" % idx), frame)
-            idx += 1
-        cap.release()
+        try:
+            if not cap.isOpened():
+                raise BridgeError("VIDEO_UNREADABLE",
+                                  "打不开这个视频：%s\n换个 MP4/MOV 再试。" % path)
+            if start_frame:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+            idx = 0
+            while count is None or idx < count:
+                _check_stop("解帧")
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                if proxy == "half":
+                    frame = cv2.resize(frame, None, fx=0.5, fy=0.5,
+                                       interpolation=cv2.INTER_AREA)
+                elif proxy == "quarter":
+                    frame = cv2.resize(frame, None, fx=0.25, fy=0.25,
+                                       interpolation=cv2.INTER_AREA)
+                cv2.imwrite(os.path.join(staging, "frame_%04d.png" % idx),
+                            frame)
+                idx += 1
+        finally:
+            cap.release()
     # R22：别用裸 glob 数帧——帧文件夹里混进 frame_0005_backup.png
     # 也会被 "frame_*.png" 数进去，导入页报的帧数就比实际多，
     # 和 R20 修 _expand_pattern 是同一个坑，这里漏了。
     # 走 _expand_pattern，只认纯数字帧号。
-    files = _expand_pattern(os.path.join(frame_dir, "frame_%04d.png"))
+    files = _expand_pattern(os.path.join(staging, "frame_%04d.png"))
     if not files:
         raise BridgeError("VIDEO_EXTRACT_FAILED",
                           "解帧后一帧都没出来：%s\n换个 MP4/MOV 再试。" % path)
+    _swap_staged_frames(staging, frame_dir)
     return frame_dir, len(files)
 
 

@@ -24,7 +24,9 @@ def _safe_window(window):
     万一不是字符串（比如数字/列表），.strip() 会直接打崩桥。
     非字符串一律当成“桥”，不崩、不报 PARAM_INVALID（日志不能拦正事）。"""
     if isinstance(window, str) and window.strip():
-        return window.strip()
+        # 第三轮：window 超长会让日志文件名超长、写不进去还静默；
+        # 截到 64 字，正常窗口名（导入/抠像…）远用不到。
+        return window.strip()[:64]
     return "桥"
 
 
@@ -43,6 +45,10 @@ def _log_error(window, method, code, message):
             import datetime
             ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             flat = "；".join(str(message).splitlines()).strip()
+            # 第三轮：一条超长消息（比如把整个参数列表 repr 进来）
+            # 能把日志撑到几 MB，截断逻辑还要整文件读进内存。
+            if len(flat) > 4000:
+                flat = flat[:4000] + "…（太长已截断）"
             line = ("[%s] [%s] [%s] 错码=%s | 原因=%s\n"
                     % (ts, name, method, code, flat))
             if (os.path.isfile(path)

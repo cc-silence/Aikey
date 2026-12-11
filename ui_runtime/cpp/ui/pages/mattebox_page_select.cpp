@@ -488,6 +488,12 @@ void SelectPage::onFrameChanged(int frame) {
 }
 
 void SelectPage::onPointClicked(const QPoint &pos, bool foreground) {
+    // 第三轮：跟踪跑着时打的点不会进这次跟踪（参数已发出），
+    // 以前照样落点存盘，用户以为新点算进去了。忙时拦下讲清楚。
+    if (m_pendingRequest != -1) {
+        m_statusLabel->setText(tr("正在跟踪：这次用的还是开始前打的点，等跑完再改点"));
+        return;
+    }
     if (foreground) {
         m_fgPoints.append(pos);
     } else {
@@ -504,6 +510,10 @@ void SelectPage::onPointClicked(const QPoint &pos, bool foreground) {
 }
 
 void SelectPage::onDeletePointClicked() {
+    if (m_pendingRequest != -1) {
+        m_statusLabel->setText(tr("正在跟踪，等跑完再删点"));
+        return;
+    }
     // 删选中点：列表按点击顺序排，前景背景交错。按这一项存的极性
     // 数它在同极性里排第几，再删对应那串——以前假设前半全是前景，
     // 先打背景再打前景时删第 1 行会删错成前景点。
@@ -558,6 +568,10 @@ void SelectPage::onToolChanged(const QString &id) {
 }
 
 void SelectPage::onMarqueeSelected(const QRect &rect) {
+    if (m_pendingRequest != -1) {
+        m_statusLabel->setText(tr("正在跟踪：这次用的还是开始前的框，等跑完再改框"));
+        return;
+    }
     // 图上拖框选完了：把矩形填进框选的 4 个数字框（原图像素），
     // 再按它跑跟踪；数字框改了也存，下次打开还在。
     m_boxX1->setValue(rect.left());
@@ -571,6 +585,10 @@ void SelectPage::onMarqueeSelected(const QRect &rect) {
 }
 
 void SelectPage::onClearPointsClicked() {
+    if (m_pendingRequest != -1) {
+        m_statusLabel->setText(tr("正在跟踪，等跑完再清空点和框"));
+        return;
+    }
     m_fgPoints.clear();
     m_bgPoints.clear();
     m_preview->setPoints(m_fgPoints, m_bgPoints);
@@ -684,6 +702,10 @@ void SelectPage::onTrackClicked() {
 }
 
 void SelectPage::onResetClicked() {
+    if (m_pendingRequest != -1) {
+        m_statusLabel->setText(tr("正在跟踪，等跑完再重置"));
+        return;
+    }
     // B22：以前只重置阈值/填洞/不重叠/方向，模型下拉和框坐标都不动，
     // 却提示“已重置为默认值”，是假话。
     onClearPointsClicked();

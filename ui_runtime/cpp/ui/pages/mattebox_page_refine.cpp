@@ -574,9 +574,9 @@ void RefinePage::onRefineClicked() {
     // 以前发的是 frame / frame_dir / alpha_pattern，runner 收不到 image
     // 和 mask，必报“找不到关键帧图片或粗 mask”。
     const QString image = QDir(m_project->frameDir)
-                              .filePath(QStringLiteral("frame_%04d.png").arg(frame));
+                              .filePath(PageShared::frameFileName(QStringLiteral("frame_%04d.png"), frame));
     const QString mask = QDir(QFileInfo(m_project->maskPath).absolutePath())
-                             .filePath(QStringLiteral("mask_%04d.png").arg(frame));
+                             .filePath(PageShared::frameFileName(QStringLiteral("mask_%04d.png"), frame));
     if (!QFile::exists(image)) {
         m_statusLabel->setText(tr("找不到第 %1 帧的图片：%2").arg(frame).arg(image));
         MatteBoxErrorLog::record(QStringLiteral("refine"), tr("对这帧精修"),
@@ -594,7 +594,7 @@ void RefinePage::onRefineClicked() {
         return;
     }
     const QString out = QDir(QDir(m_project->outDir).filePath(QStringLiteral("refined")))
-                            .filePath(QStringLiteral("alpha_%04d.png").arg(frame));
+                            .filePath(PageShared::frameFileName(QStringLiteral("alpha_%04d.png"), frame));
     // 撤销备份必须在精修之前做：以前是精修完把新 alpha 拷成 .bak，
     // 撤销等于把新 alpha 拷回新 alpha，根本没撤销。
     // 备份路径记在共享的 project 里（不是页面成员）：切页会销毁页面，
@@ -680,7 +680,7 @@ void RefinePage::onResetClicked() {
     // 的精修结果”——是假话。现在真删这帧的精修 alpha 和它的备份。
     const int frame = m_frameSpin->value();
     const QString out = QDir(QDir(m_project->outDir).filePath(QStringLiteral("refined")))
-                            .filePath(QStringLiteral("alpha_%04d.png").arg(frame));
+                            .filePath(PageShared::frameFileName(QStringLiteral("alpha_%04d.png"), frame));
     bool deleted = false;
     if (QFile::exists(out)) {
         deleted = QFile::remove(out);

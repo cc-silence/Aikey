@@ -22,7 +22,8 @@ def _frame_no(path):
 def _image_size(path):
     try:
         from PIL import Image
-        return Image.open(path).size
+        with Image.open(path) as img:
+            return img.size
     except Exception:
         return None
 
@@ -66,19 +67,22 @@ def do_apply_refined(params):
                           "先在精修页修至少一帧再点“应用到导出”。" % refined_dir)
 
     merged_dir = os.path.join(out_dir, "refined_merged")
+    # 第三轮：源文件不能就在合并目录里——清旧合并帧时会把源 alpha/
+    # 精修帧一起删掉。正常界面里 refined/ 和 refined_merged/ 是
+    # 两个目录，撞上说明目录选错了，直接讲清楚。
+    _merged_abs = os.path.normcase(os.path.realpath(merged_dir))
+    for _src in matte_files + refined_files:
+        if os.path.normcase(os.path.realpath(os.path.dirname(_src))) == _merged_abs:
+            raise BridgeError(
+                "PARAM_INVALID",
+                "合并输出目录和源文件在同一个文件夹里：%s\n"
+                "换一个输出目录再点“应用到导出”，不然清旧帧会删掉源文件。"
+                % merged_dir)
     try:
         os.makedirs(merged_dir, exist_ok=True)
     except OSError as e:
         raise BridgeError("PARAM_INVALID",
                           "合并输出目录建不出来：%s\n%s" % (merged_dir, e))
-    # 上次合并的旧帧要先清掉：换个更短的片子再点“应用到导出”，
-    # 旧的多余帧还留在目录里，导出按 pattern 展开时会把它们也算进去，
-    # 帧数就对不上了。只清纯数字帧号的 alpha 文件，别的东西不动。
-    for _old in _expand_pattern(os.path.join(merged_dir, "alpha_%04d.png")):
-        try:
-            os.remove(_old)
-        except OSError:
-            pass
     # B-M3：精修 alpha 必须和抠像 alpha 同尺寸、同帧号才算数。
     # 尺寸对不上（比如换了代理/换了视频重抠）就直接报错，别悄悄
     # 把错尺寸的 alpha 混进导出；帧号不在抠像序列里的精修帧
@@ -118,6 +122,34 @@ def do_apply_refined(params):
                 stale += 1
         except OSError:
             pass
+    # 去溢色图也先验完再动任何文件（同上：坏图不能让上次合并的
+    # fg 被清掉、alpha 又换成新的，两边对不上）。
+    fg_pattern = params.get("fg_pattern", "")
+    fg_files = _expand_pattern(fg_pattern) if fg_pattern else []
+    fg_by_no = {_frame_no(p): p for p in fg_files}
+    despilled_by_no = {}
+    if fg_pattern:
+        for p in _expand_pattern(
+                os.path.join(refined_dir, "alpha_%04d_despilled.png")):
+            m = re.search(r"alpha_(\d+)_despilled\.png$",
+                          os.path.basename(p))
+            if m:
+                despilled_by_no[int(m.group(1))] = p
+        for _no, _p in despilled_by_no.items():
+            if _no in fg_by_no and _image_size(_p) is None:
+                raise BridgeError(
+                    "PARAM_INVALID",
+                    "第 %d 帧的去溢色图读不出来，文件可能坏了：%s\n"
+                    "重新精修这一帧再点“应用到导出”." % (_no, _p))
+    # 校验全过了才清上次合并的旧帧（第三轮：以前先清后验，精修帧
+    # 坏/尺寸不对时上次合并结果已被删光，工程还指着那个 pattern，
+    # 导出只会报没帧）。换个更短的片子再合并，旧多余帧也要清，
+    # 不然导出按 pattern 展开会把它们算进去。
+    for _old in _expand_pattern(os.path.join(merged_dir, "alpha_%04d.png")):
+        try:
+            os.remove(_old)
+        except OSError:
+            pass
     merged = []
     used_refined = 0
     for src in matte_files:
@@ -142,18 +174,7 @@ def do_apply_refined(params):
     # 只放在 refined/ 里、导出还用抠像原版前景，等于白修。
     # refined/ 里有 <alpha 文件名>_despilled.png 的帧，就把去溢色
     # 后的前景也合并一份，导出页改用合并后的 fg_pattern。
-    fg_pattern = params.get("fg_pattern", "")
     if fg_pattern:
-        fg_files = _expand_pattern(fg_pattern)
-        fg_by_no = {_frame_no(p): p for p in fg_files}
-        despilled_by_no = {}
-        despilled_files = _expand_pattern(
-            os.path.join(refined_dir, "alpha_%04d_despilled.png"))
-        for p in despilled_files:
-            m = re.search(r"alpha_(\d+)_despilled\.png$",
-                          os.path.basename(p))
-            if m:
-                despilled_by_no[int(m.group(1))] = p
         if despilled_by_no:
             # 去溢色图只在 refined/ 里按 alpha 帧号找：先清掉上次
             # 合并的旧 fg，再按帧号拼。

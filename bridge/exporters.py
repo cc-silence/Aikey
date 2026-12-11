@@ -178,6 +178,30 @@ def _clear_old_outputs(out_dir, prefix, which):
                 pass
 
 
+def _check_no_output_overlap(input_files, out_dir, out_names,
+                             clear_patterns=()):
+    """第三轮：导出目录/前缀和输入序列撞上时先拦——_clear_old_outputs
+    会先清同前缀旧帧，如果输入正好就是那些文件（拿上次导出的序列
+    再导一遍、输出还选回同一个目录），清完输入就没了，导出失败
+    还把源文件删了。输出名和任一输入同路径就报错，换目录/前缀。"""
+    inputs = {os.path.normcase(os.path.realpath(p)) for p in input_files if p}
+    # 清旧帧的范围比这次要写的还大（旧长片尾巴也清）：输入只要落在
+    # 清理范围内就拦，不只看这次的输出名。
+    for pat in clear_patterns:
+        for old in _pattern_files(pat):
+            if os.path.normcase(os.path.realpath(old)) in inputs:
+                raise ValueError(
+                    "导出会覆盖输入文件：%s\n输出目录和前缀与输入序列撞上了，"
+                    "换一个输出目录，或改一下文件名前缀再导出。" % old)
+    for name in out_names:
+        out = os.path.normcase(os.path.realpath(os.path.join(out_dir, name)))
+        if out in inputs:
+            raise ValueError(
+                "导出会覆盖输入文件：%s\n输出目录和前缀与输入序列撞上了，"
+                "换一个输出目录，或改一下文件名前缀再导出。"
+                % os.path.join(out_dir, name))
+
+
 def _check_pair_sizes(fg_files, alpha_files):
     """写之前先把所有帧的尺寸对一遍（只读文件头，不解像素）：
     尺寸不一致要报错就该在动笔之前报——以前是边写边校验，第 5 帧
@@ -208,8 +232,10 @@ def _load_pair(fg_path, al_path):
     from PIL import Image
     import numpy as np
     try:
-        fg = np.asarray(Image.open(fg_path).convert("RGB"))
-        al = np.asarray(Image.open(al_path).convert("L"))
+        with Image.open(fg_path) as _fg_img:
+            fg = np.asarray(_fg_img.convert("RGB"))
+        with Image.open(al_path) as _al_img:
+            al = np.asarray(_al_img.convert("L"))
     except Exception:
         raise ValueError(
             "有一帧读不出来，文件可能坏了：%s / %s\n"
@@ -238,6 +264,20 @@ def write_png_sequence(fg_files, alpha_files, out_dir, prefix, start=0,
     # R15-2：两路都导时先把尺寸对一遍再动笔，别写一半才发现不对。
     if which == "both":
         _check_pair_sizes(fg_files, alpha_files)
+    _count = len(fg_files) if which != "alpha" else len(alpha_files)
+    _out_names = []
+    for _i in range(_count):
+        if which in ("both", "fg"):
+            _out_names.append("%s_fg_%04d.png" % (prefix, start + _i))
+        if which in ("both", "alpha"):
+            _out_names.append("%s_alpha_%04d.png" % (prefix, start + _i))
+    _clear_pats = []
+    if which in ("both", "fg"):
+        _clear_pats.append(os.path.join(out_dir, "%s_fg_%%04d.png" % prefix))
+    if which in ("both", "alpha"):
+        _clear_pats.append(os.path.join(out_dir, "%s_alpha_%%04d.png" % prefix))
+    _check_no_output_overlap(list(fg_files) + list(alpha_files),
+                             out_dir, _out_names, _clear_pats)
     # C-S4：先清同前缀旧文件，再写新帧（见 _clear_old_outputs）。
     _clear_old_outputs(out_dir, prefix, which)
     written = []
@@ -263,14 +303,16 @@ def write_png_sequence(fg_files, alpha_files, out_dir, prefix, start=0,
             _Image.fromarray(al).save(al_out)
         elif which == "fg":
             try:
-                fg = _np.asarray(_Image.open(fg_path).convert("RGB"))
+                with _Image.open(fg_path) as _img:
+                    fg = _np.asarray(_img.convert("RGB"))
             except Exception:
                 raise ValueError("有一帧读不出来，文件可能坏了：%s" % fg_path)
             fg_out = os.path.join(out_dir, "%s_fg_%04d.png" % (prefix, idx))
             _Image.fromarray(fg).save(fg_out)
         else:  # alpha
             try:
-                al = _np.asarray(_Image.open(al_path).convert("L"))
+                with _Image.open(al_path) as _img:
+                    al = _np.asarray(_img.convert("L"))
             except Exception:
                 raise ValueError("有一帧读不出来，文件可能坏了：%s" % al_path)
             al_out = os.path.join(out_dir, "%s_alpha_%04d.png" % (prefix, idx))
@@ -301,6 +343,10 @@ def write_exr_sequence(fg_files, alpha_files, out_dir, prefix,
     os.makedirs(out_dir, exist_ok=True)
     # R15-2：同 write_png_sequence，先对尺寸再动笔。
     _check_pair_sizes(fg_files, alpha_files)
+    _check_no_output_overlap(
+        list(fg_files) + list(alpha_files), out_dir,
+        ["%s_%04d.exr" % (prefix, start + i) for i in range(len(fg_files))],
+        [os.path.join(out_dir, "%s_%%04d.exr" % prefix)])
     # C-S4：先清同前缀旧文件，再写新帧。
     _clear_old_outputs(out_dir, prefix, "exr")
     dtype = np.float16 if bit_depth == "16f" else np.float32
@@ -372,11 +418,18 @@ def _pattern_files(pattern):
     if "%" not in pattern:
         return [pattern] if os.path.isfile(pattern) else []
     d, f = os.path.split(pattern)
-    files = sorted(glob.glob(os.path.join(
-        glob.escape(d), re.sub(r"%\d*d", "*", f))))
+    files = glob.glob(os.path.join(
+        glob.escape(d), re.sub(r"%\d*d", "*", f)))
     name_re = re.compile(
-        "^" + re.sub(r"%\d*d", lambda m: r"\d+", re.escape(f)) + "$")
-    return [p for p in files if name_re.match(os.path.basename(p))]
+        "^" + re.sub(r"%\d*d", lambda m: r"(\d+)", re.escape(f)) + "$")
+    files = [p for p in files if name_re.match(os.path.basename(p))]
+    # 第三轮：按帧号数值排，不按字典序——过 9999 帧后 frame_10000
+    # 字典序排在 frame_9999 前面，首帧号判断和帧序都会错。
+    def _frame_key(p):
+        m = name_re.match(os.path.basename(p))
+        return (int(m.group(1)) if m and m.groups() else 0, p)
+    files.sort(key=_frame_key)
+    return files
 
 
 def _first_frame_number(pattern, files):
@@ -421,7 +474,8 @@ def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25,
             "MP4 预览失败：前景和 alpha 帧数不一样：前景 %d 帧，alpha %d 帧，"
             "先检查抠像输出。" % (len(first_files), len(alpha_files)))
     try:
-        w, h = Image.open(first_files[0]).size
+        with Image.open(first_files[0]) as _first:
+            w, h = _first.size
     except Exception as e:
         raise RuntimeError("MP4 预览失败：读不出第一帧前景的尺寸：%s" % e)
     start = _first_frame_number(fg_pattern, first_files) + in_frame

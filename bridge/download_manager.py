@@ -121,9 +121,13 @@ class DownloadTask:
         self._thread.start()
 
     def pause(self):
+        # 第三轮：已完成/已失败/已取消的任务点暂停不能置暂停标志——
+        # 状态看着没变，标志却留着，下次 start 同一个对象会被当暂停
+        # 任务 resume，实际没有线程在等它。
+        if self.status not in ("downloading", "queued"):
+            return
         self._pause.set()
-        if self.status in ("downloading", "queued"):
-            self.status = "paused"
+        self.status = "paused"
 
     def resume(self):
         # 注意：暂停时下载线程还在 pause 循环里等着，只清标志位让它自己
@@ -133,9 +137,18 @@ class DownloadTask:
             self.status = "downloading"
 
     def cancel(self):
+        # 第三轮：已完成/已失败的任务不能被取消改状态——快速连点时
+        # 下载刚完成、取消回包后到，状态被改成 cancelled，界面显示
+        # “已取消”但文件其实已装好；失败原因也会被取消盖掉。
+        if self.status not in ("downloading", "queued", "paused"):
+            return
         self._stop.set()
+        self._pause.clear()
         self._gen += 1  # B12：让还卡在 read() 里的旧线程醒来就停，别继续写
         self.status = "cancelled"
+        # 排队/暂停中取消没有下载线程会再发事件：这里补发一次，
+        # 界面和桥客户端的活动下载表才能立刻对上。
+        self._report()
 
     def _report(self):
         if self.on_progress:

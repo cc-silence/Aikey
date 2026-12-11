@@ -303,13 +303,21 @@ def _expand_pattern(pattern):
         d, f = os.path.split(pattern)
         glob_pattern = os.path.join(
             glob.escape(d), re.sub(r"%\d*d", "*", f))
-        files = sorted(glob.glob(glob_pattern))
+        files = glob.glob(glob_pattern)
         # 注意：re.sub 的替换串里 \d 会报 bad escape，必须用函数替换，
         # 返回值才按原样用。
         name_re = re.compile(
-            "^" + re.sub(r"%\d*d", lambda m: r"\d+", re.escape(f)) + "$")
+            "^" + re.sub(r"%\d*d", lambda m: r"(\d+)", re.escape(f)) + "$")
         files = [p for p in files
                  if name_re.match(os.path.basename(p))]
+        # 第三轮：不能按文件名字典序排——帧数过 9999 后文件名变 5 位，
+        # frame_10000.png 字典序排在 frame_9999.png 前面，导出按列表
+        # 顺序重命名会把帧序打乱、入点切片也切错帧。按帧号数值排
+        # （捕获组就是 %04d 那段，前缀里自带的数字不算帧号）。
+        def _frame_key(p):
+            m = name_re.match(os.path.basename(p))
+            return (int(m.group(1)) if m and m.groups() else 0, p)
+        files.sort(key=_frame_key)
     else:
         files = [pattern] if os.path.isfile(pattern) else []
     return files

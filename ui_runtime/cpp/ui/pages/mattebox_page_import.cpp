@@ -318,6 +318,12 @@ void ImportPage::handleDroppedPaths(const QStringList &paths) {
 }
 
 void ImportPage::onChooseClicked() {
+    // Ctrl+O / 文件菜单在导入跑着时也会走到这里：别先弹选文件框，
+    // 选完才说上一个还没完。
+    if (m_pendingRequest != -1) {
+        m_statusLabel->setText(tr("上一个导入还没完，等它跑完再点"));
+        return;
+    }
     const QString path = QFileDialog::getOpenFileName(
         this, tr("选择视频"), QString(),
         tr("视频 (*.mp4 *.mov *.avi *.mkv);;全部文件 (*)"));
@@ -406,6 +412,12 @@ void ImportPage::onOpenMaterialFolderClicked() {
 }
 
 void ImportPage::onClearMaterialClicked() {
+    // 第三轮：导入跑着时清素材，工程先被清掉、导入回包又把新视频
+    // 写回来，用户以为清了其实没清。忙时直接拦。
+    if (m_pendingRequest != -1) {
+        m_statusLabel->setText(tr("正在导入，等它跑完或点“取消”再清除素材"));
+        return;
+    }
     if (!m_project || m_project->videoPath.isEmpty()) {
         m_statusLabel->setText(tr("还没导入视频，不用清除。"));
         return;
@@ -461,6 +473,10 @@ void ImportPage::setImportOptionsEnabled(bool enabled) {
 }
 
 void ImportPage::onChooseSequenceClicked() {
+    if (m_pendingRequest != -1) {
+        m_statusLabel->setText(tr("上一个导入还没完，等它跑完再点"));
+        return;
+    }
     const QString dir = QFileDialog::getExistingDirectory(
         this, tr("选择图片序列文件夹"),
         QString(), QFileDialog::ShowDirsOnly);

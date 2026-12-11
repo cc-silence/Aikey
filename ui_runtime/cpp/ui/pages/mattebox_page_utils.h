@@ -42,6 +42,11 @@ QString exportLogFor(const QString &windowKey, QWidget *parent,
 // 覆盖层存在这里，精修跑那帧时当 trimap_overlay_path 发给桥。
 // 文件名按帧号，matte 页画的草稿 refine 页能接着用。
 QString trimapOverlayPath(const QString &outDir, int frame);
+// 帧文件名：把 "frame_%04d.png" 里的 %04d 换成补零帧号。
+// 第三轮实测：QString::arg 不认 %04d，.arg(7) 拼出来是
+// "frame_7d.png"——精修页以前就这么拼，永远找不到帧图片。
+// 所有拼帧文件名的都走这里，别再各写一份 replace。
+QString frameFileName(const QString &stem, int frame);
 bool saveTrimapOverlay(const QImage &overlay, const QString &path);
 QImage loadTrimapOverlay(const QString &path);
 
