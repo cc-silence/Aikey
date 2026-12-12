@@ -64,7 +64,8 @@ def _place(fg_rgb, fg_alpha, shape, offset_x, offset_y):
 
 def composite(bg_rgb, bg_alpha, fg_rgb, fg_alpha, operator, gain):
     """单帧合成（预乘数学）：返回 (rgb, alpha)，rgb 是直通色。"""
-    bg_a = np.ones(bg_rgb.shape[:2]) if bg_alpha is None else bg_alpha
+    bg_a = np.ones(bg_rgb.shape[:2]) if bg_alpha is None else \
+        np.clip(bg_alpha, 0.0, 1.0)
     fg_a = np.clip(fg_alpha * gain, 0.0, 1.0)
     bg_pre = bg_rgb * bg_a[..., None]
     fg_pre = fg_rgb * fg_a[..., None]

@@ -177,9 +177,18 @@ def do_apply_refined(params):
                           os.path.basename(p))
             if m:
                 despilled_by_no[int(m.group(1))] = p
-        for _no, _p in despilled_by_no.items():
+        for _no, _p in list(despilled_by_no.items()):
             if _no not in fg_by_no:
                 continue
+            # 去溢色图比前景旧 = 上一轮抠像的，和精修 alpha 同
+            # 一条规矩：不采用（以前只查 alpha 不查去溢色，
+            # 旧去溢色会盖到新前景上）。
+            try:
+                if os.path.getmtime(_p) < os.path.getmtime(fg_by_no[_no]):
+                    del despilled_by_no[_no]
+                    continue
+            except OSError:
+                pass
             _size_d = _image_size(_p)
             if _size_d is None:
                 raise BridgeError(

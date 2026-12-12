@@ -428,10 +428,12 @@ def _transform_frame(src, dest, lp, black_size, verified=False):
         rgb = color_math.curve_to_linear(rgb, curve)
     if lp["post_multiply"]:
         rgb = rgb * alpha[..., None]
-    if lp["make_alpha_solid"]:
-        alpha = np.ones_like(alpha)
     if lp["invert_alpha"]:
         alpha = 1.0 - alpha
+    if lp["make_alpha_solid"]:
+        # 纯色最后生效：以前先置 1 再反转，两开关同开出 alpha=0
+        # 整幅透明，和"纯色 Alpha=1"的字面意思正好相反。
+        alpha = np.ones_like(alpha)
     clipped = float(np.mean((rgb > 1.0) | (rgb < 0.0))) if rgb.size else 0.0
     data = np.clip(np.round(rgb * 255.0), 0, 255).astype(np.uint8)
     a = np.clip(np.round(alpha * 255.0), 0, 255).astype(np.uint8)
@@ -505,6 +507,9 @@ def apply_loader(params, source_files, out_dir, node_id=""):
     if lp["loop"] and lp["global_in"] < 0:
         warnings.append("Loop 开了但没给 Global 范围：没有目标长度，"
                         "这次没有循环。给 Global 起始/结束帧才会填满。")
+    if lp["make_alpha_solid"] and lp["invert_alpha"]:
+        warnings.append("纯色 Alpha 和反转 Alpha 同时开了：按纯色"
+                        "生效（Alpha=1），反转没有作用。只留一个开关。")
     if lp["depth"] != 8:
         warnings.append("位深选了 %d，但 PNG 帧序列固定 8 位，写出的还是"
                         "8 位；要保浮点请用 EXR 素材走导出节点。" % lp["depth"])

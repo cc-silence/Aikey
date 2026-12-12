@@ -15,8 +15,8 @@ import os
 import subprocess
 
 from common import (
-    BridgeError, _as_bool, _as_float, _as_int, _check_str,
-    _expand_pattern, log, require_model, require_module,
+    BridgeError, _as_bool, _as_float, _as_int, _check_sequence_contiguous,
+    _check_str, _expand_pattern, log, require_model, require_module,
 )
 from process_tools import _remove_quiet
 from task_control import _check_stop, _run_interruptible, _set_partial, run_runner
@@ -179,8 +179,9 @@ def do_sam2_track(params):
     # A-S2 桥侧兜底：runner 必须交出覆盖全片的 mask，第一项必须是
     # 第 0 帧——打点帧>0 时只向后跟踪会交错帧，这里是最后一道。
     _masks = result.get("masks") or []
+    _expected_names = ["mask_%04d.png" % i for i in range(len(_frames))]
     if len(_masks) != len(_frames) or (
-            _masks and os.path.basename(_masks[0]) != "mask_0000.png"):
+            [os.path.basename(m) for m in _masks] != _expected_names):
         raise BridgeError(
             "RUNNER_FAILED",
             "SAM2 交出的 mask 不对：这段片子 %d 帧，runner 只交了 %d 个 mask，"
@@ -265,6 +266,10 @@ def _synth_matte_input_video(frame_dir, video, fps):
         raise BridgeError(
             "NO_FRAME_DIR",
             "帧文件夹里一帧都没有：先在导入页重新导入一次视频。")
+    # 中间缺号时 ffmpeg 按 pattern 读到缺口就停，临时视频悄悄
+    # 少尾巴帧、抠像全程错位还不报错。先查连续（第2轮）。
+    _check_sequence_contiguous(
+        frames, "帧文件夹", os.path.join(frame_dir, "frame_%04d.png"))
     try:
         fps_f = float(fps) if fps else 25.0
     except (TypeError, ValueError, OverflowError):
@@ -299,6 +304,13 @@ def _synth_matte_input_video(frame_dir, video, fps):
              "-pix_fmt", "yuv444p", tmp],
             timeout=600, label="拼临时视频")
         if proc.returncode == 0 and os.path.isfile(tmp):
+            if not _matte_input_valid(tmp, len(frames)):
+                _remove_quiet(tmp)
+                raise BridgeError(
+                    "VIDEO_EXTRACT_FAILED",
+                    "拼出的临时视频帧数和帧文件夹对不上（帧文件夹 "
+                    "%d 帧），抠像会错位，已删掉临时视频。"
+                    "重新导入一次素材再抠。" % len(frames))
             log("抠像输入是截取段：已用解出的帧拼临时视频 %s" % tmp)
             return tmp
         ffmpeg_err = (proc.stderr or "").strip()[-500:]

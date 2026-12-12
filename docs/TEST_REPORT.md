@@ -2311,3 +2311,67 @@ appearance/control/document_decoder/runtime_paths 与本次无关，临时绕过
   标题栏外观（Xvfb 无窗口管理器，子窗口无可见 chrome）、
   tooltip 悬停截图未抓到（帮助事件合成未触发显示，代码
   路径与既往轮次一致）。
+
+## 三轮全面检查第2轮：核心数值与文件产物核对（2026-12-12，基于 d2385d1）
+
+- 查了什么（换手法：真调桥进程 NDJSON + 业务函数，已知输入
+  独立手算期望逐像素/逐字段核对，不只看 ok:true）：
+  导入（编号视频逐帧像素验 -ss 帧精度、奇数尺寸代理、旋转/
+  alpha MOV/10bit/单图/坏文件/空文件/纯音频、大写扩展名、
+  缺帧、16 位灰度与 16 位 RGB、JPG EXIF、截断帧、序列识别）、
+  粗选/抠像/精修无权重与坏参数诚实报错、假 runner 产物、
+  调色数值往返（gain/lift/gamma/contrast/levels/六色抑制/
+  范围端点/色相饱和）、色彩空间全对往返与白点、通道模型
+  往返、ACES、合成七种 operator 逐 alpha 组合手算、trimap
+  阈值/核端点、帧号映射 Trim/Hold/Loop/Reverse/Global/
+  Missing 组合、导出 PNG/ProRes4444/MP4（ffprobe 验帧率
+  23.976/29.97、帧数、入出点段、alpha 渐变值、奇数尺寸）、
+  EXR 各压缩（本机无 OpenEXR，如实报 EXPORT_TOOL_MISSING，
+  坏压缩名先拦）、下载本地服务器（206/416/截断/超发/网页/
+  暂停恢复/取消续传）、工程保存打开逐字段往返、预设与桥
+  PRESETS 对照、直方图均衡/匹配统计、alpha 预乘往返误差。
+- 发现并修复（严重的展开）：
+  1. trimap 核=1 崩进程：core_erode/outer_dilate=1（合法值）
+     无 cv2 时 Pillow MinFilter(1) 浮点异常，整桥崩掉。核<=1
+     改不做。
+  2. 直方图 Match 恒等都错：np.interp 在参考 CDF 平段取末尾，
+     常数通道 128 匹配自己变 255。改 searchsorted 取第一个
+     达到目标 CDF 的值，恒等误差 127→0。
+  3. YUV/YIQ 往返毁色：色度有符号且 V 超 1，8 位帧限幅截掉，
+     纯红转回变蓝（蓝通道 76）。色度按 0.5+0.5*色度 存、
+     to_rgb 逆回，纯红往返误差 <=2。
+  4. 下载断点盲拼：206 无 Content-Range 时服务器实际从 0 发
+     也 append，拼出坏文件报 done（无 SHA 模型）；206 只发
+     一段也当下完；416 断点比文件总长大也当下完。现严格核
+     Content-Range 起点/终点/总长与 Content-Length，416 按
+     总长判超大删坏断点/不一致留断点换源，进度 total 同步。
+  5. 序列文件夹识别：logo 静默变最后一帧、poster 尺寸不同
+     直接报错、两条序列报"重复帧号"。现按去帧号分组挑最大
+     编号组、其余忽略并 warning 说明，并列最大中文报错。
+  6. 代理导入尺寸误报：info width/height 报原片 191x107，
+     实际帧 95x53。改报实际帧尺寸，原片另放
+     source_width/height；Loader 应用后尺寸同步更新。
+  7. 假 runner 假成功：坏图文件、同一文件重复记多次凑帧数、
+     fg/alpha 帧数不一致都当成功。run_runner 现逐个真解码
+     验、查重复、查同路尺寸一致、查 fg/alpha 帧数。
+  8. 工程假 done 与坏值：outputs 同一文件记 5 次、
+     frame_count=true/99.5 都放行 done；孤立代理字符保存时
+     英文 UnicodeEncodeError 崩；10^400 整数存出界面读不了
+     的工程。现都中文拒绝/标 dirty 并 warning。
+  9. Loader 纯色+反转同开出 alpha=0（先置 1 再反转），与
+     "纯色 Alpha=1"字面相反。改纯色最后生效并 warning。
+  10. 其余合并：合成背景 alpha 越界钳制；色彩节点 pre/post
+      开关提前校验（坏参数不再清掉旧输出）；抠像临时视频
+      缺帧先查连续、拼完验帧数；SAM2 mask 名必须
+      mask_0000.. 顺序齐全；精修 mask/关键帧尺寸先查、
+      alpha 量化截断改四舍五入（0.999 不再存 254）、去溢色/
+      羽化/模糊同改；MatAnyone2 时间平滑认 RGBA 的 A 通道
+      +四舍五入、产物只收顶层或单个子目录（旧
+      refined_merged 不再混入）；SAM2 fill_hole 只填洞
+      不吞洞里小岛；applyRefined 去溢色图过期不采用。
+- 验证：新增 tests/test_round2_numeric.py 23 项（数值手算
+  期望+本轮修复）；Python 全量见提交说明。EXR 真写出本机
+  无 OpenEXR 未验证（诚实报错已验）；真实推理无 torch/
+  权重未跑（无权重报错与假 runner 已验）；Windows 编译与
+  真暂停、5060 Ti、真实素材质量同前未验证。本轮无界面
+  改动，未拍截图。

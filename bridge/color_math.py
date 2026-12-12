@@ -254,9 +254,18 @@ def rgb_to_color(rgb, color_type):
     if color_type == "hls":
         return _rgb_to_hls(v)
     if color_type == "yuv":
-        return v @ _YUV.T
+        # U/V 是有符号色度（U ±0.44、V ±0.62），节点间走 8 位
+        # PNG 时负数/超 1 会被限幅截掉、转回来颜色全错（纯红
+        # 转回变蓝，第2轮实测）。色度通道按 0.5+0.5*色度 存
+        # （居中+缩放，落在 0.19..0.81），to_rgb 时逆回去，
+        # 链上往返才成立。
+        out = v @ _YUV.T
+        out[..., 1:] = 0.5 + 0.5 * out[..., 1:]
+        return out
     if color_type == "yiq":
-        return v @ _YIQ.T
+        out = v @ _YIQ.T
+        out[..., 1:] = 0.5 + 0.5 * out[..., 1:]
+        return out
     if color_type == "cmy":
         return 1.0 - v
     if color_type == "xyz":
@@ -278,9 +287,13 @@ def color_to_rgb(values, color_type):
     if color_type == "hls":
         return _hls_to_rgb(v)
     if color_type == "yuv":
-        return v @ np.linalg.inv(_YUV).T
+        work = v.copy()
+        work[..., 1:] = (work[..., 1:] - 0.5) * 2.0
+        return work @ np.linalg.inv(_YUV).T
     if color_type == "yiq":
-        return v @ np.linalg.inv(_YIQ).T
+        work = v.copy()
+        work[..., 1:] = (work[..., 1:] - 0.5) * 2.0
+        return work @ np.linalg.inv(_YIQ).T
     if color_type in ("cmy", "negative"):
         return 1.0 - v
     if color_type == "xyz":

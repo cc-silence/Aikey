@@ -198,6 +198,45 @@ def _validate_sequence_frames(chosen):
                 % (src, cur[0], cur[1], size[0], size[1]))
 
 
+def _identify_sequence_in_folder(files):
+    """文件夹里认序列：按"文件名去掉帧号"分组，挑帧数最多的编号组。
+    文件夹里常混着 logo/poster/另一条序列：以前全部图片都当帧，
+    logo 静默变成最后一帧、poster 尺寸不同直接报错、两条序列
+    报"重复帧号"看不懂（第2轮实测）。规则：
+      - 有编号组：用最大组，其余图片忽略并在 warning 里说明；
+      - 两组并列最大：分不清哪条是素材，中文报错让用户分开；
+      - 没有编号（几张散图）：保持老行为，全按名字顺序导入。
+    返回 (选中的文件列表, warning 文案)。"""
+    import re as _re
+    groups = {}
+    for path in files:
+        name = os.path.basename(path)
+        match = _re.search(r"(\d+)(\.[^.]+)$", name)
+        if match:
+            key = name[:match.start(1)]
+            groups.setdefault(key, []).append(path)
+    if not groups:
+        return files, ""
+    ranked = sorted(groups.items(), key=lambda kv: -len(kv[1]))
+    best_key, best = ranked[0]
+    if len(ranked) > 1 and len(ranked[1][1]) == len(best):
+        names = "、".join(
+            "%s*（%d 帧）" % (key, len(group))
+            for key, group in ranked if len(group) == len(best))
+        raise BridgeError(
+            "NOT_A_SEQUENCE",
+            "这个文件夹里有几条帧数一样的序列：%s，分不清要导哪条。\n"
+            "把要导的那条单独放一个文件夹，或在导入时直接选那串文件。"
+            % names)
+    ignored = len(files) - len(best)
+    warning = ""
+    if ignored:
+        warning = ("文件夹里还有 %d 张不属于这条序列的图片"
+                   "（logo/海报/别的序列），已忽略，只导了 "
+                   "%s* 这 %d 帧。" % (ignored, best_key, len(best)))
+    return best, warning
+
+
 def _import_image_sequence(params, seq_files, path):
     """图片序列当素材导入：返回和视频导入一样的 info（frame_dir /
     frame_count / first_frame / fps / frames），界面不用分两路。
@@ -230,6 +269,7 @@ def _import_image_sequence(params, seq_files, path):
             raise BridgeError(
                 "NOT_A_SEQUENCE",
                 "序列里混了不是图片的文件：%s\n只认 PNG / JPG / EXR。" % bad[0])
+        _identify_warning = ""
         files = sorted(seq_files, key=lambda f: _natural_key(os.path.basename(f)))
         base_dir = os.path.dirname(files[0]) if files else ""
         stem = os.path.basename(base_dir) if base_dir else "sequence"
@@ -245,6 +285,7 @@ def _import_image_sequence(params, seq_files, path):
             full = os.path.join(path, name)
             if os.path.isfile(full) and name.lower().endswith(_SEQ_SUFFIXES + (".exr",)):
                 files.append(full)
+        files, _identify_warning = _identify_sequence_in_folder(files)
     if not files:
         raise BridgeError(
             "NOT_A_SEQUENCE",
@@ -286,7 +327,7 @@ def _import_image_sequence(params, seq_files, path):
     for _f in chosen:
         _m = _re.search(r"(\d+)\.[^.]+$", os.path.basename(_f))
         _nums.append(int(_m.group(1)) if _m else None)
-    _seq_warning = ""
+    _seq_warning = _identify_warning
     if all(n is not None for n in _nums) and _nums:
         if len(set(_nums)) != len(_nums):
             raise BridgeError(
@@ -610,6 +651,17 @@ def do_import_video(params):
         proxy=params.get("proxy", "none"))
     info["frame_dir"] = frame_dir
     info["frame_count"] = frame_count
+    # width/height 报实际帧尺寸（代理缩放后变小）：以前报原片
+    # 尺寸，界面显示 191x107、帧其实是 95x53，数值对不上
+    # （第2轮实测）。原片尺寸另放 source_width/height。
+    info["source_width"] = info.get("width", 0)
+    info["source_height"] = info.get("height", 0)
+    try:
+        from PIL import Image as _Image
+        with _Image.open(os.path.join(frame_dir, "frame_0000.png")) as _im:
+            info["width"], info["height"] = _im.size
+    except Exception:
+        pass
     # 帧数回填：MKV 等容器探不到 nb_frames 时 info["frames"] 只是
     # 按时长×帧率估的；整段导入时解出来多少帧就是总帧数，用真数
     # 回填。截了范围时 frames 保持总帧数口径（估算就仍标估算），

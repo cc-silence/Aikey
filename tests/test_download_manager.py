@@ -36,6 +36,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             start = int(range_hdr.split("=")[1].split("-")[0])
         body = PAYLOAD[start:]
         self.send_response(206 if range_hdr else 200)
+        if range_hdr:
+            self.send_header(
+                "Content-Range",
+                "bytes %d-%d/%d" % (start, len(PAYLOAD) - 1, len(PAYLOAD)))
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Accept-Ranges", "bytes")
         self.end_headers()
@@ -191,6 +195,11 @@ class TestDownloadManager(unittest.TestCase):
                     start = int(range_hdr.split("=")[1].split("-")[0])
                 body = payload[start:]
                 self.send_response(206 if range_hdr else 200)
+                if range_hdr:
+                    self.send_header(
+                        "Content-Range",
+                        "bytes %d-%d/%d"
+                        % (start, len(payload) - 1, len(payload)))
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Accept-Ranges", "bytes")
                 self.end_headers()
@@ -247,6 +256,11 @@ class TestDownloadManager(unittest.TestCase):
                     start = int(range_hdr.split("=")[1].split("-")[0])
                 body = payload[start:]
                 self.send_response(206 if range_hdr else 200)
+                if range_hdr:
+                    self.send_header(
+                        "Content-Range",
+                        "bytes %d-%d/%d"
+                        % (start, len(payload) - 1, len(payload)))
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Accept-Ranges", "bytes")
                 self.end_headers()

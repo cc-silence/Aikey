@@ -108,9 +108,22 @@ def main():
     _num = re.compile(r"^(fg|alpha)_(\d+)\.png$")
 
     def _collect(prefix):
-        found = [p for p in glob.glob(
-            os.path.join(glob.escape(out_dir), "**", prefix + "_*.png"),
-            recursive=True) if _num.match(os.path.basename(p))]
+        # process_video 写顶层就只收顶层；顶层没有才去一层
+        # 子目录找（取帧数最多的那个子目录）。以前递归全收，
+        # out_dir 里 refined_merged/ 等旧结果的 fg/alpha 也被
+        # 算进来，帧数翻倍、平滑还把旧帧混进去（第2轮）。
+        top = [p for p in glob.glob(
+            os.path.join(glob.escape(out_dir), prefix + "_*.png"))
+            if _num.match(os.path.basename(p))]
+        if top:
+            found = top
+        else:
+            by_dir = {}
+            for p in glob.glob(os.path.join(
+                    glob.escape(out_dir), "*", prefix + "_*.png")):
+                if _num.match(os.path.basename(p)):
+                    by_dir.setdefault(os.path.dirname(p), []).append(p)
+            found = max(by_dir.values(), key=len) if by_dir else []
         # 按帧号数值排：字典序下 fg_10000 排在 fg_9999 前面。
         return sorted(found, key=lambda p: (
             int(_num.match(os.path.basename(p)).group(2)), p))
@@ -153,12 +166,23 @@ def _temporal_smooth(alpha_files, strength):
         return
 
     def load(i):
-        return np.asarray(Image.open(alpha_files[i]).convert("L")
-                          ).astype(np.float32)
+        with Image.open(alpha_files[i]) as img:
+            # RGBA/LA 的 alpha 在 A 通道：convert("L") 拿的是
+            # RGB 亮度，平滑完写回灰度会把 alpha 全换掉。
+            if img.mode in ("RGBA", "LA", "PA") or (
+                    img.mode == "P" and "transparency" in img.info):
+                return np.asarray(
+                    img.convert("RGBA"))[..., 3].astype(np.float32)
+            if img.mode.startswith("I;16") or img.mode == "I":
+                return np.clip(
+                    np.asarray(img, dtype=np.float32) / 257.0, 0, 255)
+            return np.asarray(img.convert("L")).astype(np.float32)
 
     def blend(cur, neighbours):
         avg = sum(neighbours) / len(neighbours)
-        return ((1 - strength) * cur + strength * avg).clip(0, 255).astype(np.uint8)
+        # 四舍五入：截断会让平滑后的 alpha 系统性偏暗一档。
+        return np.clip(np.round(
+            (1 - strength) * cur + strength * avg), 0, 255).astype(np.uint8)
 
     # 先写临时文件、最后统一改名：以前是原地覆盖，中途崩了（断电、
     # 磁盘满）会留下一半平滑一半没平滑的序列，还分不清哪些算过。

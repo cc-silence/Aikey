@@ -207,6 +207,10 @@ def _preflight_sizes(files, masks, label):
 def _run_sequence(params, label, transform, extra_result=None):
     """四节点共用管线。transform(rgb, params, index) → 新 rgb。"""
     params = _merged_params(params)
+    # pre/post 开关先验：以前第一帧变换时才验，旧输出已被
+    # prepare_frame_out_dir 清掉，坏参数毁掉上次好结果。
+    _as_bool(params, "pre_divide", False, "预除开关")
+    _as_bool(params, "post_multiply", False, "后乘开关")
     files = _input_files(params)
     masks = _effect_mask_files(params, files)
     out_dir = require_out_dir(params)
@@ -359,8 +363,13 @@ def do_color_corrector(params):
                     out[..., ch].ravel() * 255.0), 0, 255).astype(int)
                 hist = np.bincount(quantized, minlength=256).astype(np.float64)
                 cdf = np.cumsum(hist) / max(hist.sum(), 1.0)
-                lut = np.interp(cdf, reference_stats[ch],
-                                np.linspace(0.0, 1.0, 256))
+                # 每个输入值映射到参考里第一个 CDF 达到它的值。
+                # 以前 np.interp(cdf, ref_cdf, values)：参考 CDF 有
+                # 平段（常数通道/缺值）时 interp 取平段末尾，
+                # Match 自己都会把常数 128 映成 255（第2轮实测）。
+                lut = np.searchsorted(
+                    reference_stats[ch], cdf, side="left")
+                lut = np.clip(lut, 0, 255) / 255.0
                 matched[..., ch] = lut[quantized].reshape(out.shape[:2])
             return matched
         return color_math.color_correct(rgb, p)

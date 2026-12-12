@@ -190,7 +190,36 @@ class DownloadTask:
             # 第 27 轮（C-m1）：416 时 downloaded 要记成已有的断点
             # （resume_from），以前停在 0，进度事件看着像没下过。
             if e.code == 416:
+                # Content-Range: bytes */总长 能核对断点是不是正好
+                # 下完：断点比总长还大说明 .part 是旧版本/拼坏的，
+                # 以前照样当下完，没 SHA 的模型直接装坏文件
+                # （第2轮实测）。超了就删掉坏断点、报错换源重下；
+                # 断点比总长小还回 416 是服务器不一致，留断点换源。
+                total_416 = None
+                crange = ""
+                try:
+                    crange = e.headers.get("Content-Range") or ""
+                    total_416 = int(crange.rsplit("/", 1)[1])
+                except (AttributeError, ValueError, IndexError):
+                    total_416 = None
+                if total_416 is not None and resume_from > total_416:
+                    try:
+                        os.remove(self.part)
+                    except OSError:
+                        pass
+                    self.downloaded = 0
+                    raise DownloadError(
+                        "已下的断点（%d 字节）比这个源的文件总长"
+                        "（%d 字节）还大，断点是旧的或拼坏的，已删掉，"
+                        "换下一个源重新下。" % (resume_from, total_416))
+                if total_416 is not None and resume_from < total_416:
+                    raise DownloadError(
+                        "这个源说断点超出范围（416），但文件总长是 "
+                        "%d 字节、断点才 %d 字节，回包不一致，"
+                        "已下的部分留着，换下一个源试。"
+                        % (total_416, resume_from))
                 self.downloaded = resume_from
+                self.total = resume_from
                 self._report()
                 return True
             raise
@@ -203,27 +232,45 @@ class DownloadTask:
                     "这个链接下到的是网页，不是模型文件：%s\n"
                     "目录里的地址可能只是一个仓库主页，请手动去页面里找 "
                     "具体的 .pth/.safetensors 文件。" % url)
-            # 206 必须核对 Content-Range 起点：服务器回 206 却从
-            # 0 开始发（或起点对不上），直接 append 会把文件拼坏，
-            # 还要等大小/sha 校验才发现、断点也毁了。起点不对就
-            # 报错换源，.part 原样保留。
+            # 206 必须核对 Content-Range：起点=断点、终点/总长
+            # 和 Content-Length 对得上。没给 Content-Range 的 206
+            # 也不能盲拼——服务器/代理可能实际从 0 发，append
+            # 下去文件拼坏，没 SHA 的模型还会装上坏文件（第2轮
+            # 本地服务器实测：206 无 CR 从 0 发，拼出 14242 字节
+            # 的坏文件报 done）。回包不对就报错换源，.part 保留。
+            range_total = None
             if resp.status == 206:
                 crange = resp.headers.get("Content-Range") or ""
-                start_ok = False
+                parsed = None
                 try:
                     unit, rng = crange.split(None, 1)
-                    start_ok = (unit.lower() == "bytes"
-                                and int(rng.split("-", 1)[0]) == resume_from)
+                    span, total_text = rng.rsplit("/", 1)
+                    start_text, end_text = span.split("-", 1)
+                    parsed = (unit.lower(), int(start_text),
+                              int(end_text),
+                              None if total_text == "*"
+                              else int(total_text))
                 except (ValueError, IndexError):
-                    start_ok = False
-                # 没给 Content-Range 的镜像（有些代理会吞掉这个头）
-                # 不直接拒：靠后面的大小/SHA256 校验兜底；明确给了
-                # 却和断点对不上才拒。
-                if crange and not start_ok:
+                    parsed = None
+                if parsed is None or parsed[0] != "bytes" \
+                        or parsed[1] != resume_from \
+                        or parsed[2] < parsed[1]:
                     raise DownloadError(
                         "这个源的断点续传回包不对（Content-Range=%s，"
                         "断点在 %d）：拼下去文件会坏，已下的部分留着，"
                         "换下一个源试。" % (crange or "（没给）", resume_from))
+                range_total = parsed[3]
+                _cl = resp.headers.get("Content-Length")
+                try:
+                    _cl_value = int(_cl) if _cl else None
+                except (TypeError, ValueError):
+                    _cl_value = None
+                if _cl_value is not None and \
+                        _cl_value != parsed[2] - parsed[1] + 1:
+                    raise DownloadError(
+                        "这个源的断点续传回包不对（Content-Range=%s，"
+                        "Content-Length=%s 对不上）：已下的部分留着，"
+                        "换下一个源试。" % (crange, _cl))
             # 服务器不认 Range 会回 200 并从头开始：这时 .part 要重写。
             if resp.status == 200 and resume_from:
                 resume_from = 0
@@ -242,6 +289,12 @@ class DownloadTask:
                     # int() 抛 ValueError 打崩下载线程，状态永远卡在
                     # downloading、并行名额也不释放（第二轮实测）。
                     expected_total = None
+            if range_total is not None:
+                # 206 的总长是文件全长：只发一段（终点<总长-1）时
+                # Content-Length 只是这一段，下完一段不等于下完
+                # 整个文件（以前当完成装上截断文件）。期望总长按
+                # range 总长算，下面的截断检查会拦住并保留断点。
+                expected_total = range_total
             if expected_total:
                 self.total = expected_total
             # 写入上限：服务器无休止发数据（或 Content-Length 说

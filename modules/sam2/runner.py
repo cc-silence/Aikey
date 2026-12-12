@@ -178,11 +178,16 @@ def main():
             mask = (mask_logits[0] > threshold).cpu().numpy().squeeze()
             if payload.get("fill_hole", True):
                 mask_u8 = (mask.astype(np.uint8)) * 255
-                contours, _ = cv2.findContours(mask_u8, cv2.RETR_CCOMP,
-                                               cv2.CHAIN_APPROX_SIMPLE)
-                # 小洞填掉：面积小于整帧 0.1% 的内轮廓当洞填
-                for cnt in contours:
-                    if cv2.contourArea(cnt) < mask.size * 0.001:
+                contours, hierarchy = cv2.findContours(
+                    mask_u8, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+                # 小洞填掉：只填内轮廓（洞，hierarchy 父级 != -1）
+                # 里面积小于整帧 0.1% 的。以前所有小轮廓都填，
+                # 洞里的小岛（前景）会被洞的填充一起吞掉。
+                parents = (hierarchy[0][:, 3] if hierarchy is not None
+                           else [-1] * len(contours))
+                for cnt, parent in zip(contours, parents):
+                    if parent != -1 and \
+                            cv2.contourArea(cnt) < mask.size * 0.001:
                         cv2.drawContours(mask_u8, [cnt], -1, 255, -1)
                 mask = mask_u8 > 0
             path = os.path.join(out_dir, "mask_%04d.png" % f_idx)

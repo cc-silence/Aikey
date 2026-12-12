@@ -99,6 +99,12 @@ def do_import_video(params):
         _shutil.rmtree(staging, ignore_errors=True)
     info["frame_count"] = applied["frame_count"]
     info["frames"] = applied["frame_count"]
+    # Loader 可能改了尺寸（pixel_aspect 横向缩放）：width/height
+    # 跟实际写出的帧走，别还报导入时的旧尺寸。
+    if applied.get("width"):
+        info["width"] = applied["width"]
+    if applied.get("height"):
+        info["height"] = applied["height"]
     info["first_frame"] = _os.path.join(info["frame_dir"], "frame_0000.png")
     if applied.get("warning"):
         info["warning"] = (info.get("warning", "") + " "

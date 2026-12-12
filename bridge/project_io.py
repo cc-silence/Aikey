@@ -74,8 +74,26 @@ def _check_finite(value, where):
             if not math.isfinite(item):
                 _fail("工程里有非有限数字（NaN/无穷大）：%s 是 %r。"
                       "把这个参数改成正常数字再保存。" % (at, item))
+        elif isinstance(item, int) and not isinstance(item, bool):
+            # 10**400 这种整数 JSON 能写、界面（double）读不了，
+            # 存出来是打不开/读错的工程；2^53 以上整数 double
+            # 也表示不准。手改工程才会有，当场中文拒绝。
+            if abs(item) > 2 ** 53:
+                _fail("工程里有太大的整数：%s 是 %r，超过了能准确"
+                      "保存的范围。把这个参数改成正常数字再保存。"
+                      % (at, item))
+        elif isinstance(item, str):
+            # 孤立代理字符（\ud800 这类）写不进 UTF-8 文件，
+            # 以前保存时 UnicodeEncodeError 英文崩（第2轮实测）。
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                _fail("工程里有写不进文件的坏字符：%s。文件可能"
+                      "损坏，删掉这段文字再保存。" % at)
         elif isinstance(item, dict):
             for key, sub in item.items():
+                if isinstance(key, str):
+                    stack.append((key, at + "（键名）", depth + 1))
                 stack.append((sub, "%s.%s" % (at, key), depth + 1))
         elif isinstance(item, list):
             for index, sub in enumerate(item):
@@ -310,11 +328,16 @@ def _result_warnings(project):
             frame_count = entry.get("frame_count")
             # 只查首帧不够：尾帧被删/帧数对不上时结果已经不完整，
             # 还标 done 会让下游拿半截序列跑。首尾+帧数都查。
+            # frame_count 是 bool/小数/负数、或同一文件重复记
+            # 多次凑帧数，都是坏记录，不能算 done（第2轮实测
+            # 以前 frame_count=true/99.5、同一文件记 5 次都放行）。
             if (not files
                     or not all(os.path.isfile(f) for f in files)
-                    or (isinstance(frame_count, int)
-                        and not isinstance(frame_count, bool)
-                        and frame_count != len(files))):
+                    or len(set(files)) != len(files)
+                    or (frame_count is not None and (
+                        not isinstance(frame_count, int)
+                        or isinstance(frame_count, bool)
+                        or frame_count != len(files)))):
                 missing.append(route)
         if missing:
             node["state"] = "dirty"

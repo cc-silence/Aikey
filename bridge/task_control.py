@@ -444,6 +444,7 @@ def run_runner(module, payload):
     # 指着不存在的文件，也能当成功，下游才炸/拿空序列跑。
     routes = {"sam2": ("masks",), "matanyone2": ("fg", "alpha"),
               "rvm": ("fg", "alpha"), "vitmatte": ("alpha",)}.get(module, ())
+    route_files = {}
     for route in routes:
         files = result.get(route)
         if isinstance(files, str):
@@ -456,6 +457,48 @@ def run_runner(module, payload):
                 "模块 %s 说跑完了，但 %s 没产出可用文件（%r），"
                 "这不算成功。请检查输入路径和模型，再看桥日志。"
                 % (module, route, result.get(route)))
+        # 文件在不等于文件对：坏图（文本改名）、同一文件重复
+        # 记多次凑帧数，以前都当成功，下游才炸/全程错位
+        # （第2轮假 runner 实测）。逐个真解码验 + 查重复 +
+        # 同一路尺寸一致。
+        if len(set(files)) != len(files):
+            raise BridgeError(
+                "RUNNER_EMPTY_RESULT",
+                "模块 %s 交出的 %s 里有重复文件（同一帧记了多次），"
+                "帧序不可信，不算成功。请看桥日志。" % (module, route))
+        try:
+            from PIL import Image
+        except ImportError:
+            Image = None
+        if Image is not None:
+            size = None
+            for path in files:
+                try:
+                    with Image.open(path) as img:
+                        img.load()
+                        cur = img.size
+                except Exception:
+                    raise BridgeError(
+                        "RUNNER_EMPTY_RESULT",
+                        "模块 %s 交出的 %s 里有一帧读不出来：%s，"
+                        "不算成功。请看桥日志。" % (module, route, path))
+                if size is None:
+                    size = cur
+                elif cur != size:
+                    raise BridgeError(
+                        "RUNNER_EMPTY_RESULT",
+                        "模块 %s 交出的 %s 帧尺寸不一致：%s 是 %dx%d，"
+                        "前面的是 %dx%d，不算成功。"
+                        % (module, route, path, cur[0], cur[1],
+                           size[0], size[1]))
+        route_files[route] = files
+    if "fg" in route_files and "alpha" in route_files and \
+            len(route_files["fg"]) != len(route_files["alpha"]):
+        raise BridgeError(
+            "RUNNER_EMPTY_RESULT",
+            "模块 %s 交出的前景 %d 帧、alpha %d 帧，帧数对不上，"
+            "不算成功。" % (module, len(route_files["fg"]),
+                           len(route_files["alpha"])))
     return result
 
 

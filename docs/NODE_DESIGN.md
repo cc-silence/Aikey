@@ -174,6 +174,9 @@ Fusion 9.0.2 的节点语义 + WiKey 字典窗口的画布交互（节点样式�
   custom_primaries、pre_divide/post_multiply。
 - colorSpace：conversion（none/to_color/to_rgb）、color_type
   （hsv/hls/yuv/yiq/cmy/xyz/negative/bw）、pre/post。
+  yuv/yiq 的色度通道按 0.5+0.5*色度 存进 8 位帧（色度本身
+  有符号、超 0..1，不居中缩放会被限幅截掉、转回来颜色全错），
+  to_rgb 时逆回去。
 - merge：operator（over/in/atop/xor/plus/screen/multiply）、gain、
   offset_x/y、invert_effect_mask。
 

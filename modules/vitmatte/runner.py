@@ -92,8 +92,15 @@ def main():
     except ImportError as e:
         fail("ViTMatte 没装好：%s\n装法：pip install transformers torch Pillow，"
              "再把 ViTMatte 装进 modules/vitmatte/ 的环境里。" % e)
-    img = Image.open(image).convert("RGB")
-    mask_arr = np.asarray(Image.open(mask).convert("L"))
+    with Image.open(image) as _img:
+        img = _img.convert("RGB")
+    with Image.open(mask) as _mask_img:
+        if _mask_img.size != img.size:
+            fail("粗 mask 是 %dx%d，关键帧是 %dx%d，尺寸对不上，"
+                 "trimap 会错位。检查 mask 是不是这帧的。"
+                 % (_mask_img.size[0], _mask_img.size[1],
+                    img.size[0], img.size[1]))
+        mask_arr = np.asarray(_mask_img.convert("L"))
     trimap = make_trimap(mask_arr, threshold=threshold,
                          core_erode=core_erode, outer_dilate=outer_dilate)
     # 画笔画过的遮罩（trimap_overlay_%04d.png，白=前景、黑=背景、
@@ -103,7 +110,8 @@ def main():
     if overlay_path:
         if not os.path.isfile(overlay_path):
             fail("画笔遮罩文件找不到：%s" % overlay_path)
-        overlay_arr = np.asarray(Image.open(overlay_path).convert("RGBA"))
+        with Image.open(overlay_path) as _overlay_img:
+            overlay_arr = np.asarray(_overlay_img.convert("RGBA"))
         try:
             trimap = apply_overlay(trimap, overlay_arr)
         except ValueError as e:
@@ -116,6 +124,10 @@ def main():
     with torch.no_grad():
         alpha = model(**inputs).alphas[0, 0].cpu().numpy()
     h, w = img.size[1], img.size[0]
+    if alpha.shape[0] < h or alpha.shape[1] < w:
+        fail("模型输出的 alpha 是 %dx%d，比关键帧 %dx%d 还小，"
+             "精修结果不可信，检查关键帧/mask 后重跑。"
+             % (alpha.shape[1], alpha.shape[0], w, h))
     alpha = alpha[:h, :w]
     # 模型输出的 alpha 理论上在 [0,1]，但浮点误差/异常值可能越界：
     # 不 clip 直接 *255 转 uint8 会溢出回绕（比如 1.01 变成 2），边缘全错。
@@ -125,7 +137,10 @@ def main():
     alpha = np.clip(alpha, 0.0, 1.0)
     alpha = _post_process(alpha, feather=feather, blur_radius=blur_radius,
                           shrink_expand=shrink_expand)
-    Image.fromarray((alpha * 255).astype(np.uint8)).save(out)
+    # 四舍五入量化：以前截断，alpha=0.999 存成 254、0.5 存成
+    # 127，整幅系统性偏暗一档（第2轮数值核对）。
+    Image.fromarray(
+        np.clip(np.round(alpha * 255), 0, 255).astype(np.uint8)).save(out)
     result = {
         "ok": True, "alpha": out,
         "trimap_band": trimap_band_width(core_erode, outer_dilate)}
@@ -149,7 +164,8 @@ def _despill_image(img, alpha, strength_percent, alpha_out_path):
     rgb[:, :, 1] = np.clip(rgb[:, :, 1] - spill * weight, 0, 255)
     base, _ = os.path.splitext(alpha_out_path)
     path = base + "_despilled.png"
-    Image.fromarray(rgb.astype(np.uint8)).save(path)
+    Image.fromarray(
+        np.clip(np.round(rgb), 0, 255).astype(np.uint8)).save(path)
     return path
 
 
@@ -255,7 +271,7 @@ def _feather_alpha(alpha, radius):
 def _morph_alpha(alpha, amount):
     """alpha 收缩/扩张：正数扩张前景，负数收缩。优先 cv2，没有用 PIL。"""
     import numpy as np
-    u8 = (np.clip(alpha, 0, 1) * 255).astype(np.uint8)
+    u8 = np.clip(np.round(np.clip(alpha, 0, 1) * 255), 0, 255).astype(np.uint8)
     k = abs(amount) * 2 + 1
     try:
         import cv2
@@ -277,7 +293,7 @@ def _morph_alpha(alpha, amount):
 def _blur_alpha(alpha, radius):
     """alpha 高斯模糊：羽化和模糊半径取大的那个。优先 cv2，没有用 PIL。"""
     import numpy as np
-    u8 = (np.clip(alpha, 0, 1) * 255).astype(np.uint8)
+    u8 = np.clip(np.round(np.clip(alpha, 0, 1) * 255), 0, 255).astype(np.uint8)
     try:
         import cv2
         k = radius * 2 + 1

@@ -24,6 +24,10 @@ def _pillow_morph_filter(img, size, erode):
     注意：以前这里是“先滤一次大核、再拿同一个大核滤波器多滤几遍”，
     核 10 的腐蚀实际做了 10px/边而不是 5px/边，trimap 灰带宽了一倍。"""
     from PIL import ImageFilter
+    if size <= 1:
+        # Min/MaxFilter(1) 在部分 Pillow 版本上直接浮点异常崩进程
+        # （第2轮实测 core_erode=1 整桥崩掉）；核 1 本来就是不做。
+        return img
     if size <= 7:
         filt = ImageFilter.MinFilter(size) if erode else ImageFilter.MaxFilter(size)
         return img.filter(filt)
@@ -48,7 +52,9 @@ def _pillow_morph_filter(img, size, erode):
 def _morph(mask, kernel, erode):
     """腐蚀/膨胀。优先用 cv2，没有就用 Pillow 的 Min/Max 滤波（C 实现，
     比逐像素循环快得多），再没有才用 numpy 逐像素兜底。"""
-    if kernel <= 0:
+    if kernel <= 1:
+        # 核 1 = 不腐蚀/不膨胀；也不能传给 Pillow Min/MaxFilter(1)
+        # （会浮点异常崩进程，见 _pillow_morph_filter）。
         return mask
     try:
         import cv2
