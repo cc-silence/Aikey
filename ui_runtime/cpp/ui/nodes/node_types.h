@@ -1,0 +1,738 @@
+#pragma once
+
+// 节点类型注册表（节点化第一阶段，设计见 docs/NODE_DESIGN.md）。
+//
+// 这是节点系统的唯一事实来源：添加节点菜单、参数面板、连线校验、
+// 工程文件校验都读这里。加新节点 = 在 nodeTypeRegistry() 里注册
+// 一条（类型 id / 中文名 / 分类 / 输入输出端口 / 参数 schema /
+// 桥方法名），菜单和参数面板自动长出来，不用改别处；桥那边再加
+// 对应方法、project_io.py 的 KNOWN_NODE_TYPES 同步加 id。
+//
+// 端口颜色照 Fusion：橙=主输入/背景，绿=前景/蒙版，蓝=效果蒙版
+// （Effect Mask），输出是方块（画布阶段画）。参数 schema 的键名
+// 与桥 params 完全一致（五页老参数原样搬，键名不改，桥不用翻译）。
+
+#include <QColor>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QJsonValue>
+#include <QPair>
+#include <QString>
+#include <QVector>
+
+namespace mattebox::nodes {
+
+// ---- 端口类型 -------------------------------------------------------------
+// image 图像序列 / mask 蒙版序列 / alpha / fg 前景（带 alpha 的前景）。
+// 兼容规则在 portsCompatible()，一句话：图像可以当蒙版用（取亮度，
+// 用户自备蒙版走导入节点就是靠这条），前景/alpha/mask 之间可互喂，
+// 但纯蒙版不能当素材/前景（没有 RGB，喂过去只会出灰图，拦下来讲清）。
+enum class PortType { Image, Mask, Alpha, Fg };
+
+inline QString portTypeId(PortType type)
+{
+    switch (type) {
+    case PortType::Image: return QStringLiteral("image");
+    case PortType::Mask: return QStringLiteral("mask");
+    case PortType::Alpha: return QStringLiteral("alpha");
+    case PortType::Fg: return QStringLiteral("fg");
+    }
+    return QStringLiteral("image");
+}
+
+inline QString portTypeName(PortType type)
+{
+    switch (type) {
+    case PortType::Image: return QStringLiteral("图像序列");
+    case PortType::Mask: return QStringLiteral("蒙版序列");
+    case PortType::Alpha: return QStringLiteral("Alpha 序列");
+    case PortType::Fg: return QStringLiteral("前景序列");
+    }
+    return QStringLiteral("图像序列");
+}
+
+// Fusion 端口色：橙主输入 / 绿前景 / 蓝效果蒙版。
+inline QColor portRoleColor(const QString &role)
+{
+    if (role == QStringLiteral("foreground"))
+        return QColor(0x3f, 0xb9, 0x50);
+    if (role == QStringLiteral("effectMask"))
+        return QColor(0x2f, 0x81, 0xf7);
+    if (role == QStringLiteral("reference"))
+        return QColor(0x9e, 0x6b, 0xd8); // Match Reference 参考口（紫）
+    return QColor(0xf0, 0x8c, 0x2e); // background / 主输入
+}
+
+struct PortDef {
+    QString id;          // 端口 id（连线/工程文件里用，如 "image"）
+    QString name;        // 中文名（画布/菜单显示）
+    PortType type = PortType::Image;
+    QString role;        // background / foreground / effectMask（定颜色）
+    bool optional = false; // 不接也能跑（如效果蒙版）
+    bool multi = false;    // 输入口允许多条线（方口）；默认单线、新线替换旧线
+    QString tooltip;       // 端口用途说明（画布悬停显示，连线时看清连哪个口）
+
+    QColor color() const { return portRoleColor(role); }
+};
+
+inline bool portsCompatible(PortType from, PortType to, QString *reason = nullptr)
+{
+    bool ok = false;
+    if (from == to) {
+        ok = true;
+    } else if (from == PortType::Image) {
+        ok = true; // 图像喂任何口：当蒙版取亮度、当 alpha 取亮度、当前景带 alpha
+    } else if (from == PortType::Fg) {
+        ok = to == PortType::Image || to == PortType::Alpha
+            || to == PortType::Mask; // 前景的 RGB/alpha 都能取
+    } else if (from == PortType::Mask || from == PortType::Alpha) {
+        ok = to == PortType::Mask || to == PortType::Alpha
+            || to == PortType::Image; // 蒙版当图像看可以，当前景不行
+    }
+    if (!ok && reason) {
+        *reason = QStringLiteral("%1不能接到%2口：蒙版/Alpha 没有颜色，"
+                                 "当素材或前景用只会出灰图。")
+                      .arg(portTypeName(from), portTypeName(to));
+    }
+    return ok;
+}
+
+// ---- 参数 schema ----------------------------------------------------------
+enum class ParamType { Bool, Int, Double, String, Enum, Path, Json };
+
+struct ParamDef {
+    QString key;        // 桥 params 键名
+    QString label;      // 中文标签
+    QString group;      // 参数面板分组（卡片标题）
+    ParamType type = ParamType::Double;
+    QJsonValue defaultValue;
+    double minValue = 0;
+    double maxValue = 0;
+    double step = 1;
+    QVector<QPair<QString, QString>> options; // Enum：(值, 中文名)
+    QString tooltip;
+};
+
+struct NodeTypeDef {
+    QString id;           // 类型 id（工程文件/桥 node_type）
+    QString name;         // 中文名
+    QString category;     // 添加菜单分类
+    QString description;  // 一句话说明（菜单 tooltip）
+    QColor color;         // 节点标题条颜色
+    QString bridgeMethod; // 桥方法名（执行时调用）
+    QVector<PortDef> inputs;
+    QVector<PortDef> outputs;
+    QVector<ParamDef> params;
+
+    const PortDef *inputPort(const QString &portId) const
+    {
+        for (const PortDef &port : inputs)
+            if (port.id == portId)
+                return &port;
+        return nullptr;
+    }
+    const PortDef *outputPort(const QString &portId) const
+    {
+        for (const PortDef &port : outputs)
+            if (port.id == portId)
+                return &port;
+        return nullptr;
+    }
+    const ParamDef *param(const QString &key) const
+    {
+        for (const ParamDef &def : params)
+            if (def.key == key)
+                return &def;
+        return nullptr;
+    }
+};
+
+inline QJsonObject defaultParams(const NodeTypeDef &def)
+{
+    QJsonObject params;
+    for (const ParamDef &param : def.params)
+        params.insert(param.key, param.defaultValue);
+    return params;
+}
+
+namespace detail {
+
+inline PortDef inPort(const char *id, const char *name, PortType type,
+                      const char *role, bool optional = false,
+                      const char *tip = "")
+{
+    return {QString::fromUtf8(id), QString::fromUtf8(name), type,
+            QString::fromLatin1(role), optional, false,
+            QString::fromUtf8(tip)};
+}
+inline PortDef outPort(const char *id, const char *name, PortType type,
+                       const char *tip = "")
+{
+    return {QString::fromUtf8(id), QString::fromUtf8(name), type,
+            QStringLiteral("background"), false, true,
+            QString::fromUtf8(tip)};
+}
+inline ParamDef pBool(const char *key, const char *label, const char *group,
+                      bool def, const char *tip)
+{
+    return {QString::fromLatin1(key), QString::fromUtf8(label),
+            QString::fromUtf8(group), ParamType::Bool, def, 0, 1, 1, {},
+            QString::fromUtf8(tip)};
+}
+inline ParamDef pInt(const char *key, const char *label, const char *group,
+                     int def, int lo, int hi, const char *tip)
+{
+    return {QString::fromLatin1(key), QString::fromUtf8(label),
+            QString::fromUtf8(group), ParamType::Int, def, double(lo),
+            double(hi), 1, {}, QString::fromUtf8(tip)};
+}
+inline ParamDef pDouble(const char *key, const char *label, const char *group,
+                        double def, double lo, double hi, double step,
+                        const char *tip)
+{
+    return {QString::fromLatin1(key), QString::fromUtf8(label),
+            QString::fromUtf8(group), ParamType::Double, def, lo, hi, step,
+            {}, QString::fromUtf8(tip)};
+}
+inline ParamDef pString(const char *key, const char *label, const char *group,
+                        const char *def, const char *tip)
+{
+    return {QString::fromLatin1(key), QString::fromUtf8(label),
+            QString::fromUtf8(group), ParamType::String,
+            QString::fromUtf8(def), 0, 0, 1, {}, QString::fromUtf8(tip)};
+}
+inline ParamDef pPath(const char *key, const char *label, const char *group,
+                      const char *tip)
+{
+    return {QString::fromLatin1(key), QString::fromUtf8(label),
+            QString::fromUtf8(group), ParamType::Path, QString(), 0, 0, 1,
+            {}, QString::fromUtf8(tip)};
+}
+inline ParamDef pEnum(const char *key, const char *label, const char *group,
+                      const char *def,
+                      QVector<QPair<QString, QString>> options,
+                      const char *tip)
+{
+    return {QString::fromLatin1(key), QString::fromUtf8(label),
+            QString::fromUtf8(group), ParamType::Enum,
+            QString::fromLatin1(def), 0, 0, 1, std::move(options),
+            QString::fromUtf8(tip)};
+}
+inline QPair<QString, QString> opt(const char *value, const char *label)
+{
+    return {QString::fromLatin1(value), QString::fromUtf8(label)};
+}
+
+inline QVector<QPair<QString, QString>> spaceOptions()
+{
+    return {opt("srgb", "sRGB"), opt("rec709", "Rec.709"),
+            opt("rec2020", "Rec.2020"), opt("p3_d65", "P3-D65"),
+            opt("adobe_rgb", "Adobe RGB"), opt("acescg", "ACEScg（线性）"),
+            opt("aces2065", "ACES2065-1"), opt("linear_srgb", "线性 sRGB")};
+}
+inline QVector<QPair<QString, QString>> curveOptions()
+{
+    return {opt("", "按空间默认"), opt("linear", "线性（无曲线）"),
+            opt("srgb", "sRGB 曲线"), opt("rec709", "Rec.709 曲线"),
+            opt("gamma18", "Gamma 1.8"), opt("gamma22", "Gamma 2.2"),
+            opt("gamma24", "Gamma 2.4"), opt("gamma26", "Gamma 2.6")};
+}
+
+// ---- 各节点参数表（五页老参数键名原样 + Fusion 参数）----------------------
+
+inline QVector<ParamDef> loaderParams()
+{
+    return {
+        pPath("path", "素材文件/序列文件夹", "素材",
+              "视频文件，或装着图片序列的文件夹。自备蒙版也用导入节点导，"
+              "输出接绿口当蒙版。"),
+        pEnum("proxy", "代理模式", "素材", "none",
+              {opt("none", "原片"), opt("half", "1/2 分辨率"),
+               opt("quarter", "1/4 分辨率")},
+              "4K 先用 1/2 或 1/4 跑，省显存；mask 会放大回原片尺寸。"),
+        pDouble("fps", "帧率（序列素材）", "素材", 25.0, 0.1, 240.0, 0.001,
+                "图片序列没有帧率信息，按这个算时长；视频素材忽略此项。"),
+        pInt("global_in", "Global 起始帧", "范围", -1, -1, 100000000,
+             "素材在时间线上的起始位置；-1 = 不限定。和 Global 结束帧一起给。"),
+        pInt("global_out", "Global 结束帧", "范围", -1, -1, 100000000,
+             "素材在时间线上的结束位置；段比范围短时按 Loop/缺帧处理填。"),
+        pInt("trim_in", "Trim 起始帧", "范围", 0, 0, 100000000,
+             "从源素材第几帧开始取（老导入页的开始帧）。"),
+        pInt("trim_out", "Trim 结束帧", "范围", -1, -1, 100000000,
+             "取到源素材第几帧；-1 = 到结尾（老导入页的结束帧）。"),
+        pInt("hold_first", "定格首帧（帧数）", "范围", 0, 0, 100000,
+             "段头把第一帧定格重复多少帧（Fusion Hold First）。"),
+        pInt("hold_last", "定格尾帧（帧数）", "范围", 0, 0, 100000,
+             "段尾把最后一帧定格重复多少帧（Fusion Hold Last）。"),
+        pBool("loop", "循环填满（Loop）", "范围", false,
+              "段比 Global 范围短时循环播放填满；没给 Global 范围不循环。"),
+        pBool("reverse", "倒放（Reverse）", "范围", false,
+              "把截出的段倒着放。"),
+        pEnum("missing_frames", "缺帧处理", "范围", "fail",
+              {opt("fail", "报错（Fail）"),
+               opt("hold_previous", "定格上一帧（Hold Previous）"),
+               opt("output_black", "输出黑帧（Output Black）"),
+               opt("wait", "等文件（Wait，批处理会报错说明）")},
+              "序列缺号、或段比 Global 范围短时怎么办。"),
+        pInt("depth", "位深（Depth）", "画面", 8, 8, 32,
+             "素材位深记录；PNG 帧序列固定 8 位，选 16/32 回包会说明，"
+             "不会假装写出高位深。"),
+        pDouble("pixel_aspect", "像素宽高比", "画面", 1.0, 0.1, 10.0, 0.01,
+                "变形宽银幕素材的像素宽高比；不为 1 时横向缩放校正。"),
+        pBool("make_alpha_solid", "纯色 Alpha", "Alpha", false,
+              "Alpha 全部置 1（Fusion Make Alpha Solid）。"),
+        pBool("invert_alpha", "反转 Alpha", "Alpha", false,
+              "Alpha 取反（1-alpha）。"),
+        pBool("post_multiply", "后乘（Post-Multiply）", "Alpha", false,
+              "RGB 乘 Alpha，变成预乘图。"),
+        pBool("remove_curve", "去曲线转线性", "色彩", false,
+              "按源空间/源 Gamma 去掉曲线转线性光（转线性三条路之一）。"),
+        pEnum("source_space", "源色彩空间", "色彩", "srgb", spaceOptions(),
+              "素材本身的色彩空间，去曲线时用。"),
+        pEnum("source_gamma", "源 Gamma", "色彩", "", curveOptions(),
+              "单独指定源曲线；留空按源色彩空间的默认曲线。"),
+    };
+}
+
+inline QVector<ParamDef> selectParams()
+{
+    return {
+        pString("model", "粗选模型", "模型", "sam2.1_hiera_base_plus",
+                "SAM2/SAM3 粗选跟踪模型，下拉只列能跑的。"),
+        pInt("frame_idx", "打点帧", "提示", 0, 0, 100000000,
+             "在哪一帧打点/框选，跟踪从这帧往两头扩。"),
+        {QStringLiteral("points"), QStringLiteral("前景/背景点"),
+         QStringLiteral("提示"), ParamType::Json, QJsonValue(QJsonArray()),
+         0, 0, 1, {}, QStringLiteral("查看器上点的点，[[x,y],...]，"
+                                     "labels 配 1=前景 0=背景。")},
+        {QStringLiteral("labels"), QStringLiteral("点标签"),
+         QStringLiteral("提示"), ParamType::Json, QJsonValue(QJsonArray()),
+         0, 0, 1, {}, QStringLiteral("每个点的标签：1 前景、0 背景。")},
+        {QStringLiteral("box"), QStringLiteral("框选"),
+         QStringLiteral("提示"), ParamType::Json, QJsonValue(),
+         0, 0, 1, {}, QStringLiteral("框选 [x1,y1,x2,y2]，和打点二选一或叠加。")},
+        pDouble("threshold", "Mask 阈值", "跟踪", 0.0, -10.0, 10.0, 0.01,
+                "SAM 输出二值化阈值，0 是默认；边缘多/少时微调。"),
+        pBool("fill_hole", "填洞", "跟踪", true,
+              "把 mask 内部的洞填上。"),
+        pBool("non_overlap_masks", "多目标不重叠", "跟踪", true,
+              "多个目标的 mask 互不重叠（Phase 2 接入 runner）。"),
+        pEnum("track_direction", "跟踪方向", "跟踪", "both",
+              {opt("both", "双向"), opt("forward", "只向前"),
+               opt("backward", "只向后")},
+              "从打点帧往哪个方向跟踪（Phase 2 接入 runner）。"),
+    };
+}
+
+inline QVector<ParamDef> matteParams()
+{
+    return {
+        pEnum("preset", "预设", "预设", "1080p_quality",
+              {opt("1080p_fast", "1080p 快速"),
+               opt("1080p_quality", "1080p 画质（默认）"),
+               opt("4k_proxy", "4K 代理"), opt("archive", "存档")},
+              "一键套参数，套完每项还能再单改，不藏起来。"),
+        pString("model", "抠像模型", "模型", "matanyone2",
+                "MatAnyone2 时间抠像模型。"),
+        pInt("warmup", "预热帧数", "抠像", 10, 0, 60,
+             "开头先空跑几帧让时间记忆稳定，边缘更稳。"),
+        pInt("erode", "腐蚀", "抠像", 10, 0, 64,
+             "trimap 前景核心腐蚀量；0 = 不做。"),
+        pInt("dilate", "膨胀", "抠像", 10, 0, 64,
+             "trimap 未知带外扩量；0 = 不做。"),
+        pInt("max_size", "处理尺寸", "抠像", 1080, -1, 8192,
+             "短边超过这个值就降采样；-1 = 原片不限。1080p 默认 1080。"),
+        pInt("memory_frames", "短期记忆帧数", "时间记忆", 8, 1, 64,
+             "时间记忆保留最近多少帧（Phase 2 接入 runner）。"),
+        pBool("long_term_memory", "长期记忆", "时间记忆", true,
+              "保留锚点帧的长期记忆（Phase 2 接入 runner）。"),
+        pInt("anchor_every_n_frames", "锚点间隔", "时间记忆", 48, 1, 10000,
+             "每多少帧存一个锚点（Phase 2 接入 runner）。"),
+        pBool("temporal_smooth", "时间平滑", "时间记忆", true,
+              "alpha 时间上平滑，减闪烁。"),
+        pDouble("temporal_smooth_strength", "平滑强度", "时间记忆", 0.55,
+                0.0, 1.0, 0.01, "时间平滑强度，0.55 是默认。"),
+        pInt("deflicker_radius", "去闪烁半径", "时间记忆", 1, 0, 16,
+             "去闪烁的时间半径（Phase 2 接入 runner）。"),
+    };
+}
+
+inline QVector<ParamDef> refineParams()
+{
+    return {
+        pString("model", "精修模型", "模型", "vitmatte_base",
+                "ViTMatte 软 alpha 精修模型。"),
+        pInt("frame", "关键帧", "精修", 0, 0, 100000000,
+             "先精修哪一帧看效果，满意再应用到全序列。"),
+        pDouble("threshold", "Trimap 阈值", "精修", 0.5, 0.0, 1.0, 0.01,
+                "粗 mask 二值化成 trimap 的阈值。"),
+        pInt("core_erode", "核心腐蚀", "精修", 10, 0, 64,
+             "前景核心腐蚀量，决定未知带内边界。"),
+        pInt("outer_dilate", "外扩", "精修", 10, 0, 64,
+             "未知带向外扩多少，头发丝这类细节靠它。"),
+        pBool("despill", "去溢色", "边缘", false,
+              "去掉边缘的背景色溢出（绿幕溢色）。"),
+        pInt("despill_strength", "去溢色强度", "边缘", 50, 0, 100,
+             "去溢色强度，50 是默认。"),
+        pInt("feather", "羽化", "边缘", 0, 0, 64, "alpha 边缘羽化量。"),
+        pInt("blur_radius", "模糊半径", "边缘", 0, 0, 64,
+             "alpha 模糊半径。"),
+        pInt("shrink_expand", "收缩/扩张", "边缘", 0, -64, 64,
+             "alpha 整体收缩（负）或扩张（正）。"),
+        pBool("apply_to_sequence", "应用到全序列", "精修", true,
+              "关键帧参数满意后，把精修应用到整段序列。"),
+    };
+}
+
+inline QVector<ParamDef> exportParams()
+{
+    return {
+        pEnum("format", "导出格式", "格式", "png_sequence",
+              {opt("png_sequence", "PNG 序列"),
+               opt("exr_sequence", "EXR 序列"),
+               opt("prores4444", "ProRes 4444 MOV"),
+               opt("mp4_preview", "MP4 预览")},
+              "PNG 最通用，EXR 给 Nuke，ProRes 给 Resolve/AE。"),
+        pEnum("exr_bit_depth", "EXR 位深", "EXR", "16f",
+              {opt("16f", "16f（半浮点）"), opt("32f", "32f（全浮点）")},
+              "EXR 位深，16f 够用且文件小。"),
+        pEnum("exr_compression", "EXR 压缩", "EXR", "ZIP",
+              {opt("ZIP", "ZIP"), opt("ZIPS", "ZIPS"), opt("PIZ", "PIZ"),
+               opt("RLE", "RLE"), opt("PXR24", "PXR24"),
+               opt("DWAA", "DWAA"), opt("DWAB", "DWAB"),
+               opt("B44", "B44"), opt("B44A", "B44A"),
+               opt("None", "不压缩")},
+              "颗粒素材用 PIZ，一般 ZIP；DWAA 文件最小但有损。"),
+        pInt("dwa_quality", "DWA 质量", "EXR", 45, 0, 100,
+             "DWAA/DWAB 压缩质量，45 是默认。"),
+        pPath("out_dir", "导出目录", "输出", "导出的文件写到这个目录。"),
+        pString("prefix", "文件名前缀", "输出", "clip",
+                "导出文件名前缀，如 clip_fg_0000.png。"),
+        pDouble("fps", "帧率", "输出", 25.0, 0.1, 240.0, 0.001,
+                "导出帧率，小数原样保留（23.976 不取整）。"),
+        pBool("export_fg", "导出前景", "内容", true, "导前景 RGB 序列。"),
+        pBool("export_alpha", "导出 Alpha", "内容", true, "导 alpha 序列。"),
+        pBool("preview_mp4", "附带 MP4 预览", "内容", false,
+              "顺带出一个黑底合成 MP4 看效果，不当正式输出。"),
+        pInt("in_frame", "导出入点", "范围", 0, 0, 100000000,
+             "从第几帧开始导（时间线入点）。"),
+        pInt("out_frame", "导出出点", "范围", -1, -1, 100000000,
+             "导到第几帧；-1 = 到结尾（时间线出点）。"),
+    };
+}
+
+inline QVector<ParamDef> colorCorrectorParams()
+{
+    QVector<ParamDef> params;
+    const struct { const char *key; const char *label; } ranges[] = {
+        {"master", "整体"}, {"shadows", "阴影"},
+        {"midtones", "中间调"}, {"highlights", "高光"}};
+    for (const auto &range : ranges) {
+        const QString group = QString::fromUtf8(range.label)
+            + QStringLiteral("（Colors）");
+        const QString prefix = QString::fromLatin1(range.key) + '_';
+        auto add = [&](const char *key, const char *label, double def,
+                       double lo, double hi, double step, const char *tip) {
+            ParamDef def2;
+            def2.key = prefix + QString::fromLatin1(key);
+            def2.label = QString::fromUtf8(range.label) + ' '
+                + QString::fromUtf8(label);
+            def2.group = group;
+            def2.type = ParamType::Double;
+            def2.defaultValue = def;
+            def2.minValue = lo;
+            def2.maxValue = hi;
+            def2.step = step;
+            def2.tooltip = QString::fromUtf8(tip);
+            params.append(def2);
+        };
+        add("tint_r", "色轮红", 0, -1, 1, 0.01, "色轮偏移：往红/青推。");
+        add("tint_g", "色轮绿", 0, -1, 1, 0.01, "色轮偏移：往绿/品红推。");
+        add("tint_b", "色轮蓝", 0, -1, 1, 0.01, "色轮偏移：往蓝/黄推。");
+        add("hue", "色相", 0, -180, 180, 1, "色相旋转（度）。");
+        add("saturation", "饱和度", 1, 0, 4, 0.01, "饱和度倍数，0 = 灰度。");
+        add("contrast", "对比度", 1, 0, 4, 0.01, "绕中灰的对比度。");
+        add("gain", "增益 Gain", 1, 0, 8, 0.01, "高光增益（乘）。");
+        add("lift", "黑位 Lift", 0, -1, 1, 0.01, "黑位抬升/压低。");
+        add("gamma", "伽马 Gamma", 1, 0.1, 4, 0.01, "中间调伽马。");
+        add("brightness", "亮度", 0, -1, 1, 0.01, "整体亮度偏移。");
+    }
+    params += {
+        pDouble("level_black", "黑点", "色阶（Levels）", 0, -0.5, 1, 0.01,
+                "输入黑点，低于它压到黑。"),
+        pDouble("level_white", "白点", "色阶（Levels）", 1, 0, 2, 0.01,
+                "输入白点，高于它压到白。"),
+        pDouble("level_gamma", "色阶伽马", "色阶（Levels）", 1, 0.1, 4, 0.01,
+                "色阶中间调伽马。"),
+        pDouble("level_out_low", "输出低", "色阶（Levels）", 0, -0.5, 1, 0.01,
+                "输出范围下限。"),
+        pDouble("level_out_high", "输出高", "色阶（Levels）", 1, 0, 2, 0.01,
+                "输出范围上限。"),
+        pEnum("histogram_mode", "直方图", "直方图（Histogram）", "keep",
+              {opt("keep", "保持（Keep）"), opt("equalize", "均衡（Equalize）"),
+               opt("match", "匹配参考（Match）")},
+              "Match 需要参考序列（reference_pattern）。"),
+        pString("reference_pattern", "Match 参考序列", "直方图（Histogram）",
+                "", "直方图 Match 的参考帧通配符，如 ref/frame_%04d.png。"),
+        pDouble("range_shadow_end", "阴影范围上限", "范围（Ranges）", 0.25,
+                0.01, 1, 0.01, "阴影段影响到多亮为止。"),
+        pDouble("range_highlight_start", "高光范围下限", "范围（Ranges）",
+                0.75, 0, 0.99, 0.01, "高光段从多亮开始影响。"),
+    };
+    const struct { const char *key; const char *label; } suppress[] = {
+        {"red", "抑制红"}, {"yellow", "抑制黄"}, {"green", "抑制绿"},
+        {"cyan", "抑制青"}, {"blue", "抑制蓝"}, {"magenta", "抑制品红"}};
+    for (const auto &item : suppress) {
+        params.append(pDouble(
+            (QStringLiteral("suppress_") + QString::fromLatin1(item.key))
+                .toLatin1().constData(),
+            item.label, "六色抑制（Suppress）", 0, 0, 1, 0.01,
+            "把这个颜色往灰度拉（去溢色类），0 = 不抑制。"));
+    }
+    params += {
+        pBool("pre_divide", "预除（Pre-Divide）", "Alpha", false,
+              "预乘图先除 Alpha 再调色，边缘不发黑。"),
+        pBool("post_multiply", "后乘（Post-Multiply）", "Alpha", false,
+              "调完乘回 Alpha。"),
+    };
+    return params;
+}
+
+inline QVector<ParamDef> ocioParams()
+{
+    return {
+        pPath("config_path", "OCIO Config", "OCIO",
+              ".ocio 配置文件；留空用内置空间（回包会标注是内置数学，"
+              "不是真 OCIO）。给了 config 必须装 PyOpenColorIO。"),
+        pString("source_space", "源空间", "OCIO", "srgb",
+                "config 里的空间名，或内置空间（srgb/acescg 等）。"),
+        pString("output_space", "目标空间", "OCIO", "acescg",
+                "ACES 靠 config 的 Output 空间；内置可选 acescg 等。"),
+        pString("look", "Look", "OCIO", "none",
+                "config 里的 Look 名；内置只有 aces_filmic/aces_fitted "
+                "两个 ACES 近似。"),
+        pBool("pre_divide", "预除（Pre-Divide）", "Alpha", false,
+              "预乘图先除 Alpha 再转换。"),
+        pBool("post_multiply", "后乘（Post-Multiply）", "Alpha", false,
+              "转换完乘回 Alpha。"),
+    };
+}
+
+inline QVector<ParamDef> gamutParams()
+{
+    QVector<QPair<QString, QString>> spaces = spaceOptions();
+    spaces.append(opt("custom", "自定义原色"));
+    return {
+        pEnum("source_space", "源空间", "色域", "srgb", spaces,
+              "素材现在的色域。"),
+        pEnum("output_space", "目标空间", "色域", "linear_srgb", spaces,
+              "转到哪个色域；转线性选线性 sRGB 或 ACEScg。"),
+        pBool("remove_curve", "去源曲线", "曲线", true,
+              "去掉源空间的曲线（转线性的关键一步）。"),
+        pBool("add_curve", "加目标曲线", "曲线", true,
+              "加上目标空间的曲线；目标是线性空间时自动无曲线。"),
+        pEnum("source_curve", "源曲线覆盖", "曲线", "", curveOptions(),
+              "单独指定源曲线，留空按源空间默认。"),
+        pEnum("output_curve", "目标曲线覆盖", "曲线", "", curveOptions(),
+              "单独指定目标曲线，留空按目标空间默认。"),
+        pBool("white_adaptation", "白点适应", "色域", true,
+              "D65↔D60 等白点不同时做 Bradford 适应，白还是白。"),
+        {QStringLiteral("custom_primaries"), QStringLiteral("自定义原色"),
+         QStringLiteral("色域"), ParamType::Json, QJsonValue(),
+         0, 0, 1, {},
+         QStringLiteral("[红x,红y,绿x,绿y,蓝x,蓝y,白x,白y] 八个数，"
+                        "源/目标选自定义时用。")},
+        pBool("pre_divide", "预除（Pre-Divide）", "Alpha", false,
+              "预乘图先除 Alpha 再转换。"),
+        pBool("post_multiply", "后乘（Post-Multiply）", "Alpha", false,
+              "转换完乘回 Alpha。"),
+    };
+}
+
+inline QVector<ParamDef> colorSpaceParams()
+{
+    return {
+        pEnum("conversion", "转换方向", "通道模型", "to_color",
+              {opt("none", "不转换"), opt("to_color", "RGB → 通道模型"),
+               opt("to_rgb", "通道模型 → RGB")},
+              "Fusion ColorSpace 的 Conversion。"),
+        pEnum("color_type", "通道模型", "通道模型", "hsv",
+              {opt("hsv", "HSV"), opt("hls", "HLS"), opt("yuv", "YUV"),
+               opt("yiq", "YIQ"), opt("cmy", "CMY"), opt("xyz", "XYZ"),
+               opt("negative", "负片"), opt("bw", "黑白（有损）")},
+              "三个通道分别代表什么；黑白只留亮度，转不回来。"),
+        pBool("pre_divide", "预除（Pre-Divide）", "Alpha", false,
+              "预乘图先除 Alpha 再转换。"),
+        pBool("post_multiply", "后乘（Post-Multiply）", "Alpha", false,
+              "转换完乘回 Alpha。"),
+    };
+}
+
+inline QVector<ParamDef> mergeParams()
+{
+    return {
+        pEnum("operator", "合成方式", "合成", "over",
+              {opt("over", "Over（前景盖背景）"), opt("in", "In（只留重叠）"),
+               opt("atop", "Atop（贴在背景上）"), opt("xor", "Xor（异或）"),
+               opt("plus", "Plus（相加）"), opt("screen", "Screen（滤色）"),
+               opt("multiply", "Multiply（正片叠底）")},
+              "Fusion Merge 的 Apply Mode。"),
+        pDouble("gain", "前景增益 Gain", "合成", 1.0, 0.0, 4.0, 0.01,
+                "前景 alpha 增益，1 = 原样。"),
+        pInt("offset_x", "前景横向偏移", "合成", 0, -100000, 100000,
+             "前景往右移多少像素（负数往左）。"),
+        pInt("offset_y", "前景纵向偏移", "合成", 0, -100000, 100000,
+             "前景往下移多少像素（负数往上）。"),
+        pBool("invert_effect_mask", "反转效果蒙版", "合成", false,
+              "效果蒙版取反后再限制合成区域。"),
+    };
+}
+
+inline PortDef effectMaskPort()
+{
+    return inPort("effect_mask", "效果蒙版", PortType::Mask, "effectMask",
+                  true, "蓝口：按蒙版亮度限制效果范围，不接 = 全画面生效。");
+}
+
+} // namespace detail
+
+// ---- 注册表 ---------------------------------------------------------------
+inline const QVector<NodeTypeDef> &nodeTypeRegistry()
+{
+    using namespace detail;
+    static const QVector<NodeTypeDef> registry = {
+        {QStringLiteral("loader"), QStringLiteral("导入素材"),
+         QStringLiteral("输入"),
+         QStringLiteral("导入视频/图片序列（Fusion Loader 式）；"
+                        "自备蒙版也用它导，接绿口当蒙版。"),
+         QColor(0x2e, 0x7d, 0x5b), QStringLiteral("loaderNode"),
+         {effectMaskPort()}, // Fusion Loader 式效果蒙版输入（可选）
+         {outPort("image", "图像", PortType::Image, "导入的素材序列。"),
+          outPort("alpha", "Alpha", PortType::Alpha, "素材自带 alpha。")},
+         loaderParams()},
+        {QStringLiteral("select"), QStringLiteral("粗选跟踪"),
+         QStringLiteral("抠像"),
+         QStringLiteral("SAM2/SAM3 打点/框选跟踪，出粗 mask。"),
+         QColor(0x3a, 0x6e, 0xa5), QStringLiteral("sam2Track"),
+         {inPort("image", "素材", PortType::Image, "background", false,
+                 "橙口：要跟踪的素材序列。"),
+          inPort("mask", "初始蒙版", PortType::Mask, "foreground", true,
+                 "绿口（可选）：已有粗蒙版时接这里当初始提示，"
+                 "自备蒙版用导入节点导。"),
+          effectMaskPort()},
+         {outPort("mask", "蒙版", PortType::Mask, "跟踪出的粗 mask 序列。")},
+         selectParams()},
+        {QStringLiteral("matte"), QStringLiteral("抠像"),
+         QStringLiteral("抠像"),
+         QStringLiteral("MatAnyone2 时间抠像，出前景 + alpha。"),
+         QColor(0x6a, 0x4c, 0x93), QStringLiteral("matanyone2Matte"),
+         {inPort("image", "素材", PortType::Image, "background", false,
+                 "橙口：原片素材序列。"),
+          inPort("mask", "粗选蒙版", PortType::Mask, "foreground", false,
+                 "绿口：粗选跟踪出的 mask（或自备蒙版）。"),
+          effectMaskPort()},
+         {outPort("fg", "前景", PortType::Fg, "抠出的前景序列。"),
+          outPort("alpha", "Alpha", PortType::Alpha, "抠出的 alpha 序列。")},
+         matteParams()},
+        {QStringLiteral("refine"), QStringLiteral("精修"),
+         QStringLiteral("抠像"),
+         QStringLiteral("ViTMatte 软 alpha 精修（素材 + 蒙版双输入）。"),
+         QColor(0x8e, 0x44, 0xad), QStringLiteral("vitmatteRefine"),
+         {inPort("image", "素材", PortType::Image, "background", false,
+                 "橙口：原片素材序列。"),
+          inPort("mask", "蒙版", PortType::Mask, "foreground", false,
+                 "绿口：粗选 mask 或抠像 alpha，当 trimap 来源。"),
+          effectMaskPort()},
+         {outPort("alpha", "Alpha", PortType::Alpha, "精修后的软 alpha。"),
+          outPort("fg", "前景", PortType::Fg, "精修后的前景。")},
+         refineParams()},
+        {QStringLiteral("export"), QStringLiteral("导出"),
+         QStringLiteral("输出"),
+         QStringLiteral("导出 PNG/EXR/ProRes/MP4 预览。"),
+         QColor(0xa5, 0x3a, 0x3a), QStringLiteral("export"),
+         {inPort("fg", "前景", PortType::Fg, "background", false,
+                 "橙口：要导出的前景序列。"),
+          inPort("alpha", "Alpha", PortType::Alpha, "foreground", false,
+                 "绿口：要导出的 alpha 序列。")},
+         {outPort("image", "图像", PortType::Image,
+                  "导出结果预览（可再接下游）。")},
+         exportParams()},
+        {QStringLiteral("colorCorrector"), QStringLiteral("调色"),
+         QStringLiteral("色彩"),
+         QStringLiteral("Fusion ColorCorrector 式调色：四段色轮/色阶/"
+                        "直方图/六色抑制。"),
+         QColor(0xb0, 0x6a, 0x1e), QStringLiteral("colorCorrector"),
+         {inPort("image", "图像", PortType::Image, "background", false,
+                 "橙口：要调色的图像序列。"),
+          effectMaskPort(),
+          inPort("match_reference", "Match 参考", PortType::Image,
+                 "reference", true,
+                 "紫口（可选）：直方图 Match 的参考素材，"
+                 "接了就不用填 reference_pattern。"),
+          inPort("match_mask", "Match 蒙版", PortType::Mask, "effectMask",
+                 true, "蓝口（可选）：Match 只统计蒙版内区域。")},
+         {outPort("image", "图像", PortType::Image, "调色后的图像序列。")},
+         colorCorrectorParams()},
+        {QStringLiteral("ocioColorSpace"), QStringLiteral("OCIO 色彩转换"),
+         QStringLiteral("色彩"),
+         QStringLiteral("OCIOColorSpace：config + 源/目标空间 + Look，"
+                        "ACES 靠 config 的 Output 空间。"),
+         QColor(0x1e, 0x7a, 0x8c), QStringLiteral("ocioColorSpace"),
+         {inPort("image", "图像", PortType::Image, "background", false,
+                 "橙口：要转换的图像序列。"),
+          effectMaskPort()},
+         {outPort("image", "图像", PortType::Image, "转换后的图像序列。")},
+         ocioParams()},
+        {QStringLiteral("gamut"), QStringLiteral("色域/转线性"),
+         QStringLiteral("色彩"),
+         QStringLiteral("Fusion Gamut 式色域转换与转线性。"),
+         QColor(0x2a, 0x8c, 0x6a), QStringLiteral("gamut"),
+         {inPort("image", "图像", PortType::Image, "background", false,
+                 "橙口：要转色域/转线性的图像序列。"),
+          effectMaskPort()},
+         {outPort("image", "图像", PortType::Image, "转换后的图像序列。")},
+         gamutParams()},
+        {QStringLiteral("colorSpace"), QStringLiteral("通道模型"),
+         QStringLiteral("色彩"),
+         QStringLiteral("Fusion ColorSpace 式通道模型互转"
+                        "（HSV/YUV/XYZ 等）。"),
+         QColor(0x5a, 0x6e, 0x2a), QStringLiteral("colorSpace"),
+         {inPort("image", "图像", PortType::Image, "background", false,
+                 "橙口：要转通道模型的图像序列。"),
+          effectMaskPort()},
+         {outPort("image", "图像", PortType::Image, "转换后的图像序列。")},
+         colorSpaceParams()},
+        {QStringLiteral("merge"), QStringLiteral("合成"),
+         QStringLiteral("合成"),
+         QStringLiteral("Fusion Merge 式合成：前景 over 背景，"
+                        "效果蒙版限制区域。"),
+         QColor(0x7a, 0x3a, 0x5e), QStringLiteral("merge"),
+         {inPort("background", "背景", PortType::Image, "background",
+                 false, "橙口：背景素材序列。"),
+          inPort("foreground", "前景", PortType::Fg, "foreground",
+                 false, "绿口：带 alpha 的前景序列。"),
+          effectMaskPort()},
+         {outPort("image", "图像", PortType::Image, "合成结果序列。")},
+         mergeParams()},
+    };
+    return registry;
+}
+
+inline const NodeTypeDef *findNodeType(const QString &typeId)
+{
+    for (const NodeTypeDef &def : nodeTypeRegistry())
+        if (def.id == typeId)
+            return &def;
+    return nullptr;
+}
+
+inline QStringList nodeCategories()
+{
+    QStringList categories;
+    for (const NodeTypeDef &def : nodeTypeRegistry())
+        if (!categories.contains(def.category))
+            categories.append(def.category);
+    return categories;
+}
+
+} // namespace mattebox::nodes

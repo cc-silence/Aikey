@@ -1,0 +1,387 @@
+# -*- coding: utf-8 -*-
+"""导入节点（Fusion Loader 式）的帧映射与后处理。
+
+两条入口：
+  - loaderNode 桥方法：输入可以是视频/图片序列文件夹（先走现有
+    importVideo 解帧）、已有帧文件夹或帧通配符，输出到节点自己的
+    out_dir，Trim/Hold/Loop/Reverse/Global/Missing Frames/Alpha
+    处理/Remove Curve 全部真生效；
+  - importVideo 带 Loader 参数时（mattebox_bridge 包装层调用
+    apply_loader_params），对刚解出的帧文件夹原地应用同一套映射。
+
+帧映射语义（写死在这里，设计文档同口径）：
+  1. Trim In/Out 从源序列截一段（-1 = 到结尾；start_frame/end_frame
+     是老导入页的别名，trim 给了以 trim 为准）；
+  2. Reverse 把截出的段倒放；
+  3. Hold First/Last 是帧数：段头/段尾各定格重复多少帧；
+  4. Global In/Out 给出时间线总长（out-in+1）：段比总长短时，
+     Loop 开了就循环填满，没开就按 Missing Frames 补
+     （hold_previous 定格最后一帧 / output_black 黑帧 /
+     fail 报错 / wait 报错说明批处理等不了）；
+     段比总长长就截断到总长；
+  5. 源序列本身缺号（frame_0003.png 不在）同样按 Missing Frames 处理。
+Alpha：make_alpha_solid（纯色 alpha=1）/ invert_alpha / post_multiply
+（RGB 乘 alpha）。Remove Curve：按 source_curve/source_space 去曲线
+转线性（8 位 PNG 写出会限幅，回包 clipped_ratio 说明）。
+pixel_aspect != 1 时按比例横向缩放；depth 只校验并在回包说明
+（PNG 序列固定 8 位，depth=16 不会假装写出 16 位）。
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+
+import numpy as np
+
+import color_math
+from common import BridgeError, _as_bool, _as_float, _as_int, _check_str
+from node_outputs import build_outputs, require_out_dir
+from task_control import _check_stop, emit_progress
+
+MISSING_MODES = ("fail", "hold_previous", "output_black", "wait")
+LOADER_KEYS = ("trim_in", "trim_out", "global_in", "global_out",
+               "hold_first", "hold_last", "loop", "reverse",
+               "missing_frames", "make_alpha_solid", "invert_alpha",
+               "post_multiply", "remove_curve", "source_space",
+               "source_gamma", "pixel_aspect", "depth")
+
+
+def has_loader_params(params):
+    """params 里有没有非默认的 Loader 参数（importVideo 包装层判断
+    要不要后处理；全默认就完全走老路，零行为变化）。"""
+    defaults = {"trim_in": 0, "trim_out": -1, "global_in": -1,
+                "global_out": -1, "hold_first": 0, "hold_last": 0,
+                "loop": False, "reverse": False,
+                "missing_frames": "fail", "make_alpha_solid": False,
+                "invert_alpha": False, "post_multiply": False,
+                "remove_curve": False, "pixel_aspect": 1.0, "depth": 8}
+    nested = params.get("node_params") or {}
+    for key, default in defaults.items():
+        value = params.get(key, nested.get(key, default))
+        if value != default:
+            return True
+    return False
+
+
+def _merged(params):
+    merged = {}
+    if isinstance(params.get("node_params"), dict):
+        merged.update(params["node_params"])
+    for key, value in params.items():
+        if key != "node_params":
+            merged[key] = value
+    return merged
+
+
+def parse_loader_params(params):
+    """校验并归一化 Loader 参数，写错中文报错。"""
+    p = _merged(params)
+    out = {
+        "trim_in": _as_int(p, "trim_in", p.get("start_frame", 0) or 0,
+                           0, 10 ** 9, "Trim 起始帧"),
+        "trim_out": _as_int(p, "trim_out",
+                            p.get("end_frame", -1)
+                            if p.get("end_frame") is not None else -1,
+                            -1, 10 ** 9, "Trim 结束帧"),
+        "global_in": _as_int(p, "global_in", -1, -1, 10 ** 9, "Global 起始帧"),
+        "global_out": _as_int(p, "global_out", -1, -1, 10 ** 9, "Global 结束帧"),
+        "hold_first": _as_int(p, "hold_first", 0, 0, 10 ** 6, "定格首帧数"),
+        "hold_last": _as_int(p, "hold_last", 0, 0, 10 ** 6, "定格尾帧数"),
+        "loop": _as_bool(p, "loop", False, "循环开关"),
+        "reverse": _as_bool(p, "reverse", False, "倒放开关"),
+        "make_alpha_solid": _as_bool(p, "make_alpha_solid", False,
+                                     "纯色 Alpha 开关"),
+        "invert_alpha": _as_bool(p, "invert_alpha", False, "反转 Alpha 开关"),
+        "post_multiply": _as_bool(p, "post_multiply", False, "后乘开关"),
+        "remove_curve": _as_bool(p, "remove_curve", False, "去曲线开关"),
+        "pixel_aspect": _as_float(p, "pixel_aspect", 1.0, 0.1, 10.0,
+                                  "像素宽高比"),
+        "depth": _as_int(p, "depth", 8, 8, 32, "位深"),
+        "missing_frames": p.get("missing_frames", "fail"),
+        "source_space": p.get("source_space", "srgb"),
+        "source_gamma": p.get("source_gamma", ""),
+    }
+    if out["missing_frames"] not in MISSING_MODES:
+        raise BridgeError("PARAM_INVALID",
+                          "缺帧处理只能是 %s，收到的是：%s" % (
+                              " / ".join(MISSING_MODES), out["missing_frames"]))
+    if out["trim_out"] >= 0 and out["trim_out"] < out["trim_in"]:
+        raise BridgeError("PARAM_INVALID",
+                          "Trim 结束帧 %d 比起始帧 %d 还小，范围是空的。"
+                          % (out["trim_out"], out["trim_in"]))
+    if (out["global_in"] >= 0) != (out["global_out"] >= 0):
+        raise BridgeError("PARAM_INVALID",
+                          "Global 起始/结束帧要一起给（或都不给），"
+                          "只给一个定不了时间线总长。")
+    if out["global_out"] >= 0 and out["global_out"] < out["global_in"]:
+        raise BridgeError("PARAM_INVALID",
+                          "Global 结束帧 %d 比起始帧 %d 还小。"
+                          % (out["global_out"], out["global_in"]))
+    if out["depth"] not in (8, 16, 32):
+        raise BridgeError("PARAM_INVALID",
+                          "位深只能是 8 / 16 / 32，收到的是：%d" % out["depth"])
+    if out["remove_curve"]:
+        space = color_math.canonical_space(out["source_space"])
+        gamma = out["source_gamma"]
+        if space is None and gamma not in color_math.CURVES:
+            raise BridgeError(
+                "PARAM_INVALID",
+                "去曲线要知道源曲线：source_space「%s」认不出，"
+                "source_gamma 也没给对（可选：%s）。" % (
+                    out["source_space"], " / ".join(color_math.CURVES)))
+    return out
+
+
+def map_frame_indices(source_count, lp):
+    """纯映射：源帧数 + Loader 参数 → 输出每帧对应的源帧号列表，
+    None 表示黑帧（output_black 补的）。缺帧 fail/wait 在这里抛错
+    （段不够长时）；源文件缺号由调用方按同一策略处理。"""
+    if source_count <= 0:
+        raise BridgeError("NO_FRAME_DIR", "源序列一帧都没有，没法导入。")
+    trim_in = lp["trim_in"]
+    if trim_in >= source_count:
+        raise BridgeError("PARAM_INVALID",
+                          "Trim 起始帧 %d 超出范围：源序列只有 %d 帧。"
+                          % (trim_in, source_count))
+    trim_out = lp["trim_out"]
+    if trim_out < 0 or trim_out >= source_count:
+        trim_out = source_count - 1
+    segment = list(range(trim_in, trim_out + 1))
+    if lp["reverse"]:
+        segment.reverse()
+    sequence = [segment[0]] * lp["hold_first"] + segment \
+        + [segment[-1]] * lp["hold_last"]
+    if lp["global_in"] >= 0:
+        total = lp["global_out"] - lp["global_in"] + 1
+        if len(sequence) > total:
+            sequence = sequence[:total]
+        elif len(sequence) < total:
+            if lp["loop"]:
+                base = sequence[:]
+                while len(sequence) < total:
+                    sequence.extend(base)
+                sequence = sequence[:total]
+            elif lp["missing_frames"] == "hold_previous":
+                sequence += [sequence[-1]] * (total - len(sequence))
+            elif lp["missing_frames"] == "output_black":
+                sequence += [None] * (total - len(sequence))
+            elif lp["missing_frames"] == "wait":
+                raise BridgeError(
+                    "MISSING_FRAME_WAIT",
+                    "素材段只有 %d 帧，Global 范围要 %d 帧，缺帧处理选的是"
+                    " Wait（等文件）：批处理没法一直等。\n把素材补齐，"
+                    "或改成定格上一帧 / 输出黑帧 / 开 Loop 循环。"
+                    % (len(sequence), total))
+            else:
+                raise BridgeError(
+                    "MISSING_FRAMES",
+                    "素材段只有 %d 帧，Global 范围要 %d 帧，差 %d 帧。\n"
+                    "开 Loop 循环填满，或把缺帧处理改成定格上一帧 / "
+                    "输出黑帧，或缩短 Global 范围。"
+                    % (len(sequence), total, total - len(sequence)))
+    elif lp["loop"]:
+        # 没给 Global 范围时 Loop 没有目标长度：不循环（和 Fusion 一致，
+        # Loop 是往 Global 范围里填的），回包 warning 由调用方加。
+        pass
+    return sequence
+
+
+def _source_files(params):
+    """源帧文件列表（按帧号，缺号保留为 None 占位）+ 帧号起点。"""
+    files = params.get("frames") or params.get("input_files")
+    if files:
+        if not isinstance(files, list) or not all(
+                isinstance(f, str) for f in files):
+            raise BridgeError("PARAM_INVALID", "frames 必须是路径列表。")
+        return list(files)
+    pattern = params.get("input_pattern") or ""
+    if not pattern and params.get("frame_dir"):
+        _check_str(params["frame_dir"], "帧文件夹")
+        pattern = os.path.join(params["frame_dir"], "frame_%04d.png")
+    _check_str(pattern, "输入序列")
+    if not pattern:
+        raise BridgeError("PARAM_INVALID",
+                          "没给素材：path（视频/序列文件夹）、frame_dir "
+                          "或 input_pattern 至少给一个。")
+    return _expand_with_gaps(pattern)
+
+
+def _expand_with_gaps(pattern):
+    """展开通配符并保留缺号占位（None）：frame_0000,0001,0003 →
+    [f0, f1, None, f3]，缺帧策略才有机会生效。"""
+    import glob as glob_mod
+    directory, name = os.path.split(pattern)
+    if "%" not in name:
+        return [pattern] if os.path.isfile(pattern) else []
+    glob_pattern = os.path.join(
+        glob_mod.escape(directory), re.sub(r"%\d*d", "*", name))
+    name_re = re.compile(
+        "^" + re.sub(r"%\d*d", lambda m: r"(\d+)", re.escape(name)) + "$")
+    by_number = {}
+    for path in glob_mod.glob(glob_pattern):
+        match = name_re.match(os.path.basename(path))
+        if match:
+            by_number[int(match.group(1))] = path
+    if not by_number:
+        return []
+    lo, hi = min(by_number), max(by_number)
+    return [by_number.get(n) for n in range(lo, hi + 1)]
+
+
+def _resolve_missing(sequence, source_files, lp):
+    """把映射结果落到具体文件：源缺号按 Missing Frames 策略处理，
+    返回 [(源文件或 None=黑帧), ...]。"""
+    resolved = []
+    last_good = None
+    for src_index in sequence:
+        if src_index is None:
+            resolved.append(None)
+            continue
+        path = source_files[src_index] \
+            if src_index < len(source_files) else None
+        if path is not None and os.path.isfile(path):
+            resolved.append(path)
+            last_good = path
+            continue
+        mode = lp["missing_frames"]
+        if mode == "hold_previous" and last_good is not None:
+            resolved.append(last_good)
+        elif mode == "output_black":
+            resolved.append(None)
+        elif mode == "wait":
+            raise BridgeError(
+                "MISSING_FRAME_WAIT",
+                "第 %d 帧文件不在（缺帧处理是 Wait 等文件）：批处理没法"
+                "一直等。\n把文件补齐再跑，或改成定格上一帧 / 输出黑帧。"
+                % src_index)
+        else:
+            raise BridgeError(
+                "MISSING_FRAMES",
+                "第 %d 帧文件找不到（序列缺号）。\n补齐文件，或把缺帧"
+                "处理改成定格上一帧 / 输出黑帧。" % src_index)
+    return resolved
+
+
+def _transform_frame(src, dest, lp, black_size):
+    """拷/变换一帧到 dest。无变换时直接拷文件（快、无损）；
+    有 Alpha/曲线/像素比变换时走 PIL+numpy。返回 clipped 比例。"""
+    needs_pixels = (lp["make_alpha_solid"] or lp["invert_alpha"]
+                    or lp["post_multiply"] or lp["remove_curve"]
+                    or lp["pixel_aspect"] != 1.0)
+    if src is None:
+        from PIL import Image
+        width, height = black_size or (1920, 1080)
+        Image.new("RGBA", (width, height), (0, 0, 0, 0)).save(dest)
+        return 0.0
+    if not needs_pixels:
+        shutil.copyfile(src, dest)
+        return 0.0
+    from PIL import Image
+    try:
+        with Image.open(src) as img:
+            img.load()
+            rgba = np.asarray(img.convert("RGBA"), dtype=np.float64) / 255.0
+    except Exception as e:
+        raise BridgeError("SEQUENCE_FRAME_CORRUPT",
+                          "这帧图片读不出来：%s\n%s" % (src, e))
+    rgb, alpha = rgba[..., :3], rgba[..., 3]
+    if lp["remove_curve"]:
+        curve = lp["source_gamma"] or color_math.SPACES[
+            color_math.canonical_space(lp["source_space"])]["curve"]
+        rgb = color_math.curve_to_linear(rgb, curve)
+    if lp["post_multiply"]:
+        rgb = rgb * alpha[..., None]
+    if lp["make_alpha_solid"]:
+        alpha = np.ones_like(alpha)
+    if lp["invert_alpha"]:
+        alpha = 1.0 - alpha
+    clipped = float(np.mean((rgb > 1.0) | (rgb < 0.0))) if rgb.size else 0.0
+    data = np.clip(np.round(rgb * 255.0), 0, 255).astype(np.uint8)
+    a = np.clip(np.round(alpha * 255.0), 0, 255).astype(np.uint8)
+    image = Image.fromarray(np.dstack([data, a]), "RGBA")
+    if lp["pixel_aspect"] != 1.0:
+        new_width = max(1, int(round(image.width * lp["pixel_aspect"])))
+        image = image.resize((new_width, image.height), Image.LANCZOS)
+    image.save(dest)
+    return clipped
+
+
+def apply_loader(params, source_files, out_dir, node_id=""):
+    """把 Loader 映射应用到 source_files，写到 out_dir/frame_%04d.png。
+    out_dir 里旧的 frame_*.png 先清（只清纯数字帧号的，不动别的）。"""
+    lp = parse_loader_params(params)
+    if not source_files:
+        raise BridgeError("FILE_NOT_FOUND",
+                          "源序列一帧都找不到，检查素材路径。")
+    sequence = map_frame_indices(len(source_files), lp)
+    resolved = _resolve_missing(sequence, source_files, lp)
+    os.makedirs(out_dir, exist_ok=True)
+    for name in os.listdir(out_dir):
+        if re.fullmatch(r"frame_\d+\.png", name):
+            try:
+                os.remove(os.path.join(out_dir, name))
+            except OSError:
+                pass
+    black_size = None
+    for path in resolved:
+        if path is not None:
+            try:
+                from PIL import Image
+                with Image.open(path) as img:
+                    black_size = img.size
+            except Exception:
+                black_size = None
+            break
+    written = []
+    clipped_total = 0.0
+    for index, src in enumerate(resolved):
+        _check_stop("导入素材")
+        dest = os.path.join(out_dir, "frame_%04d.png" % index)
+        clipped_total += _transform_frame(src, dest, lp, black_size)
+        written.append(dest)
+        emit_progress("导入素材", index + 1, len(resolved), node_id)
+    warnings = []
+    if lp["loop"] and lp["global_in"] < 0:
+        warnings.append("Loop 开了但没给 Global 范围：没有目标长度，"
+                        "这次没有循环。给 Global 起始/结束帧才会填满。")
+    if lp["depth"] != 8:
+        warnings.append("位深选了 %d，但 PNG 帧序列固定 8 位，写出的还是"
+                        "8 位；要保浮点请用 EXR 素材走导出节点。" % lp["depth"])
+    result = {
+        "node_id": node_id, "out_dir": out_dir, "frame_dir": out_dir,
+        "frame_count": len(written), "frames": len(written),
+        "first_frame": written[0] if written else "",
+        "width": black_size[0] if black_size else 0,
+        "height": black_size[1] if black_size else 0,
+        "clipped_ratio": round(clipped_total / max(len(written), 1), 6),
+        "loader": {k: lp[k] for k in LOADER_KEYS if k in lp},
+        "outputs": build_outputs(node_id, out_dir, {"image": written}),
+    }
+    if warnings:
+        result["warning"] = " ".join(warnings)
+    return result
+
+
+def do_loader_node(params):
+    """loaderNode 桥方法：视频/序列先解帧（复用 importVideo），
+    已有帧序列直接映射；统一输出到节点 out_dir。"""
+    params = _merged(params)
+    out_dir = require_out_dir(params)
+    node_id = params.get("node_id", "")
+    if params.get("path") or params.get("sequence_files"):
+        from video_io import do_import_video
+        import_params = {k: params[k] for k in
+                         ("path", "sequence_files", "proxy", "fps", "window")
+                         if params.get(k) is not None}
+        # Trim 由本节点的映射做，解帧时不截（截了再 trim 就双重截）。
+        info = do_import_video(import_params)
+        source = _expand_with_gaps(
+            os.path.join(info["frame_dir"], "frame_%04d.png"))
+        result = apply_loader(params, source, out_dir, node_id)
+        for key in ("path", "fps", "duration", "codec"):
+            if info.get(key) is not None:
+                result[key] = info[key]
+        return result
+    source = _source_files(params)
+    return apply_loader(params, source, out_dir, node_id)

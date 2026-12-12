@@ -43,7 +43,14 @@ from matte_tasks import (
     _synth_matte_input_video,  # noqa: F401 (老测试直接调它)
     do_matanyone2_matte, do_sam2_track, do_vitmatte_refine,
 )
-from video_io import do_import_video
+from video_io import do_import_video as _do_import_video_raw
+from color_nodes import (
+    do_color_corrector, do_color_space, do_gamut, do_ocio_color_space,
+)
+from loader_nodes import apply_loader, do_loader_node, has_loader_params
+from merge_nodes import do_merge
+from node_outputs import normalize_result
+from project_io import do_load_project, do_save_project
 import exporters
 from exporters import list_exr_compressions  # noqa: E402
 from download_manager import DownloadManager
@@ -54,6 +61,43 @@ from models_catalog import MODELS, download_urls
 # 这里重新导出，NDJSON 的方法名和回包形状一律不变，C++ 不用改。
 from common import _expand_pattern  # noqa: F401,E402
 from common import _as_int, _as_float  # noqa: F401,E402
+
+
+def do_import_video(params):
+    """importVideo：老行为不变；带了非默认 Loader 参数（Trim/Hold/
+    Loop/Reverse/Global/Alpha/Remove Curve 等）时，解帧后对帧文件夹
+    应用同一套映射（loader_nodes.apply_loader），结果真生效。
+    注意：start_frame/end_frame 已在解帧时截过，这里不再重复截——
+    传给 apply_loader 前把它们摘掉，trim_* 才是映射层的截取。"""
+    info = _do_import_video_raw(params)
+    if not has_loader_params(params):
+        return info
+    import os as _os
+    from loader_nodes import _expand_with_gaps
+    source = _expand_with_gaps(
+        _os.path.join(info["frame_dir"], "frame_%04d.png"))
+    loader_params = {k: v for k, v in params.items()
+                     if k not in ("start_frame", "end_frame")}
+    # 原地应用：先写到旁边临时目录再换回来，避免边读边写同一批文件。
+    staging = info["frame_dir"] + ".loader-%d" % _os.getpid()
+    applied = apply_loader(loader_params, source, staging,
+                           params.get("node_id", ""))
+    import shutil as _shutil
+    for name in _os.listdir(info["frame_dir"]):
+        if name.startswith("frame_") and name.endswith(".png"):
+            _os.remove(_os.path.join(info["frame_dir"], name))
+    for name in _os.listdir(staging):
+        _shutil.move(_os.path.join(staging, name),
+                     _os.path.join(info["frame_dir"], name))
+    _shutil.rmtree(staging, ignore_errors=True)
+    info["frame_count"] = applied["frame_count"]
+    info["frames"] = applied["frame_count"]
+    info["first_frame"] = _os.path.join(info["frame_dir"], "frame_0000.png")
+    if applied.get("warning"):
+        info["warning"] = (info.get("warning", "") + " "
+                           + applied["warning"]).strip()
+    info["loader"] = applied["loader"]
+    return info
 
 
 def do_ping(params):
@@ -239,7 +283,7 @@ def _run_task(req_id, method, fn, params, task):
     """
     response = None
     try:
-        result = fn(params)
+        result = normalize_result(fn(params), params)
         task["outcome"] = "ok"  # D-6：先写 outcome 再发回包
         response = {"id": req_id, "ok": True, "result": result}
     except BridgeError as e:
@@ -277,13 +321,23 @@ METHODS = {
     "pauseTask": do_pause_task,
     "resumeTask": do_resume_task,
     "getErrorLog": do_get_error_log,
+    # 节点化第一阶段：导入节点 / 四个色彩节点 / 工程存读。
+    "loaderNode": do_loader_node,
+    "colorCorrector": do_color_corrector,
+    "ocioColorSpace": do_ocio_color_space,
+    "gamut": do_gamut,
+    "colorSpace": do_color_space,
+    "merge": do_merge,
+    "saveProject": do_save_project,
+    "loadProject": do_load_project,
 }
 
 
 # 只读请求：长任务跑着时也要能立刻处理（模型管理打开看状态、
 # 下载进度、错误日志），不占长任务位、不等长任务。
 READONLY_METHODS = {"ping", "listModules", "getModelStatus", "getDefaults",
-                    "listExrCompressions", "getDownloadStatus", "getErrorLog"}
+                    "listExrCompressions", "getDownloadStatus", "getErrorLog",
+                    "loadProject"}
 # 控制请求（暂停/继续/停止/下载控制）：互相之间要保序（先暂停后继续
 # 不能乱序执行），用一把锁串行；但不挡只读请求——stopTask 等工作
 # 线程收尾最长 10 秒，这期间 getModelStatus 照样回。
@@ -303,7 +357,7 @@ _download_worker_lock = threading.Lock()
 
 def _run_short(req_id, method, fn, params):
     try:
-        result = fn(params)
+        result = normalize_result(fn(params), params)
         _emit({"id": req_id, "ok": True, "result": result})
     except Exception as e:  # noqa: BLE001 - 桥不能因为一个请求崩掉
         _emit(_error_response(req_id, method, params, e))
@@ -380,7 +434,7 @@ def dispatch_request(req):
     if method in LONG_METHODS:
         # 长任务放工作线程跑、只占一个任务位（互斥不变）；
         # 主循环继续读 stdin，stopTask/只读请求才能进来。
-        task = try_start_task(req_id, method)
+        task = try_start_task(req_id, method, params.get("node_id"))
         if task is None:
             cur = current_task()
             _emit({"id": req_id, "ok": False, "error": {

@@ -1,0 +1,167 @@
+# -*- coding: utf-8 -*-
+"""合成节点（Fusion Merge 式）：前景 over 背景。
+
+三输入口：背景（橙，background_pattern）、前景（绿，
+foreground_pattern，带 alpha）、效果蒙版（蓝，effect_mask_pattern，
+可选，按亮度限制合成区域）。输出 image 序列到节点 out_dir。
+operator 支持 over / in / atop / xor / plus / screen / multiply，
+gain 是前景 alpha 增益，offset_x/y 是前景偏移（像素）。
+帧数：背景/前景必须一致（不一致中文报错，不静默截断）；
+尺寸不一致时前景按 offset 贴到背景画布上，超出部分裁掉、
+不够部分透明——这是合成的正常语义，不是错误。
+"""
+from __future__ import annotations
+
+import os
+
+import numpy as np
+
+from color_nodes import _merged_params, _read_frame, _write_frame
+from common import BridgeError, _as_bool, _as_float, _as_int, _check_str, _expand_pattern
+from node_outputs import build_outputs, require_out_dir
+from task_control import _check_stop, emit_progress
+
+OPERATORS = ("over", "in", "atop", "xor", "plus", "screen", "multiply")
+
+
+def _pattern_files(params, key, label):
+    pattern = params.get(key) or ""
+    _check_str(pattern, label)
+    if not pattern:
+        raise BridgeError(
+            "PARAM_INVALID",
+            "没给%s：这个口还没接线，或上游节点还没跑。先接上并跑上游。"
+            % label)
+    files = _expand_pattern(pattern)
+    if not files:
+        raise BridgeError("FILE_NOT_FOUND",
+                          "%s一帧都找不到：%s\n上游结果可能被删了，"
+                          "重新跑上游节点。" % (label, pattern))
+    return files
+
+
+def _place(fg_rgb, fg_alpha, shape, offset_x, offset_y):
+    """把前景贴到背景尺寸画布上（偏移+裁剪），返回同尺寸 rgb/alpha。"""
+    height, width = shape
+    rgb = np.zeros((height, width, 3), dtype=np.float64)
+    alpha = np.zeros((height, width), dtype=np.float64)
+    fh, fw = fg_rgb.shape[:2]
+    x0, y0 = max(0, offset_x), max(0, offset_y)
+    x1, y1 = min(width, offset_x + fw), min(height, offset_y + fh)
+    if x1 <= x0 or y1 <= y0:
+        return rgb, alpha
+    sx0, sy0 = x0 - offset_x, y0 - offset_y
+    rgb[y0:y1, x0:x1] = fg_rgb[sy0:sy0 + (y1 - y0), sx0:sx0 + (x1 - x0)]
+    if fg_alpha is not None:
+        alpha[y0:y1, x0:x1] = fg_alpha[sy0:sy0 + (y1 - y0),
+                                        sx0:sx0 + (x1 - x0)]
+    else:
+        alpha[y0:y1, x0:x1] = 1.0
+    return rgb, alpha
+
+
+def composite(bg_rgb, bg_alpha, fg_rgb, fg_alpha, operator, gain):
+    """单帧合成（预乘数学）：返回 (rgb, alpha)，rgb 是直通色。"""
+    bg_a = np.ones(bg_rgb.shape[:2]) if bg_alpha is None else bg_alpha
+    fg_a = np.clip(fg_alpha * gain, 0.0, 1.0)
+    bg_pre = bg_rgb * bg_a[..., None]
+    fg_pre = fg_rgb * fg_a[..., None]
+    if operator == "over":
+        out_a = fg_a + bg_a * (1.0 - fg_a)
+        out_pre = fg_pre + bg_pre * (1.0 - fg_a[..., None])
+    elif operator == "in":
+        out_a = fg_a * bg_a
+        out_pre = fg_pre * bg_a[..., None]
+    elif operator == "atop":
+        out_a = bg_a
+        out_pre = fg_pre * bg_a[..., None] \
+            + bg_pre * (1.0 - fg_a[..., None])
+    elif operator == "xor":
+        out_a = fg_a * (1.0 - bg_a) + bg_a * (1.0 - fg_a)
+        out_pre = fg_pre * (1.0 - bg_a[..., None]) \
+            + bg_pre * (1.0 - fg_a[..., None])
+    elif operator == "plus":
+        out_a = np.clip(fg_a + bg_a, 0.0, 1.0)
+        out_pre = fg_pre + bg_pre
+    elif operator == "screen":
+        out_a = fg_a + bg_a * (1.0 - fg_a)
+        out_pre = 1.0 - (1.0 - fg_pre) * (1.0 - bg_pre)
+    elif operator == "multiply":
+        out_a = fg_a + bg_a * (1.0 - fg_a)
+        blended = bg_rgb * fg_rgb
+        out_pre = blended * fg_a[..., None] \
+            + bg_pre * (1.0 - fg_a[..., None])
+    else:
+        raise BridgeError("PARAM_INVALID",
+                          "合成方式不认识：%s。可选：%s"
+                          % (operator, " / ".join(OPERATORS)))
+    safe = np.maximum(out_a, 1e-6)[..., None]
+    out_rgb = np.where(out_a[..., None] > 1e-6, out_pre / safe, 0.0)
+    return out_rgb, np.clip(out_a, 0.0, 1.0)
+
+
+def do_merge(params):
+    params = _merged_params(params)
+    operator = params.get("operator", "over")
+    if operator not in OPERATORS:
+        raise BridgeError("PARAM_INVALID",
+                          "合成方式只能是 %s，收到的是：%s"
+                          % (" / ".join(OPERATORS), operator))
+    gain = _as_float(params, "gain", 1.0, 0.0, 4.0, "前景增益")
+    offset_x = _as_int(params, "offset_x", 0, -100000, 100000, "前景横向偏移")
+    offset_y = _as_int(params, "offset_y", 0, -100000, 100000, "前景纵向偏移")
+    invert_mask = _as_bool(params, "invert_effect_mask", False,
+                           "反转效果蒙版开关")
+    bg_files = _pattern_files(params, "background_pattern", "背景序列")
+    fg_files = _pattern_files(params, "foreground_pattern", "前景序列")
+    if len(bg_files) != len(fg_files):
+        raise BridgeError(
+            "PARAM_INVALID",
+            "背景有 %d 帧、前景有 %d 帧，帧数对不上没法逐帧合成。\n"
+            "检查两个口接的是不是同一段素材（Trim/Global 范围对齐）。"
+            % (len(bg_files), len(fg_files)))
+    mask_files = None
+    if params.get("effect_mask_pattern"):
+        mask_files = _pattern_files(params, "effect_mask_pattern",
+                                    "效果蒙版序列")
+        if len(mask_files) != len(bg_files):
+            raise BridgeError(
+                "PARAM_INVALID",
+                "效果蒙版有 %d 帧，背景有 %d 帧，帧数对不上。"
+                % (len(mask_files), len(bg_files)))
+    out_dir = require_out_dir(params)
+    node_id = params.get("node_id", "")
+    written = []
+    size = None
+    for index in range(len(bg_files)):
+        _check_stop("合成")
+        bg_rgb, bg_alpha = _read_frame(bg_files[index])
+        fg_rgb, fg_alpha = _read_frame(fg_files[index])
+        if size is None:
+            size = bg_rgb.shape[:2]
+        placed_rgb, placed_alpha = _place(fg_rgb, fg_alpha, size,
+                                          offset_x, offset_y)
+        out_rgb, out_alpha = composite(bg_rgb, bg_alpha, placed_rgb,
+                                       placed_alpha, operator, gain)
+        if mask_files is not None:
+            mask_rgb, _ = _read_frame(mask_files[index])
+            weight = (mask_rgb @ np.array([0.2126, 0.7152, 0.0722]))
+            if invert_mask:
+                weight = 1.0 - weight
+            weight = np.clip(weight, 0.0, 1.0)[..., None]
+            base_alpha = np.ones_like(out_alpha) if bg_alpha is None \
+                else bg_alpha
+            out_rgb = bg_rgb + (out_rgb - bg_rgb) * weight
+            out_alpha = base_alpha + (out_alpha - base_alpha) * weight[..., 0]
+        dest = os.path.join(out_dir, "frame_%04d.png" % index)
+        _write_frame(dest, out_rgb, out_alpha)
+        written.append(dest)
+        emit_progress("合成", index + 1, len(bg_files), node_id)
+    return {
+        "node_id": node_id, "out_dir": out_dir,
+        "frame_count": len(written), "frames": len(written),
+        "first_frame": written[0] if written else "",
+        "width": size[1] if size else 0, "height": size[0] if size else 0,
+        "operator": operator,
+        "outputs": build_outputs(node_id, out_dir, {"image": written}),
+    }

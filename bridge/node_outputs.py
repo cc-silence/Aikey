@@ -1,0 +1,100 @@
+# -*- coding: utf-8 -*-
+"""节点输出归一化：每个节点独立输出目录（out_dir 由 C++ 传），
+桥回包统一带 outputs，让查看器/下游节点不用猜每个方法回什么字段。
+
+outputs 形状（所有节点方法一致）：
+  {"node_id": ..., "out_dir": ..., "frame_count": n,
+   "image": {"dir":..., "pattern": "frame_%04d.png", "files": [...]},
+   "mask": {...}, "alpha": {...}, "fg": {...}, "files": [...]}
+只有真产出的路才出现；老字段（frame_dir/masks/fg/alpha/files 等）
+原样保留，五页老界面不受影响。
+"""
+from __future__ import annotations
+
+import os
+
+from common import BridgeError, _check_str, _expand_pattern
+
+
+def require_out_dir(params, label="节点输出目录"):
+    """节点方法的 out_dir 必填：每节点一个目录，互不覆盖。
+    没给就中文报错，不偷偷写到素材旁边。"""
+    out_dir = params.get("out_dir", "")
+    _check_str(out_dir, label)
+    if not out_dir:
+        raise BridgeError(
+            "PARAM_INVALID",
+            "没给%s（out_dir）：每个节点要有自己的输出目录，"
+            "界面会按工程目录自动分配，手动调用时请传 out_dir。" % label)
+    os.makedirs(out_dir, exist_ok=True)
+    return out_dir
+
+
+def sequence_entry(files):
+    """一串帧文件 → {dir, pattern, files, frame_count}。pattern 用
+    首帧文件名把帧号段换成 %04d，和老流水线 fg_%04d.png 口径一致。"""
+    files = [str(f) for f in (files or [])]
+    if not files:
+        return None
+    first = files[0]
+    directory = os.path.dirname(first)
+    stem, ext = os.path.splitext(os.path.basename(first))
+    digits = ""
+    for ch in reversed(stem):
+        if ch.isdigit():
+            digits = ch + digits
+        else:
+            break
+    pattern = (stem[:len(stem) - len(digits)] + "%04d" + ext) if digits \
+        else os.path.basename(first)
+    return {"dir": directory, "pattern": pattern, "files": files,
+            "frame_count": len(files)}
+
+
+def build_outputs(node_id, out_dir, routes):
+    """routes: {"image": [files...], "mask": [...], ...} → outputs dict。"""
+    outputs = {"node_id": node_id or "", "out_dir": out_dir or ""}
+    frame_count = 0
+    for route, files in (routes or {}).items():
+        entry = sequence_entry(files)
+        if entry is not None:
+            outputs[route] = entry
+            frame_count = max(frame_count, entry["frame_count"])
+    outputs["frame_count"] = frame_count
+    return outputs
+
+
+def normalize_result(result, params):
+    """长任务回包归一化（mattebox_bridge 的 _run_task 调用）：
+    params 带 node_id/out_dir 时，从老字段里认出各路产物补 outputs。
+    不带 node_id 的老调用原样返回，零影响。"""
+    if not isinstance(result, dict):
+        return result
+    node_id = params.get("node_id")
+    if not node_id:
+        return result
+    if "outputs" in result:
+        result["outputs"].setdefault("node_id", node_id)
+        return result
+    routes = {}
+    if result.get("frame_dir"):
+        routes["image"] = _expand_pattern(
+            os.path.join(result["frame_dir"], "frame_%04d.png"))
+    if result.get("masks"):
+        routes["mask"] = result["masks"]
+    if result.get("fg"):
+        routes["fg"] = result["fg"]
+    if result.get("alpha"):
+        alpha = result["alpha"]
+        routes["alpha"] = alpha if isinstance(alpha, list) else [alpha]
+    if result.get("files"):
+        routes["files"] = result["files"]
+    if result.get("alpha_pattern"):
+        routes.setdefault("alpha", _expand_pattern(result["alpha_pattern"]))
+    if result.get("fg_pattern"):
+        routes.setdefault("fg", _expand_pattern(result["fg_pattern"]))
+    result["outputs"] = build_outputs(
+        node_id, params.get("out_dir") or result.get("frame_dir") or "",
+        routes)
+    result["node_id"] = node_id
+    return result

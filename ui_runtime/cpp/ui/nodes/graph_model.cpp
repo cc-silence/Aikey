@@ -1,0 +1,832 @@
+// 节点图模型实现（见 graph_model.h / docs/NODE_DESIGN.md）。
+#include "graph_model.h"
+
+#include <QJsonArray>
+#include <algorithm>
+
+namespace mattebox::nodes {
+
+namespace {
+constexpr int kMaxUndoSteps = 40; // WiKey 整图快照 40 步
+
+QJsonObject pointToJson(const QPointF &point)
+{
+    return {{QStringLiteral("x"), point.x()},
+            {QStringLiteral("y"), point.y()}};
+}
+QPointF pointFromJson(const QJsonValue &value)
+{
+    const QJsonObject obj = value.toObject();
+    return {obj.value(QStringLiteral("x")).toDouble(),
+            obj.value(QStringLiteral("y")).toDouble()};
+}
+} // namespace
+
+GraphModel::GraphModel(QObject *parent) : QObject(parent) {}
+
+void GraphModel::setSettings(const GraphSettings &settings)
+{
+    m_settings = settings;
+    emit graphChanged();
+}
+
+const NodeInstance *GraphModel::node(const QString &nodeId) const
+{
+    for (const NodeInstance &instance : m_nodes)
+        if (instance.id == nodeId)
+            return &instance;
+    return nullptr;
+}
+
+NodeInstance *GraphModel::node(const QString &nodeId)
+{
+    for (NodeInstance &instance : m_nodes)
+        if (instance.id == nodeId)
+            return &instance;
+    return nullptr;
+}
+
+const Connection *GraphModel::connection(const QString &connectionId) const
+{
+    for (const Connection &conn : m_connections)
+        if (conn.id == connectionId)
+            return &conn;
+    return nullptr;
+}
+
+QString GraphModel::nextId(const QString &prefix)
+{
+    QString id;
+    do {
+        id = prefix + QString::number(++m_idCounter);
+    } while (node(id) || connection(id));
+    return id;
+}
+
+void GraphModel::pushUndoSnapshot()
+{
+    if (m_suppressUndo > 0)
+        return;
+    m_undoStack.append(toJson());
+    if (m_undoStack.size() > kMaxUndoSteps)
+        m_undoStack.removeFirst();
+    m_redoStack.clear();
+}
+
+bool GraphModel::undo()
+{
+    if (m_undoStack.isEmpty())
+        return false;
+    m_redoStack.append(toJson());
+    applySnapshot(m_undoStack.takeLast());
+    return true;
+}
+
+bool GraphModel::redo()
+{
+    if (m_redoStack.isEmpty())
+        return false;
+    m_undoStack.append(toJson());
+    applySnapshot(m_redoStack.takeLast());
+    return true;
+}
+
+void GraphModel::applySnapshot(const QJsonObject &graph)
+{
+    QString error;
+    fromJson(graph, &error); // 快照是自己产的，不会失败
+}
+
+QString GraphModel::addNode(const QString &typeId, const QPointF &position,
+                            QString *error)
+{
+    const NodeTypeDef *def = findNodeType(typeId);
+    if (!def) {
+        if (error)
+            *error = QStringLiteral("不认识的节点类型：%1").arg(typeId);
+        return QString();
+    }
+    pushUndoSnapshot();
+    NodeInstance instance;
+    instance.id = nextId(QStringLiteral("n"));
+    instance.typeId = typeId;
+    int sameType = 0;
+    for (const NodeInstance &existing : m_nodes)
+        if (existing.typeId == typeId)
+            ++sameType;
+    instance.name = def->name + QString::number(sameType + 1);
+    instance.position = position;
+    instance.params = defaultParams(*def);
+    m_nodes.append(instance);
+    emit graphChanged();
+    return instance.id;
+}
+
+bool GraphModel::removeNodes(const QStringList &nodeIds, bool bridge,
+                             QStringList *warnings)
+{
+    QStringList existing;
+    for (const QString &id : nodeIds)
+        if (node(id))
+            existing.append(id);
+    if (existing.isEmpty())
+        return false;
+    pushUndoSnapshot();
+    if (bridge) {
+        // 桥接：被删节点的每个上游输出 → 每个下游输入，类型兼容
+        // 且目标口没被别的线占着才接；接不上记 warning（照 WiKey：
+        // 圆口超限放弃桥接并警告，不静默丢线）。
+        struct Pending { QString fromNode, fromPort, toNode, toPort; };
+        QVector<Pending> pending;
+        for (const Connection &in : m_connections) {
+            if (!existing.contains(in.toNode)
+                || existing.contains(in.fromNode))
+                continue;
+            for (const Connection &out : m_connections) {
+                if (out.fromNode != in.toNode
+                    || existing.contains(out.toNode))
+                    continue;
+                pending.append({in.fromNode, in.fromPort,
+                                out.toNode, out.toPort});
+            }
+        }
+        // 先删节点和相关连线，再逐个尝试桥接（内部版不记快照，
+        // 整次删除只占一步撤销）。
+        m_connections.erase(
+            std::remove_if(m_connections.begin(), m_connections.end(),
+                           [&](const Connection &conn) {
+                               return existing.contains(conn.fromNode)
+                                   || existing.contains(conn.toNode);
+                           }),
+            m_connections.end());
+        m_nodes.erase(
+            std::remove_if(m_nodes.begin(), m_nodes.end(),
+                           [&](const NodeInstance &instance) {
+                               return existing.contains(instance.id);
+                           }),
+            m_nodes.end());
+        for (FrameBox &frame : m_frames)
+            for (const QString &id : existing)
+                frame.nodeIds.removeAll(id);
+        ++m_suppressUndo;
+        for (const Pending &item : pending) {
+            QString error;
+            if (connectInternal(item.fromNode, item.fromPort,
+                                item.toNode, item.toPort, &error).isEmpty()
+                && warnings) {
+                *warnings << QStringLiteral("删节点后桥接没接上：%1")
+                                 .arg(error);
+            }
+        }
+        --m_suppressUndo;
+        emit graphChanged();
+        return true;
+    }
+    m_connections.erase(
+        std::remove_if(m_connections.begin(), m_connections.end(),
+                       [&](const Connection &conn) {
+                           return existing.contains(conn.fromNode)
+                               || existing.contains(conn.toNode);
+                       }),
+        m_connections.end());
+    m_nodes.erase(
+        std::remove_if(m_nodes.begin(), m_nodes.end(),
+                       [&](const NodeInstance &instance) {
+                           return existing.contains(instance.id);
+                       }),
+        m_nodes.end());
+    for (FrameBox &frame : m_frames)
+        for (const QString &id : existing)
+            frame.nodeIds.removeAll(id);
+    emit graphChanged();
+    return true;
+}
+
+QStringList GraphModel::duplicateNodes(const QStringList &nodeIds,
+                                       const QPointF &offset)
+{
+    QHash<QString, QString> idMap;
+    QStringList newIds;
+    for (const QString &id : nodeIds)
+        if (node(id))
+            idMap.insert(id, QString());
+    if (idMap.isEmpty())
+        return newIds;
+    pushUndoSnapshot();
+    for (const QString &id : nodeIds) {
+        const NodeInstance *source = node(id);
+        if (!source)
+            continue;
+        NodeInstance copy = *source;
+        copy.id = nextId(QStringLiteral("n"));
+        copy.name = source->name + QStringLiteral(" 副本");
+        copy.position = source->position + offset;
+        copy.state = NodeState::Dirty; // 副本没跑过，结果不跟着复制
+        copy.outputs = QJsonObject();
+        copy.progress = 0;
+        idMap.insert(id, copy.id);
+        newIds.append(copy.id);
+        m_nodes.append(copy);
+    }
+    for (const Connection &conn : m_connections) {
+        if (!idMap.contains(conn.fromNode) || !idMap.contains(conn.toNode))
+            continue;
+        Connection copy = conn;
+        copy.id = nextId(QStringLiteral("c"));
+        copy.fromNode = idMap.value(conn.fromNode);
+        copy.toNode = idMap.value(conn.toNode);
+        for (QPointF &waypoint : copy.waypoints)
+            waypoint += offset;
+        m_connections.append(copy);
+    }
+    emit graphChanged();
+    return newIds;
+}
+
+bool GraphModel::renameNode(const QString &nodeId, const QString &name)
+{
+    NodeInstance *instance = node(nodeId);
+    if (!instance || name.trimmed().isEmpty())
+        return false;
+    pushUndoSnapshot();
+    instance->name = name.trimmed();
+    emit nodeChanged(nodeId);
+    emit graphChanged();
+    return true;
+}
+
+void GraphModel::moveNode(const QString &nodeId, const QPointF &position)
+{
+    // 拖动过程不记快照（画布在拖动开始时记一步），只更新位置。
+    if (NodeInstance *instance = node(nodeId)) {
+        instance->position = position;
+        emit nodeChanged(nodeId);
+    }
+}
+
+bool GraphModel::setParam(const QString &nodeId, const QString &key,
+                          const QJsonValue &value)
+{
+    NodeInstance *instance = node(nodeId);
+    if (!instance)
+        return false;
+    if (instance->params.value(key) == value)
+        return true; // 没变不标脏
+    instance->params.insert(key, value);
+    markDirtyFrom(nodeId);
+    emit nodeChanged(nodeId);
+    emit graphChanged();
+    return true;
+}
+
+void GraphModel::setPassThrough(const QString &nodeId, bool passThrough)
+{
+    if (NodeInstance *instance = node(nodeId)) {
+        pushUndoSnapshot();
+        instance->passThrough = passThrough;
+        markDirtyFrom(nodeId);
+        emit graphChanged();
+    }
+}
+
+void GraphModel::setNodeState(const QString &nodeId, NodeState state,
+                              const QString &errorText)
+{
+    if (NodeInstance *instance = node(nodeId)) {
+        instance->state = state;
+        instance->lastError = errorText;
+        if (state != NodeState::Running)
+            instance->progress = state == NodeState::Done ? 100 : 0;
+        emit nodeChanged(nodeId);
+    }
+}
+
+void GraphModel::setNodeProgress(const QString &nodeId, double percent)
+{
+    if (NodeInstance *instance = node(nodeId)) {
+        instance->progress = qBound(0.0, percent, 100.0);
+        emit nodeChanged(nodeId);
+    }
+}
+
+void GraphModel::setNodeOutputs(const QString &nodeId,
+                                const QJsonObject &outputs)
+{
+    if (NodeInstance *instance = node(nodeId)) {
+        instance->outputs = outputs;
+        emit nodeChanged(nodeId);
+    }
+}
+
+bool GraphModel::reaches(const QString &from, const QString &target,
+                         QStringList *visited) const
+{
+    if (from == target)
+        return true;
+    if (visited->contains(from))
+        return false;
+    visited->append(from);
+    for (const QString &next : downstreamNodes(from))
+        if (reaches(next, target, visited))
+            return true;
+    return false;
+}
+
+bool GraphModel::wouldCreateCycle(const QString &fromNode,
+                                  const QString &toNode) const
+{
+    QStringList visited;
+    return reaches(toNode, fromNode, &visited);
+}
+
+QString GraphModel::connectNodes(const QString &fromNode,
+                                 const QString &fromPort,
+                                 const QString &toNode, const QString &toPort,
+                                 QString *error)
+{
+    return connectInternal(fromNode, fromPort, toNode, toPort, error);
+}
+
+QString GraphModel::connectInternal(const QString &fromNode,
+                                 const QString &fromPort,
+                                 const QString &toNode, const QString &toPort,
+                                 QString *error)
+{
+    auto fail = [&](const QString &message) {
+        if (error)
+            *error = message;
+        return QString();
+    };
+    const NodeInstance *source = node(fromNode);
+    const NodeInstance *target = node(toNode);
+    if (!source || !target)
+        return fail(QStringLiteral("连线的节点不存在。"));
+    if (fromNode == toNode)
+        return fail(QStringLiteral("节点不能连到自己身上。"));
+    const PortDef *out = source->type() ? source->type()->outputPort(fromPort)
+                                        : nullptr;
+    const PortDef *in = target->type() ? target->type()->inputPort(toPort)
+                                       : nullptr;
+    if (!out)
+        return fail(QStringLiteral("「%1」没有输出口 %2（方向反了？"
+                                   "左入右出）。")
+                        .arg(source->name, fromPort));
+    if (!in)
+        return fail(QStringLiteral("「%1」没有输入口 %2（方向反了？"
+                                   "左入右出）。")
+                        .arg(target->name, toPort));
+    QString reason;
+    if (!portsCompatible(out->type, in->type, &reason))
+        return fail(reason);
+    for (const Connection &conn : m_connections) {
+        if (conn.fromNode == fromNode && conn.fromPort == fromPort
+            && conn.toNode == toNode && conn.toPort == toPort)
+            return fail(QStringLiteral("这条线已经有了，不用重复连。"));
+    }
+    if (wouldCreateCycle(fromNode, toNode))
+        return fail(QStringLiteral("这样连会成环：下游又绕回上游，"
+                                   "没法算。换个接法。"));
+    pushUndoSnapshot();
+    if (!in->multi) {
+        // 圆口单线：新线替换旧线。
+        m_connections.erase(
+            std::remove_if(m_connections.begin(), m_connections.end(),
+                           [&](const Connection &conn) {
+                               return conn.toNode == toNode
+                                   && conn.toPort == toPort;
+                           }),
+            m_connections.end());
+    }
+    Connection conn;
+    conn.id = nextId(QStringLiteral("c"));
+    conn.fromNode = fromNode;
+    conn.fromPort = fromPort;
+    conn.toNode = toNode;
+    conn.toPort = toPort;
+    m_connections.append(conn);
+    markDirtyFrom(toNode);
+    emit graphChanged();
+    return conn.id;
+}
+
+bool GraphModel::disconnect(const QString &connectionId)
+{
+    return disconnectInternal(connectionId);
+}
+
+bool GraphModel::disconnectInternal(const QString &connectionId)
+{
+    for (int i = 0; i < m_connections.size(); ++i) {
+        if (m_connections.at(i).id == connectionId) {
+            pushUndoSnapshot();
+            const QString toNode = m_connections.at(i).toNode;
+            m_connections.removeAt(i);
+            markDirtyFrom(toNode);
+            emit graphChanged();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool GraphModel::insertNodeOnConnection(const QString &connectionId,
+                                        const QString &nodeId,
+                                        QString *error)
+{
+    const Connection *conn = connection(connectionId);
+    NodeInstance *instance = node(nodeId);
+    if (!conn || !instance || !instance->type()) {
+        if (error)
+            *error = QStringLiteral("连线或节点不存在，没法插入。");
+        return false;
+    }
+    if (instance->type()->inputs.isEmpty()
+        || instance->type()->outputs.isEmpty()) {
+        if (error)
+            *error = QStringLiteral("「%1」没有输入或输出口，"
+                                    "插不进连线中间。").arg(instance->name);
+        return false;
+    }
+    const Connection original = *conn;
+    const QString inPort = instance->type()->inputs.first().id;
+    const QString outPort = instance->type()->outputs.first().id;
+    pushUndoSnapshot();
+    const QJsonObject snapshot = m_undoStack.last();
+    ++m_suppressUndo;
+    disconnectInternal(connectionId);
+    QString connectError;
+    const bool okIn = !connectInternal(original.fromNode, original.fromPort,
+                                       nodeId, inPort, &connectError).isEmpty();
+    const bool okOut = okIn
+        && !connectInternal(nodeId, outPort, original.toNode,
+                            original.toPort, &connectError).isEmpty();
+    --m_suppressUndo;
+    if (!okIn || !okOut) {
+        // 插入失败整步回滚，不留半截线。
+        applySnapshot(snapshot);
+        m_undoStack.removeLast();
+        if (error)
+            *error = QStringLiteral("插入失败：%1").arg(connectError);
+        return false;
+    }
+    emit graphChanged();
+    return true;
+}
+
+bool GraphModel::addWaypoint(const QString &connectionId, int index,
+                             const QPointF &point)
+{
+    for (Connection &conn : m_connections) {
+        if (conn.id == connectionId) {
+            pushUndoSnapshot();
+            conn.waypoints.insert(qBound(0, index, conn.waypoints.size()),
+                                  point);
+            emit graphChanged();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool GraphModel::moveWaypoint(const QString &connectionId, int index,
+                              const QPointF &point)
+{
+    for (Connection &conn : m_connections) {
+        if (conn.id == connectionId && index >= 0
+            && index < conn.waypoints.size()) {
+            conn.waypoints[index] = point; // 拖动不记快照，开始时记
+            emit graphChanged();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool GraphModel::removeWaypoint(const QString &connectionId, int index)
+{
+    for (Connection &conn : m_connections) {
+        if (conn.id == connectionId && index >= 0
+            && index < conn.waypoints.size()) {
+            pushUndoSnapshot();
+            conn.waypoints.removeAt(index);
+            emit graphChanged();
+            return true;
+        }
+    }
+    return false;
+}
+
+QString GraphModel::addFrame(const QStringList &nodeIds, const QString &name,
+                             QString *error)
+{
+    QStringList members;
+    for (const QString &id : nodeIds)
+        if (node(id) && frameOfNode(id).isEmpty())
+            members.append(id); // 已入框的不转移（照 WiKey）
+    if (members.isEmpty()) {
+        if (error)
+            *error = QStringLiteral("没有可入框的节点（选中的都已在别的框里，"
+                                    "或没选中节点）。");
+        return QString();
+    }
+    pushUndoSnapshot();
+    FrameBox frame;
+    frame.id = nextId(QStringLiteral("f"));
+    frame.name = name.isEmpty() ? QStringLiteral("框") : name;
+    frame.nodeIds = members;
+    m_frames.append(frame);
+    emit graphChanged();
+    return frame.id;
+}
+
+bool GraphModel::removeFrame(const QString &frameId)
+{
+    for (int i = 0; i < m_frames.size(); ++i) {
+        if (m_frames.at(i).id == frameId) {
+            pushUndoSnapshot();
+            m_frames.removeAt(i);
+            emit graphChanged();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool GraphModel::renameFrame(const QString &frameId, const QString &name)
+{
+    for (FrameBox &frame : m_frames) {
+        if (frame.id == frameId && !name.trimmed().isEmpty()) {
+            pushUndoSnapshot();
+            frame.name = name.trimmed();
+            emit graphChanged();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool GraphModel::setFrameStyle(const QString &frameId, const QColor &color,
+                               double brightness, int fontSize)
+{
+    for (FrameBox &frame : m_frames) {
+        if (frame.id == frameId) {
+            pushUndoSnapshot();
+            frame.color = color;
+            frame.brightness = brightness;
+            frame.fontSize = fontSize;
+            emit graphChanged();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool GraphModel::setFrameMembers(const QString &frameId,
+                                 const QStringList &nodeIds)
+{
+    for (int i = 0; i < m_frames.size(); ++i) {
+        if (m_frames.at(i).id != frameId)
+            continue;
+        QStringList members;
+        for (const QString &id : nodeIds)
+            if (node(id))
+                members.append(id);
+        if (members.isEmpty()) {
+            // 空框自动删（照 WiKey）。
+            pushUndoSnapshot();
+            m_frames.removeAt(i);
+        } else {
+            m_frames[i].nodeIds = members;
+        }
+        emit graphChanged();
+        return true;
+    }
+    return false;
+}
+
+QString GraphModel::frameOfNode(const QString &nodeId) const
+{
+    for (const FrameBox &frame : m_frames)
+        if (frame.nodeIds.contains(nodeId))
+            return frame.id;
+    return QString();
+}
+
+QStringList GraphModel::upstreamNodes(const QString &nodeId) const
+{
+    QStringList result;
+    for (const Connection &conn : m_connections)
+        if (conn.toNode == nodeId && !result.contains(conn.fromNode))
+            result.append(conn.fromNode);
+    return result;
+}
+
+QStringList GraphModel::downstreamNodes(const QString &nodeId) const
+{
+    QStringList result;
+    for (const Connection &conn : m_connections)
+        if (conn.fromNode == nodeId && !result.contains(conn.toNode))
+            result.append(conn.toNode);
+    return result;
+}
+
+QStringList GraphModel::allDownstream(const QString &nodeId) const
+{
+    QStringList result;
+    QStringList queue = downstreamNodes(nodeId);
+    while (!queue.isEmpty()) {
+        const QString current = queue.takeFirst();
+        if (result.contains(current))
+            continue;
+        result.append(current);
+        queue += downstreamNodes(current);
+    }
+    return result;
+}
+
+void GraphModel::markDirtyFrom(const QString &nodeId)
+{
+    QStringList targets = allDownstream(nodeId);
+    targets.prepend(nodeId);
+    for (const QString &id : targets) {
+        if (NodeInstance *instance = node(id)) {
+            if (instance->state != NodeState::Running)
+                instance->state = NodeState::Dirty;
+            emit nodeChanged(id);
+        }
+    }
+}
+
+QJsonObject GraphModel::toJson() const
+{
+    QJsonArray nodes;
+    for (const NodeInstance &instance : m_nodes) {
+        nodes.append(QJsonObject{
+            {QStringLiteral("id"), instance.id},
+            {QStringLiteral("type"), instance.typeId},
+            {QStringLiteral("name"), instance.name},
+            {QStringLiteral("x"), instance.position.x()},
+            {QStringLiteral("y"), instance.position.y()},
+            {QStringLiteral("params"), instance.params},
+            {QStringLiteral("outputs"), instance.outputs},
+            {QStringLiteral("state"), nodeStateId(instance.state)},
+            {QStringLiteral("pass_through"), instance.passThrough},
+        });
+    }
+    QJsonArray connections;
+    for (const Connection &conn : m_connections) {
+        QJsonArray waypoints;
+        for (const QPointF &point : conn.waypoints)
+            waypoints.append(pointToJson(point));
+        connections.append(QJsonObject{
+            {QStringLiteral("id"), conn.id},
+            {QStringLiteral("from_node"), conn.fromNode},
+            {QStringLiteral("from_port"), conn.fromPort},
+            {QStringLiteral("to_node"), conn.toNode},
+            {QStringLiteral("to_port"), conn.toPort},
+            {QStringLiteral("waypoints"), waypoints},
+        });
+    }
+    QJsonArray frames;
+    for (const FrameBox &frame : m_frames) {
+        QJsonArray members;
+        for (const QString &id : frame.nodeIds)
+            members.append(id);
+        frames.append(QJsonObject{
+            {QStringLiteral("id"), frame.id},
+            {QStringLiteral("name"), frame.name},
+            {QStringLiteral("color"), frame.color.name()},
+            {QStringLiteral("brightness"), frame.brightness},
+            {QStringLiteral("font_size"), frame.fontSize},
+            {QStringLiteral("node_ids"), members},
+        });
+    }
+    return {{QStringLiteral("nodes"), nodes},
+            {QStringLiteral("connections"), connections},
+            {QStringLiteral("frames"), frames},
+            {QStringLiteral("settings"),
+             QJsonObject{
+                 {QStringLiteral("auto_align"), m_settings.autoAlign},
+                 {QStringLiteral("center_align"), m_settings.centerAlign},
+                 {QStringLiteral("straight_lines"), m_settings.straightLines},
+                 {QStringLiteral("snap_to_grid"), m_settings.snapToGrid},
+                 {QStringLiteral("grid_step"), m_settings.gridStep},
+                 {QStringLiteral("zoom"), m_settings.zoom},
+                 {QStringLiteral("pan"), pointToJson(m_settings.pan)},
+             }}};
+}
+
+bool GraphModel::fromJson(const QJsonObject &graph, QString *error)
+{
+    auto fail = [&](const QString &message) {
+        if (error)
+            *error = message;
+        return false;
+    };
+    QVector<NodeInstance> nodes;
+    QHash<QString, bool> seen;
+    for (const QJsonValue &value : graph.value(QStringLiteral("nodes"))
+                                      .toArray()) {
+        const QJsonObject obj = value.toObject();
+        NodeInstance instance;
+        instance.id = obj.value(QStringLiteral("id")).toString();
+        instance.typeId = obj.value(QStringLiteral("type")).toString();
+        if (instance.id.isEmpty() || seen.contains(instance.id))
+            return fail(QStringLiteral("工程里有节点 id 为空或重复：%1")
+                            .arg(instance.id));
+        seen.insert(instance.id, true);
+        const NodeTypeDef *def = findNodeType(instance.typeId);
+        if (!def)
+            return fail(QStringLiteral("节点类型不认识：%1（可能是新版本"
+                                       "工程，升级 MatteBox 再打开）")
+                            .arg(instance.typeId));
+        instance.name = obj.value(QStringLiteral("name")).toString(def->name);
+        instance.position = {obj.value(QStringLiteral("x")).toDouble(),
+                             obj.value(QStringLiteral("y")).toDouble()};
+        // 参数先铺默认值再盖工程里的：新版加了参数，旧工程打开不缺键。
+        instance.params = defaultParams(*def);
+        const QJsonObject saved = obj.value(QStringLiteral("params"))
+                                      .toObject();
+        for (auto it = saved.begin(); it != saved.end(); ++it)
+            instance.params.insert(it.key(), it.value());
+        instance.outputs = obj.value(QStringLiteral("outputs")).toObject();
+        instance.state = nodeStateFromId(
+            obj.value(QStringLiteral("state")).toString());
+        if (instance.state == NodeState::Running
+            || instance.state == NodeState::Paused)
+            instance.state = NodeState::Dirty; // 打开工程时没有任务在跑
+        instance.passThrough = obj.value(QStringLiteral("pass_through"))
+                                   .toBool();
+        nodes.append(instance);
+    }
+    QVector<Connection> connections;
+    for (const QJsonValue &value : graph.value(QStringLiteral("connections"))
+                                      .toArray()) {
+        const QJsonObject obj = value.toObject();
+        Connection conn;
+        conn.id = obj.value(QStringLiteral("id")).toString();
+        conn.fromNode = obj.value(QStringLiteral("from_node")).toString();
+        conn.fromPort = obj.value(QStringLiteral("from_port")).toString();
+        conn.toNode = obj.value(QStringLiteral("to_node")).toString();
+        conn.toPort = obj.value(QStringLiteral("to_port")).toString();
+        for (const QJsonValue &point
+             : obj.value(QStringLiteral("waypoints")).toArray())
+            conn.waypoints.append(pointFromJson(point));
+        if (!seen.contains(conn.fromNode) || !seen.contains(conn.toNode))
+            return fail(QStringLiteral("连线连到了不存在的节点：%1 → %2")
+                            .arg(conn.fromNode, conn.toNode));
+        connections.append(conn);
+    }
+    QVector<FrameBox> frames;
+    for (const QJsonValue &value : graph.value(QStringLiteral("frames"))
+                                      .toArray()) {
+        const QJsonObject obj = value.toObject();
+        FrameBox frame;
+        frame.id = obj.value(QStringLiteral("id")).toString();
+        frame.name = obj.value(QStringLiteral("name")).toString(
+            QStringLiteral("框"));
+        frame.color = QColor(obj.value(QStringLiteral("color"))
+                                 .toString(QStringLiteral("#3a6ea5")));
+        frame.brightness = obj.value(QStringLiteral("brightness"))
+                               .toDouble(1.0);
+        frame.fontSize = obj.value(QStringLiteral("font_size")).toInt(14);
+        for (const QJsonValue &member
+             : obj.value(QStringLiteral("node_ids")).toArray()) {
+            if (seen.contains(member.toString()))
+                frame.nodeIds.append(member.toString());
+        }
+        if (!frame.nodeIds.isEmpty())
+            frames.append(frame);
+    }
+    const QJsonObject settings = graph.value(QStringLiteral("settings"))
+                                     .toObject();
+    GraphSettings parsed;
+    parsed.autoAlign = settings.value(QStringLiteral("auto_align"))
+                           .toBool(true);
+    parsed.centerAlign = settings.value(QStringLiteral("center_align"))
+                             .toBool(false);
+    parsed.straightLines = settings.value(QStringLiteral("straight_lines"))
+                               .toBool(false);
+    parsed.snapToGrid = settings.value(QStringLiteral("snap_to_grid"))
+                            .toBool(false);
+    parsed.gridStep = settings.value(QStringLiteral("grid_step")).toInt(24);
+    parsed.zoom = settings.value(QStringLiteral("zoom")).toDouble(1.0);
+    parsed.pan = pointFromJson(settings.value(QStringLiteral("pan")));
+    m_nodes = nodes;
+    m_connections = connections;
+    m_frames = frames;
+    m_settings = parsed;
+    emit graphChanged();
+    return true;
+}
+
+void GraphModel::clear()
+{
+    pushUndoSnapshot();
+    m_nodes.clear();
+    m_connections.clear();
+    m_frames.clear();
+    emit graphChanged();
+}
+
+} // namespace mattebox::nodes

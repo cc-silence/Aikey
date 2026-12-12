@@ -38,7 +38,11 @@ _current_task = None
 _current_proc = None  # 正在跑的任意长任务子进程（runner / ffmpeg）
 _current_proc_lock = threading.Lock()
 LONG_METHODS = {"importVideo", "sam2Track", "matanyone2Matte",
-                "vitmatteRefine", "applyRefined", "export"}
+                "vitmatteRefine", "applyRefined", "export",
+                # 节点化（第一阶段）：导入节点 + 四个色彩节点也是长任务，
+                # 同样互斥/可停/可暂停，进度带 node_id。
+                "loaderNode", "colorCorrector", "ocioColorSpace",
+                "gamut", "colorSpace", "merge"}
 
 
 _current_runner = None  # 正在跑的 runner 子进程（关桥时要一起杀掉，别留孤儿占 GPU）
@@ -167,7 +171,22 @@ def current_task():
         return _current_task
 
 
-def try_start_task(req_id, method):
+def emit_progress(task_label, frame, total, node_id=""):
+    """发 taskProgress 事件（桥内逐帧步骤用）。node_id 没传时从当前
+    长任务记录里取（params 的 node_id 已由 try_start_task 记下），
+    这样 runner/导出等老路径不用改调用方式也能带上节点。"""
+    if not node_id:
+        with _task_lock:
+            current = _current_task
+        node_id = current.get("node_id", "") if current else ""
+    data = {"task": task_label, "frame": frame, "total": total,
+            "percent": round(frame / total * 100, 1) if total else 0}
+    if node_id:
+        data["node_id"] = node_id
+    _emit({"event": "taskProgress", "data": data})
+
+
+def try_start_task(req_id, method, node_id=None):
     """占一个长任务位：没任务在跑就建一条记录并返回；已有任务在跑回 None。
     mattebox_bridge.py 的 main() 用它，免得直接改 _current_task 全局。"""
     global _current_task
@@ -182,6 +201,9 @@ def try_start_task(req_id, method):
             # finish_task 只清自己的那条，不会误清新任务。
             _current_task = None
         task = {"id": req_id, "method": method, "thread": None,
+                # 节点化：params 传了 node_id 就记在这里，taskProgress
+                # 事件透传它，界面靠它把进度画到对应节点上。
+                "node_id": node_id or "",
                 "paused": False,
                 "stop_event": threading.Event(),
                 "finished": threading.Event(), "partial": {},
@@ -304,10 +326,7 @@ def run_runner(module, payload):
                         done = int(parts[1])
                         total = int(parts[2])
                         task = parts[3] if len(parts) > 3 else module
-                        _emit({"event": "taskProgress", "data": {
-                            "task": task, "frame": done, "total": total,
-                            "percent": round(done / total * 100, 1) if total else 0,
-                        }})
+                        emit_progress(task, done, total)
                     except (ValueError, IndexError):
                         pass
             else:
