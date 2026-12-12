@@ -52,8 +52,14 @@ void MatteBoxToolBar::paintEvent(QPaintEvent *) {
 
 void MatteBoxToolBar::setTools(const QList<MatteBoxToolItem> &tools) {
     // 先清掉旧按钮（QActionGroup 里的旧 QAction 一起清）。
+    // 必须先 hide 再 deleteLater：deleteLater 要等事件循环处理
+    // DeferredDelete 才真删，同一回合内连续换工具又立刻绘制时
+    // （截图 harness 的 processEvents+repaint+grab、批量选中），
+    // 没隐藏的旧按钮还停在旧槽位，未选中新按钮是透明底，旧图标
+    // 透出来和新图标叠成一团（CC 2026-12-12 红圈“乱套了”）。
     for (auto *button : m_buttons) {
         m_layout->removeWidget(button);
+        button->hide();
         button->deleteLater();
     }
     m_buttons.clear();

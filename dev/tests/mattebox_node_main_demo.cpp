@@ -10,6 +10,7 @@
 #include "runtime/mattebox_bridge_client.h"
 #include "runtime/runtime_paths.h"
 #include "ui/controls/scroll_style.h"
+#include "ui/controls/segmented_control.h"
 #include "ui/nodes/node_canvas.h"
 #include "ui/nodes/node_runner.h"
 #include "ui/nodes/node_workspace.h"
@@ -19,11 +20,13 @@
 
 #include <QApplication>
 #include <QDir>
+#include <QEventLoop>
 #include <QGuiApplication>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QScreen>
 #include <QTimer>
+#include <QAbstractButton>
 #include <QAction>
 #include <cstdio>
 
@@ -414,7 +417,73 @@ int main(int argc, char *argv[])
             check("default-graph-restored",
                   model->nodes().size() == 5
                       && model->connections().size() >= 6);
+            step = 16;
+            break;
+        }
+        case 16: { // 参数页签截图：十种节点逐个选，逐页签截
             step = 90;
+            const QStringList types = {
+                QStringLiteral("loader"), QStringLiteral("select"),
+                QStringLiteral("matte"), QStringLiteral("refine"),
+                QStringLiteral("export"),
+                QStringLiteral("colorCorrector"),
+                QStringLiteral("ocioColorSpace"),
+                QStringLiteral("gamut"),
+                QStringLiteral("colorSpace"),
+                QStringLiteral("merge")};
+            int extra = 0;
+            for (const QString &typeId : types) {
+                QString id;
+                for (const NodeInstance &node : model->nodes())
+                    if (node.typeId == typeId)
+                        id = node.id;
+                if (id.isEmpty())
+                    id = model->addNode(typeId,
+                                        {200.0 + extra * 60, 520.0});
+                ++extra;
+                workspace->selectNode(id);
+                QApplication::processEvents();
+                // 参数栏页签是窗口右侧可见的 SegmentedControl。
+                SegmentedControl *tabs = nullptr;
+                for (SegmentedControl *candidate :
+                     window.findChildren<SegmentedControl *>())
+                    if (candidate->isVisible()
+                        && candidate->mapTo(&window, QPoint(0, 0)).x()
+                               > 1400)
+                        tabs = candidate;
+                const NodeTypeDef *type = findNodeType(typeId);
+                const int tabCount =
+                    type ? int(type->tabs.size()) : 0;
+                check(qPrintable(typeId + QStringLiteral("-tabs")),
+                      tabCount == 0 ? tabs == nullptr
+                                    : tabs != nullptr);
+                if (!tabs || tabCount == 0) {
+                    saveGrab(&window,
+                             shotDir + QStringLiteral("/node-tab-")
+                                 + typeId + QStringLiteral(".png"));
+                    continue;
+                }
+                for (int i = 0; i < tabCount; ++i) {
+                    auto *button = tabs->findChild<QAbstractButton *>(
+                        QStringLiteral("segment-")
+                        + QString::number(i));
+                    if (button)
+                        button->click();
+                    // 等页签选中滑动动画播完再截，不然高亮还停在
+                    // 上一页，看着像切错页。
+                    {
+                        QEventLoop loop;
+                        QTimer::singleShot(450, &loop,
+                                           &QEventLoop::quit);
+                        loop.exec();
+                    }
+                    saveGrab(&window,
+                             shotDir + QStringLiteral("/node-tab-")
+                                 + typeId + QStringLiteral("-")
+                                 + QString::number(i)
+                                 + QStringLiteral(".png"));
+                }
+            }
             break;
         }
         default:

@@ -138,6 +138,14 @@ struct ParamDef {
     QString tooltip;
 };
 
+// 参数面板页签（Fusion 式横向导航，CC 2026-12-12）：参数多的
+// 节点按同类分组分页签，每页一屏放得下不用滚轮找；参数少的
+// 节点 tabs 留空，参数栏保持一页卡片不加导航。
+struct ParamTabDef {
+    QString name;          // 中文页签名
+    QStringList groups;    // 本页包含的参数分组（卡片标题）
+};
+
 struct NodeTypeDef {
     QString id;           // 类型 id（工程文件/桥 node_type）
     QString name;         // 中文名
@@ -148,6 +156,7 @@ struct NodeTypeDef {
     QVector<PortDef> inputs;
     QVector<PortDef> outputs;
     QVector<ParamDef> params;
+    QVector<ParamTabDef> tabs; // 空 = 不分页签
 
     const PortDef *inputPort(const QString &portId) const
     {
@@ -621,6 +630,61 @@ inline PortDef effectMaskPort()
 
 } // namespace detail
 
+// ---- 参数页签划分（CC 2026-12-12，参考 Fusion）---------------------------
+// 只给参数多、一屏放不下的节点分页签；粗选/OCIO/色域/通道模型/
+// 合成参数少（一屏放得开）不加导航。页签内仍是原来的分组卡片。
+inline QVector<ParamTabDef> loaderTabs()
+{
+    // Fusion Loader: File / Import / Format。
+    return {{QStringLiteral("文件"),
+             {QStringLiteral("素材"), QStringLiteral("画面")}},
+            {QStringLiteral("导入"), {QStringLiteral("范围")}},
+            {QStringLiteral("格式"),
+             {QStringLiteral("Alpha"), QStringLiteral("色彩")}}};
+}
+inline QVector<ParamTabDef> matteTabs()
+{
+    return {{QStringLiteral("抠像"),
+             {QStringLiteral("预设"), QStringLiteral("模型"),
+              QStringLiteral("抠像")}},
+            {QStringLiteral("时间记忆"), {QStringLiteral("时间记忆")}}};
+}
+inline QVector<ParamTabDef> refineTabs()
+{
+    return {{QStringLiteral("精修"),
+             {QStringLiteral("模型"), QStringLiteral("精修")}},
+            {QStringLiteral("边缘"), {QStringLiteral("边缘")}}};
+}
+inline QVector<ParamTabDef> exportTabs()
+{
+    return {{QStringLiteral("格式"),
+             {QStringLiteral("格式"), QStringLiteral("EXR"),
+              QStringLiteral("内容")}},
+            {QStringLiteral("输出"),
+             {QStringLiteral("输出"), QStringLiteral("范围")}}};
+}
+inline QVector<ParamTabDef> colorCorrectorTabs()
+{
+    // Fusion ColorCorrector: Correction / Ranges / Options；四段
+    // 色轮各一页（每段 10 个滑杆正好一屏），色阶/直方图/Alpha
+    // 归一页，范围/六色抑制归一页。
+    return {{QStringLiteral("整体"),
+             {QStringLiteral("整体（Colors）")}},
+            {QStringLiteral("阴影"),
+             {QStringLiteral("阴影（Colors）")}},
+            {QStringLiteral("中间调"),
+             {QStringLiteral("中间调（Colors）")}},
+            {QStringLiteral("高光"),
+             {QStringLiteral("高光（Colors）")}},
+            {QStringLiteral("色阶"),
+             {QStringLiteral("色阶（Levels）"),
+              QStringLiteral("直方图（Histogram）"),
+              QStringLiteral("Alpha")}},
+            {QStringLiteral("范围"),
+             {QStringLiteral("范围（Ranges）"),
+              QStringLiteral("六色抑制（Suppress）")}}};
+}
+
 // ---- 注册表 ---------------------------------------------------------------
 inline const QVector<NodeTypeDef> &nodeTypeRegistry()
 {
@@ -634,7 +698,7 @@ inline const QVector<NodeTypeDef> &nodeTypeRegistry()
          {effectMaskPort()}, // Fusion Loader 式效果蒙版输入（可选）
          {outPort("image", "图像", PortType::Image, "导入的素材序列。"),
           outPort("alpha", "Alpha", PortType::Alpha, "素材自带 alpha。")},
-         loaderParams()},
+         loaderParams(), loaderTabs()},
         {QStringLiteral("select"), QStringLiteral("粗选跟踪"),
          QStringLiteral("抠像"),
          QStringLiteral("SAM2/SAM3 打点/框选跟踪，出粗 mask。"),
@@ -658,7 +722,7 @@ inline const QVector<NodeTypeDef> &nodeTypeRegistry()
           effectMaskPort()},
          {outPort("fg", "前景", PortType::Fg, "抠出的前景序列。"),
           outPort("alpha", "Alpha", PortType::Alpha, "抠出的 alpha 序列。")},
-         matteParams()},
+         matteParams(), matteTabs()},
         {QStringLiteral("refine"), QStringLiteral("精修"),
          QStringLiteral("抠像"),
          QStringLiteral("ViTMatte 软 alpha 精修（素材 + 蒙版双输入）。"),
@@ -670,7 +734,7 @@ inline const QVector<NodeTypeDef> &nodeTypeRegistry()
           effectMaskPort()},
          {outPort("fg", "前景", PortType::Fg, "精修后的前景。"),
           outPort("alpha", "Alpha", PortType::Alpha, "精修后的软 alpha。")},
-         refineParams()},
+         refineParams(), refineTabs()},
         {QStringLiteral("export"), QStringLiteral("导出"),
          QStringLiteral("输出"),
          QStringLiteral("导出 PNG/EXR/ProRes/MP4 预览。"),
@@ -681,7 +745,7 @@ inline const QVector<NodeTypeDef> &nodeTypeRegistry()
                  "绿口：要导出的 alpha 序列。")},
          {outPort("image", "图像", PortType::Image,
                   "导出结果预览（可再接下游）。")},
-         exportParams()},
+         exportParams(), exportTabs()},
         {QStringLiteral("colorCorrector"), QStringLiteral("调色"),
          QStringLiteral("色彩"),
          QStringLiteral("Fusion ColorCorrector 式调色：四段色轮/色阶/"
@@ -697,7 +761,7 @@ inline const QVector<NodeTypeDef> &nodeTypeRegistry()
           inPort("match_mask", "Match 蒙版", PortType::Mask, "effectMask",
                  true, "蓝口（可选）：Match 只统计蒙版内区域。")},
          {outPort("image", "图像", PortType::Image, "调色后的图像序列。")},
-         colorCorrectorParams()},
+         colorCorrectorParams(), colorCorrectorTabs()},
         {QStringLiteral("ocioColorSpace"), QStringLiteral("OCIO 色彩转换"),
          QStringLiteral("色彩"),
          QStringLiteral("OCIOColorSpace：config + 源/目标空间 + Look，"

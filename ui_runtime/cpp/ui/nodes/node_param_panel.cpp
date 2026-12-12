@@ -6,6 +6,7 @@
 #include "../controls/number_input.h"
 #include "../controls/option_select.h"
 #include "../controls/scale_slider.h"
+#include "../controls/segmented_control.h"
 #include "../controls/text_input.h"
 #include "../pages/mattebox_model_select.h"
 #include "../pages/mattebox_page_switch.h"
@@ -60,6 +61,17 @@ NodeParamPanel::NodeParamPanel(GraphModel *model, QWidget *parent)
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(8, 8, 8, 8);
     layout->setSpacing(8);
+    // 页签栏在滚动区上方固定，滚参数时页签不动（Fusion 式）。
+    // rebuild 时按节点类型重建/隐藏。
+    m_tabs = new SegmentedControl({}, this);
+    m_tabs->hide();
+    layout->addWidget(m_tabs, 0, Qt::AlignHCenter);
+    connect(m_tabs, &SegmentedControl::activated, this,
+            [this](int index) {
+                if (!m_tabTypeId.isEmpty())
+                    m_tabByType.insert(m_tabTypeId, index);
+                rebuild();
+            });
     m_scroll = new QScrollArea(this);
     m_scroll->setFrameShape(QFrame::NoFrame);
     m_scroll->setWidgetResizable(true);
@@ -112,6 +124,8 @@ void NodeParamPanel::rebuild()
 
     const NodeInstance *node = m_model ? m_model->node(m_nodeId) : nullptr;
     if (!node || !node->type()) {
+        m_tabs->hide();
+        m_tabTypeId.clear();
         auto *hint = PageShared::makeHintLabel(
             QStringLiteral("先在下面节点面板里选一个节点，"
                            "这里显示它的参数。\n"
@@ -131,10 +145,46 @@ void NodeParamPanel::rebuild()
     // 节点名/状态在节点本身上看（绿/橙/红标），开始/暂停/取消在
     // 节点悬浮小面板，参数栏不重复放。
 
-    // ---- 参数卡：按 schema 分组 ----
+    // ---- 参数页签：参数多的节点顶部横向导航（Fusion 式）----
+    // 页签控件标签构造时定死，换节点类型就重建一个；同类型切页
+    // 只 rebuild 内容。记住每种节点停在哪页。
+    int tabIndex = 0;
+    if (type->tabs.isEmpty()) {
+        m_tabs->hide();
+        m_tabTypeId.clear();
+    } else {
+        if (m_tabTypeId != type->id) {
+            QStringList labels;
+            for (const ParamTabDef &tab : type->tabs)
+                labels.append(tab.name);
+            auto *tabs = new SegmentedControl(labels, this);
+            auto *panelLayout =
+                qobject_cast<QVBoxLayout *>(this->layout());
+            panelLayout->replaceWidget(m_tabs, tabs);
+            panelLayout->setAlignment(tabs, Qt::AlignHCenter);
+            m_tabs->hide();
+            m_tabs->deleteLater();
+            m_tabs = tabs;
+            m_tabTypeId = type->id;
+            connect(m_tabs, &SegmentedControl::activated, this,
+                    [this](int index) {
+                        if (!m_tabTypeId.isEmpty())
+                            m_tabByType.insert(m_tabTypeId, index);
+                        rebuild();
+                    });
+        }
+        tabIndex = qBound(0, m_tabByType.value(type->id, 0),
+                          int(type->tabs.size()) - 1);
+        m_tabs->setCurrentIndex(tabIndex);
+        m_tabs->show();
+    }
+
+    // ---- 参数卡：按 schema 分组（有页签只显示本页分组）----
     QStringList groups;
     for (const ParamDef &def : type->params)
-        if (!groups.contains(def.group))
+        if (!groups.contains(def.group)
+            && (type->tabs.isEmpty()
+                || type->tabs.at(tabIndex).groups.contains(def.group)))
             groups.append(def.group);
     for (const QString &group : groups) {
         QVBoxLayout *card = nullptr;

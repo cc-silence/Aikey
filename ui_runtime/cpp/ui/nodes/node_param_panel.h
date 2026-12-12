@@ -11,11 +11,13 @@
 
 #include "graph_model.h"
 
+#include <QHash>
 #include <QJsonArray>
 #include <QWidget>
 
 class QScrollArea;
 class QVBoxLayout;
+class SegmentedControl;
 
 namespace mattebox::nodes {
 
@@ -49,6 +51,12 @@ private:
     GraphModel *m_model = nullptr;
     QString m_nodeId;
     QJsonArray m_models;
+    // 参数页签（Fusion 式横向导航）：参数多的节点顶部一排页签，
+    // 记住每种节点上次停在哪页，切节点回来不跳页；参数少的节点
+    // 页签栏隐藏。切页只换显示的分组，参数值都在图模型里不丢。
+    SegmentedControl *m_tabs = nullptr;
+    QString m_tabTypeId;
+    QHash<QString, int> m_tabByType;
     QScrollArea *m_scroll = nullptr;
     QWidget *m_content = nullptr;
     bool m_locked = false;

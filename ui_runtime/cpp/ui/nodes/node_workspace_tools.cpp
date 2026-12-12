@@ -74,9 +74,6 @@ void NodeWorkspace::setupToolsForNode(const NodeInstance *node)
                  QStringLiteral("清掉这个节点的素材参数；磁盘上的文件不动，"
                                 "已跑出的结果保留但标脏。"),
                  QString(), true, false),
-            tool("run", "play", QStringLiteral("开始导入"),
-                 QStringLiteral("只跑这个导入节点：解帧+帧映射。"),
-                 QStringLiteral("Ctrl+R"), true, false),
         };
     } else if (type == QStringLiteral("select")) {
         tools = {
@@ -101,9 +98,6 @@ void NodeWorkspace::setupToolsForNode(const NodeInstance *node)
             tool("clear-points", "x", QStringLiteral("清空点"),
                  QStringLiteral("清空已打的全部点和框。"), QString(),
                  true, false),
-            tool("run", "play", QStringLiteral("开始跟踪"),
-                 QStringLiteral("用已打的点/框跑全片跟踪，出硬 mask。"),
-                 QStringLiteral("Ctrl+R"), true, false),
         };
     } else if (type == QStringLiteral("matte")) {
         tools = {
@@ -118,9 +112,6 @@ void NodeWorkspace::setupToolsForNode(const NodeInstance *node)
                  QStringLiteral("拖动平移画面（只在固定缩放时有效）。")),
             tool("zoom", "zoom", QStringLiteral("放大镜"),
                  QStringLiteral("左键放大一档，右键缩小一档。")),
-            tool("run", "play", QStringLiteral("开始抠像"),
-                 QStringLiteral("只跑这个抠像节点。"),
-                 QStringLiteral("Ctrl+R"), true, false),
         };
     } else if (type == QStringLiteral("refine")) {
         tools = {
@@ -145,10 +136,6 @@ void NodeWorkspace::setupToolsForNode(const NodeInstance *node)
                  QStringLiteral("细节修复（破洞/缺块补画）是 Phase 2，"
                                 "本版未接通。"),
                  QStringLiteral("J"), false),
-            tool("run", "play", QStringLiteral("对这帧精修"),
-                 QStringLiteral("用 ViTMatte 精修选中的关键帧"
-                                "（参数里开了应用到全序列会合并全段）。"),
-                 QStringLiteral("Ctrl+R"), true, false),
             tool("undo", "undo-2", QStringLiteral("撤销"),
                  QStringLiteral("把这帧的 alpha 还原成精修之前。"),
                  QString(), true, false),
@@ -166,9 +153,6 @@ void NodeWorkspace::setupToolsForNode(const NodeInstance *node)
                  QStringLiteral("拖动平移画面（只在固定缩放时有效）。")),
             tool("zoom", "zoom", QStringLiteral("放大镜"),
                  QStringLiteral("左键放大一档，右键缩小一档。")),
-            tool("run", "play", QStringLiteral("开始导出"),
-                 QStringLiteral("只跑这个导出节点。"),
-                 QStringLiteral("Ctrl+R"), true, false),
             tool("open-folder", "folder",
                  QStringLiteral("打开导出文件夹"),
                  QStringLiteral("在文件管理器里打开导出目录。"),
@@ -183,9 +167,6 @@ void NodeWorkspace::setupToolsForNode(const NodeInstance *node)
                  QStringLiteral("拖动平移画面（只在固定缩放时有效）。")),
             tool("zoom", "zoom", QStringLiteral("放大镜"),
                  QStringLiteral("左键放大一档，右键缩小一档。")),
-            tool("run", "play", QStringLiteral("运行这个节点"),
-                 QStringLiteral("只跑这个节点。"),
-                 QStringLiteral("Ctrl+R"), true, false),
         };
     }
     m_viewer->setTools(tools);
@@ -253,9 +234,9 @@ void NodeWorkspace::onToolActivated(const QString &id)
     const NodeInstance *node = m_model.node(m_selectedNodeId);
     if (!node)
         return;
-    if (id == QStringLiteral("run")) {
-        m_runner->runNode(m_selectedNodeId);
-    } else if (id == QStringLiteral("import-video")) {
+    // 运行控制只在节点悬浮小面板（开始/暂停/取消）和 Ctrl+R，
+    // 工具栏不再重复放运行按钮（CC 不许重复入口）。
+    if (id == QStringLiteral("import-video")) {
         chooseMaterial(false);
     } else if (id == QStringLiteral("import-sequence")) {
         chooseMaterial(true);
