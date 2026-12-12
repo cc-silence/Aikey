@@ -46,6 +46,19 @@ QAction *actionOf(ActionButton *button)
     return button->property("canvasAction").value<QAction *>();
 }
 
+// 悬浮栏外框收紧（CC 2026-12-12：外框太大了）：Surface 默认内边距是
+// 设置卡片的（横 16 纵 14），悬浮栏用横 4 纵 3，贴合内容；按钮大小
+// 不动（Compact 28dp，文字图标照样看得清）。底部多留 shadowInset
+// 的 4px 给阴影区，不然按钮会压到外框底边上。
+void tightenFloatingBar(Surface *surface, QHBoxLayout *row)
+{
+    surface->setContentInset(4);
+    surface->setContentVerticalInset(3);
+    surface->setContentSpacing(0);
+    row->setContentsMargins(0, 0, 0, 4);
+    row->setSpacing(2);
+}
+
 } // namespace
 
 void NodeCanvas::buildChrome()
@@ -55,8 +68,7 @@ void NodeCanvas::buildChrome()
     auto *topSurface = new Surface(Surface::Kind::Toolbar, this);
     m_topBar = topSurface;
     auto *topRow = new QHBoxLayout;
-    topRow->setContentsMargins(6, 4, 6, 4);
-    topRow->setSpacing(4);
+    tightenFloatingBar(topSurface, topRow);
     auto *addButton = makeButton(
         m_topBar, QStringLiteral("添加节点"), QStringLiteral("plus"),
         QStringLiteral("添加节点（选中一个节点时自动插入它后面；"
@@ -86,8 +98,7 @@ void NodeCanvas::buildChrome()
     auto *cardSurface = new Surface(Surface::Kind::Toolbar, this);
     m_viewCard = cardSurface;
     auto *cardRow = new QHBoxLayout;
-    cardRow->setContentsMargins(6, 4, 6, 4);
-    cardRow->setSpacing(4);
+    tightenFloatingBar(cardSurface, cardRow);
     auto *panButton = makeButton(
         m_viewCard, QString(), QStringLiteral("hand"),
         QStringLiteral("按住拖动平移画布"), true);

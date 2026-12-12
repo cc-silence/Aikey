@@ -98,7 +98,7 @@ NodeCanvas::Hit NodeCanvas::hitTest(const QPointF &scenePos) const
             hit.kind = Hit::HoverButton;
             hit.nodeId = node.id;
             hit.hoverButton =
-                qBound(0, int((scenePos.x() - panel.left() - 4) / 30), 2);
+                qBound(0, int((scenePos.x() - panel.left() - 2) / 28), 2);
             return hit;
         }
     }

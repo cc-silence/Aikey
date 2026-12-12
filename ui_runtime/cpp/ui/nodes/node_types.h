@@ -11,6 +11,13 @@
 // 端口颜色照 Fusion：橙=主输入/背景，绿=前景/蒙版，蓝=效果蒙版
 // （Effect Mask），输出是方块（画布阶段画）。参数 schema 的键名
 // 与桥 params 完全一致（五页老参数原样搬，键名不改，桥不用翻译）。
+//
+// 端口顺序规矩（CC 2026-12-12 定，输入输出同一套，照 Fusion 习惯）：
+// 从上到下 主图像/背景/前景 → 蒙版/Alpha → 参考 → 效果蒙版（最后）。
+// 输出口同样：图像/前景在上，Alpha/蒙版在下。上下游同序连线才不
+// 交叉（如精修 fg/alpha 接导出 fg/alpha 是两条顺线）。注册新节点
+// 按 inputPortRank()/outputPortRank() 排，图模型测试会拦乱序。
+// 顺序只是显示顺序：连接关系按端口 id 存，改序不影响旧工程。
 
 #include <QColor>
 #include <QJsonArray>
@@ -61,6 +68,24 @@ inline QColor portRoleColor(const QString &role)
     if (role == QStringLiteral("reference"))
         return QColor(0x9e, 0x6b, 0xd8); // Match Reference 参考口（紫）
     return QColor(0xf0, 0x8c, 0x2e); // background / 主输入
+}
+
+// 端口顺序名次（见文件头规矩）：名次小的排上面，注册表里每个节点
+// 的 inputs/outputs 必须按名次非递减排，测试钉住。
+inline int inputPortRank(const QString &role)
+{
+    if (role == QStringLiteral("foreground"))
+        return 1; // 前景/蒙版（绿）
+    if (role == QStringLiteral("reference"))
+        return 2; // Match 参考（紫）
+    if (role == QStringLiteral("effectMask"))
+        return 3; // 效果蒙版（蓝）永远最后
+    return 0;     // background：主图像/背景/前景（橙）
+}
+inline int outputPortRank(PortType type)
+{
+    // 图像/前景在上，Alpha/蒙版在下。
+    return (type == PortType::Image || type == PortType::Fg) ? 0 : 1;
 }
 
 struct PortDef {
@@ -643,8 +668,8 @@ inline const QVector<NodeTypeDef> &nodeTypeRegistry()
           inPort("mask", "蒙版", PortType::Mask, "foreground", false,
                  "绿口：粗选 mask 或抠像 alpha，当 trimap 来源。"),
           effectMaskPort()},
-         {outPort("alpha", "Alpha", PortType::Alpha, "精修后的软 alpha。"),
-          outPort("fg", "前景", PortType::Fg, "精修后的前景。")},
+         {outPort("fg", "前景", PortType::Fg, "精修后的前景。"),
+          outPort("alpha", "Alpha", PortType::Alpha, "精修后的软 alpha。")},
          refineParams()},
         {QStringLiteral("export"), QStringLiteral("导出"),
          QStringLiteral("输出"),
@@ -664,11 +689,11 @@ inline const QVector<NodeTypeDef> &nodeTypeRegistry()
          QColor(0xb0, 0x6a, 0x1e), QStringLiteral("colorCorrector"),
          {inPort("image", "图像", PortType::Image, "background", false,
                  "橙口：要调色的图像序列。"),
-          effectMaskPort(),
           inPort("match_reference", "Match 参考", PortType::Image,
                  "reference", true,
                  "紫口（可选）：直方图 Match 的参考素材，"
                  "接了就不用填 reference_pattern。"),
+          effectMaskPort(),
           inPort("match_mask", "Match 蒙版", PortType::Mask, "effectMask",
                  true, "蓝口（可选）：Match 只统计蒙版内区域。")},
          {outPort("image", "图像", PortType::Image, "调色后的图像序列。")},

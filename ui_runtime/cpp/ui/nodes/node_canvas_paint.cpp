@@ -63,9 +63,11 @@ QString stateText(const NodeInstance &node)
 
 QRectF NodeCanvas::hoverPanelRect(const NodeInstance &node) const
 {
+    // 悬浮小面板外框收紧（CC 2026-12-12）：88×30，按钮间距 28，
+    // 图标大小不动；paint 和 hitTest 的中心/步距要和这里一致。
     const QRectF rect = geometry::nodeRect(node);
-    const qreal width = 3 * 30 + 8;
-    return {rect.right() - width, rect.top() - 38, width, 34};
+    const qreal width = 3 * 28 + 4;
+    return {rect.right() - width, rect.top() - 34, width, 30};
 }
 
 void NodeCanvas::paintEvent(QPaintEvent *)
@@ -404,7 +406,7 @@ void NodeCanvas::paintNode(QPainter &painter, const NodeInstance &node) const
         const QRectF panel = hoverPanelRect(node);
         QColor fill = Theme::surface;
         fill.setAlpha(240);
-        PixelPaint::roundedSurface(painter, panel, 17, fill,
+        PixelPaint::roundedSurface(painter, panel, 15, fill,
                                    Theme::surfaceOutlineColor());
         const bool canStart = node.state != NodeState::Running
             && !node.passThrough;
@@ -413,7 +415,7 @@ void NodeCanvas::paintNode(QPainter &painter, const NodeInstance &node) const
             || node.state == NodeState::Paused;
         const bool enabled[3] = {canStart, canPause, canCancel};
         for (int i = 0; i < 3; ++i) {
-            const QPointF center(panel.left() + 19 + i * 30,
+            const QPointF center(panel.left() + 16 + i * 28,
                                  panel.center().y());
             QColor glyph = enabled[i] ? Theme::text
                                       : Theme::secondaryTextColor();

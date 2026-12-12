@@ -53,6 +53,33 @@ private slots:
                 QVERIFY(port.color().isValid());
             }
         }
+        // 端口顺序规矩（CC 2026-12-12：精修 Alpha/前景和导出反着，
+        // 连线交叉）：输入 主图/背景/前景 → 蒙版/Alpha → 参考 →
+        // 效果蒙版最后；输出 图像/前景在上、Alpha/蒙版在下。
+        // 每个节点类型都按名次非递减排，上下游同序线不交叉。
+        for (const NodeTypeDef &def : nodeTypeRegistry()) {
+            int lastRank = -1;
+            for (const PortDef &port : def.inputs) {
+                const int rank = inputPortRank(port.role);
+                QVERIFY2(rank >= lastRank,
+                         qPrintable(def.id + "/in/" + port.id));
+                lastRank = rank;
+            }
+            lastRank = -1;
+            for (const PortDef &port : def.outputs) {
+                const int rank = outputPortRank(port.type);
+                QVERIFY2(rank >= lastRank,
+                         qPrintable(def.id + "/out/" + port.id));
+                lastRank = rank;
+            }
+        }
+        // 精修输出和导出输入同序：前景在上、Alpha 在下。
+        const NodeTypeDef *refine = findNodeType(QStringLiteral("refine"));
+        QCOMPARE(refine->outputs.at(0).id, QStringLiteral("fg"));
+        QCOMPARE(refine->outputs.at(1).id, QStringLiteral("alpha"));
+        const NodeTypeDef *exporter = findNodeType(QStringLiteral("export"));
+        QCOMPARE(exporter->inputs.at(0).id, QStringLiteral("fg"));
+        QCOMPARE(exporter->inputs.at(1).id, QStringLiteral("alpha"));
         // Merge 三口角色：背景橙/前景绿/遮罩蓝
         const NodeTypeDef *merge = findNodeType(QStringLiteral("merge"));
         QCOMPARE(merge->inputPort(QStringLiteral("background"))->role,
@@ -204,6 +231,29 @@ private slots:
         QVERIFY(old.fromJson(stripped, &error));
         QVERIFY(old.nodes().first().params.contains(
             QStringLiteral("trim_in")));
+        // 旧工程连接按端口 id 存：端口显示顺序改了（精修 fg/alpha
+        // 换序）打开旧工程连线不能错位。
+        GraphModel oldGraph;
+        const QString refine = oldGraph.addNode(
+            QStringLiteral("refine"), {0, 0});
+        const QString exporter = oldGraph.addNode(
+            QStringLiteral("export"), {400, 0});
+        oldGraph.connectNodes(refine, QStringLiteral("fg"), exporter,
+                              QStringLiteral("fg"));
+        oldGraph.connectNodes(refine, QStringLiteral("alpha"), exporter,
+                              QStringLiteral("alpha"));
+        GraphModel reopened;
+        QVERIFY2(reopened.fromJson(oldGraph.toJson(), &error),
+                 qPrintable(error));
+        QCOMPARE(reopened.connections().size(), 2);
+        QCOMPARE(reopened.connections().at(0).fromPort,
+                 QStringLiteral("fg"));
+        QCOMPARE(reopened.connections().at(0).toPort,
+                 QStringLiteral("fg"));
+        QCOMPARE(reopened.connections().at(1).fromPort,
+                 QStringLiteral("alpha"));
+        QCOMPARE(reopened.connections().at(1).toPort,
+                 QStringLiteral("alpha"));
         // 不认识的类型报错
         QJsonObject bad = json;
         QJsonArray badNodes = bad.value(QStringLiteral("nodes")).toArray();

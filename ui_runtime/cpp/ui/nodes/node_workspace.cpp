@@ -105,12 +105,6 @@ NodeWorkspace::NodeWorkspace(MatteboxBridgeClient *bridge, QWidget *parent)
             });
     connect(m_paramPanel, &NodeParamPanel::openModelManagerRequested,
             this, &NodeWorkspace::openModelManagerRequested);
-    connect(m_paramPanel, &NodeParamPanel::runRequested, m_runner,
-            &NodeRunner::runNode);
-    connect(m_paramPanel, &NodeParamPanel::pauseRequested, m_runner,
-            &NodeRunner::pauseNode);
-    connect(m_paramPanel, &NodeParamPanel::cancelRequested, m_runner,
-            &NodeRunner::cancelNode);
     connect(m_paramPanel, &NodeParamPanel::statusMessage, this,
             &NodeWorkspace::showStatus);
 
@@ -120,11 +114,10 @@ NodeWorkspace::NodeWorkspace(MatteboxBridgeClient *bridge, QWidget *parent)
     connect(m_runner, &NodeRunner::runningChanged, this,
             [this](bool running) {
                 // 任务中防改图冲突：画布锁编辑（还能暂停/取消/选中），
-                // 参数栏锁参数（头卡按钮还能点）。
+                // 参数栏锁参数（暂停/取消走节点小面板）。
                 m_canvas->setEditingLocked(running);
                 m_paramPanel->setLocked(running);
                 m_paramPanel->showNode(m_selectedNodeId);
-                m_paramPanel->refreshStatus();
             });
     connect(m_runner, &NodeRunner::nodeRunFinished, this,
             [this](const QString &nodeId, bool ok) {
@@ -192,13 +185,6 @@ NodeWorkspace::NodeWorkspace(MatteboxBridgeClient *bridge, QWidget *parent)
                         .arg(rect.top())
                         .arg(rect.right())
                         .arg(rect.bottom()));
-            });
-
-    // 图模型变化：节点状态/进度刷参数栏状态行和查看器。
-    connect(&m_model, &GraphModel::nodeChanged, this,
-            [this](const QString &nodeId) {
-                if (nodeId == m_selectedNodeId)
-                    m_paramPanel->refreshStatus();
             });
 
     installShortcuts();

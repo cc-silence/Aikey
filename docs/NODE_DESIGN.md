@@ -109,14 +109,21 @@ Fusion 9.0.2 的节点语义 + WiKey 字典窗口的画布交互（节点样式�
 端口类型校验在图模型：蒙版口不能乱连，连错中文提示，不静默接错
 （兼容规则见下节）。
 
+端口顺序规矩（CC 2026-12-12 定，输入输出同一套，照 Fusion 习惯）：
+从上到下 主图像/背景/前景 → 蒙版/Alpha → 参考 → 效果蒙版（最后）；
+输出口同样图像/前景在上、Alpha/蒙版在下。上下游同序连线不交叉
+（精修 fg/alpha 接导出 fg/alpha 是两条顺线）。注册新节点按
+`inputPortRank()`/`outputPortRank()` 排，图模型测试钉住乱序。
+顺序只是显示顺序，连接按端口 id 存，改序不影响旧工程。
+
 | id | 中文名 | 分类 | 输入口（几个、吃什么） | 输出口 | 桥方法 |
 |---|---|---|---|---|---|
 | loader | 导入素材 | 输入 | 1 个：effect_mask 效果蒙版（蓝，可选，Fusion Loader 式） | image 图像 / alpha（2 个） | loaderNode |
 | select | 粗选跟踪 | 抠像 | 3 个：image 素材（橙）+ mask 初始蒙版（绿，可选）+ effect_mask（蓝，可选） | mask 蒙版（1 个） | sam2Track |
 | matte | 抠像 | 抠像 | 3 个：image 素材（橙）+ mask 粗选蒙版（绿）+ effect_mask（蓝，可选） | fg 前景 / alpha（2 个） | matanyone2Matte |
-| refine | 精修 | 抠像 | 3 个：image 素材（橙）+ mask 蒙版（绿）双主输入 + effect_mask（蓝，可选） | alpha / fg 前景（2 个） | vitmatteRefine |
+| refine | 精修 | 抠像 | 3 个：image 素材（橙）+ mask 蒙版（绿）双主输入 + effect_mask（蓝，可选） | fg 前景 / alpha（2 个） | vitmatteRefine |
 | export | 导出 | 输出 | 2 个：fg 前景（橙）+ alpha（绿）双输入 | image 图像（1 个） | export |
-| colorCorrector | 调色 | 色彩 | 4 个：image（橙）+ effect_mask（蓝，可选）+ match_reference Match 参考（紫，可选）+ match_mask Match 蒙版（蓝，可选），照 Fusion ColorCorrector | image（1 个） | colorCorrector |
+| colorCorrector | 调色 | 色彩 | 4 个：image（橙）+ match_reference Match 参考（紫，可选）+ effect_mask（蓝，可选）+ match_mask Match 蒙版（蓝，可选），照 Fusion ColorCorrector，效果蒙版排最后 | image（1 个） | colorCorrector |
 | ocioColorSpace | OCIO 色彩转换 | 色彩 | 2 个：image（橙）+ effect_mask（蓝，可选） | image（1 个） | ocioColorSpace |
 | gamut | 色域/转线性 | 色彩 | 2 个：image（橙）+ effect_mask（蓝，可选） | image（1 个） | gamut |
 | colorSpace | 通道模型 | 色彩 | 2 个：image（橙）+ effect_mask（蓝，可选） | image（1 个） | colorSpace |

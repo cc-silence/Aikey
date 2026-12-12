@@ -68,21 +68,23 @@ QString NodeCanvas::placeNodeAt(const QString &typeId, const QPointF &scenePos)
             showStatus(insertError, true);
         m_placementConnectionId.clear();
     } else if (wasEmpty && typeId != QStringLiteral("export")) {
-        // 空画布自动补输出节点（照 WiKey）：导出接在新节点右边，
-        // 主输出能接前景口就接前景口，否则试 Alpha 口。
+        // 空画布自动补输出节点（照 WiKey）：导出接在新节点右边。
+        // 按端口类型接（不按下标，端口显示顺序改了也不接错）：
+        // 前景/图像输出 → 导出前景口，Alpha/蒙版输出 → 导出 Alpha 口，
+        // 两个都有就都接（如抠像/精修），和默认图接法一致。
         const QString exportId = m_model->addNode(
             QStringLiteral("export"),
             topLeft + QPointF(size.width() + 120, 0));
         if (!exportId.isEmpty() && !type->outputs.isEmpty()) {
             QString connectError;
-            if (m_model->connectNodes(nodeId, type->outputs.first().id,
-                                      exportId, QStringLiteral("fg"),
-                                      &connectError)
-                    .isEmpty()
-                && type->outputs.size() > 1) {
-                m_model->connectNodes(nodeId, type->outputs.at(1).id,
-                                      exportId, QStringLiteral("alpha"),
-                                      &connectError);
+            for (const PortDef &port : type->outputs) {
+                const bool toAlpha = port.type == PortType::Alpha
+                    || port.type == PortType::Mask;
+                m_model->connectNodes(
+                    nodeId, port.id, exportId,
+                    toAlpha ? QStringLiteral("alpha")
+                            : QStringLiteral("fg"),
+                    &connectError);
             }
             showStatus(QStringLiteral("已自动补一个导出节点接在后面，"
                                       "不用可以删掉。"));

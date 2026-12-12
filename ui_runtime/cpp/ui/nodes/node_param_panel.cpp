@@ -93,52 +93,13 @@ void NodeParamPanel::setLocked(bool locked)
         m_content->setEnabled(!locked);
 }
 
-QString NodeParamPanel::statusText(const NodeInstance &node) const
-{
-    QString text;
-    switch (node.state) {
-    case NodeState::Idle:
-        text = QStringLiteral("还没跑过：点节点上的开始，或下面「开始」。");
-        break;
-    case NodeState::Dirty:
-        text = QStringLiteral("需要重跑（橙标）：参数/接线改过，"
-                              "已有结果保留显示。");
-        break;
-    case NodeState::Running:
-        text = QStringLiteral("正在跑…%1%")
-                   .arg(qRound(node.progress));
-        break;
-    case NodeState::Paused:
-        text = QStringLiteral("已暂停：点「继续」接着跑，或「取消」停掉。");
-        break;
-    case NodeState::Done:
-        text = QStringLiteral("已算完（绿标）：查看器看这个节点的结果。");
-        break;
-    case NodeState::Failed:
-        text = QStringLiteral("跑失败了（红标）：%1").arg(node.lastError);
-        break;
-    }
-    if (node.passThrough)
-        text += QStringLiteral("\n已禁用（Pass Through，Ctrl+P 启用）。");
-    return text;
-}
-
-void NodeParamPanel::refreshStatus()
-{
-    const NodeInstance *node = m_model ? m_model->node(m_nodeId) : nullptr;
-    if (node && m_statusLabel)
-        m_statusLabel->setText(statusText(*node));
-}
-
 void NodeParamPanel::applyParam(const QString &key,
                                 const QJsonValue &value)
 {
     if (m_building || m_locked || m_nodeId.isEmpty())
         return;
-    if (m_model->setParam(m_nodeId, key, value)) {
+    if (m_model->setParam(m_nodeId, key, value))
         emit paramEdited(m_nodeId);
-        refreshStatus();
-    }
 }
 
 void NodeParamPanel::rebuild()
@@ -148,7 +109,6 @@ void NodeParamPanel::rebuild()
     auto *layout = new QVBoxLayout(content);
     layout->setContentsMargins(0, 0, Theme::scrollTriggerWidth(), 0);
     layout->setSpacing(8);
-    m_statusLabel = nullptr;
 
     const NodeInstance *node = m_model ? m_model->node(m_nodeId) : nullptr;
     if (!node || !node->type()) {
@@ -167,67 +127,9 @@ void NodeParamPanel::rebuild()
     }
     const NodeTypeDef *type = node->type();
 
-    // ---- 头卡：节点名/类型/状态/输入口/开始暂停取消 ----
-    QVBoxLayout *headCard = nullptr;
-    auto *headBox = PageShared::makeParamCard(
-        QStringLiteral("%1（%2）").arg(node->name, type->name), content,
-        &headCard);
-    headCard->addWidget(
-        PageShared::makeHintLabel(type->description, content));
-    m_statusLabel = new QLabel(statusText(*node), content);
-    PageShared::styleHintLabel(m_statusLabel);
-    headCard->addWidget(m_statusLabel);
-    // 输入口清单：双输入节点一眼看清两路接没接、上游什么状态。
-    QStringList inputLines;
-    for (const PortDef &port : type->inputs) {
-        QString line = QStringLiteral("· %1口：").arg(port.name);
-        const Connection *found = nullptr;
-        for (const Connection &conn : m_model->connections())
-            if (conn.toNode == node->id && conn.toPort == port.id)
-                found = &conn;
-        if (!found) {
-            line += port.optional ? QStringLiteral("没连（可选）")
-                                  : QStringLiteral("没连（必填，先连线）");
-        } else {
-            const NodeInstance *from = m_model->node(found->fromNode);
-            line += from ? QStringLiteral("接「%1」").arg(from->name)
-                         : QStringLiteral("上游不见了");
-        }
-        inputLines.append(line);
-    }
-    if (!inputLines.isEmpty())
-        headCard->addWidget(PageShared::makeHintLabel(
-            inputLines.join(QLatin1Char('\n')), content));
-    auto *buttonRow = new QHBoxLayout();
-    buttonRow->setSpacing(6);
-    const QString nodeId = node->id;
-    auto addButton = [this, content, buttonRow, nodeId](
-                         const QString &label, const QString &tip,
-                         bool enabled, auto signal) {
-        auto *action = new QAction(label, content);
-        action->setToolTip(tip);
-        auto *button = new ActionButton(action, QString(), 0, content);
-        button->setEnabled(enabled);
-        connect(button, &ActionButton::clicked, this,
-                [this, nodeId, signal] { emit (this->*signal)(nodeId); });
-        buttonRow->addWidget(button);
-    };
-    const bool running = node->state == NodeState::Running;
-    const bool paused = node->state == NodeState::Paused;
-    addButton(paused ? QStringLiteral("▶ 继续")
-                     : QStringLiteral("▶ 开始"),
-              QStringLiteral("只跑这个节点，不连带上游/下游。"
-                             "上游没跑完会提示缺什么。"),
-              !running && !node->passThrough,
-              &NodeParamPanel::runRequested);
-    addButton(QStringLiteral("❚❚ 暂停"),
-              QStringLiteral("暂停正在跑的这个节点，点继续接着跑。"),
-              running, &NodeParamPanel::pauseRequested);
-    addButton(QStringLiteral("✕ 取消"),
-              QStringLiteral("取消正在跑的这个节点，半成品不完整。"),
-              running || paused, &NodeParamPanel::cancelRequested);
-    headCard->addLayout(buttonRow);
-    layout->addWidget(headBox);
+    // 参数栏直接从参数开始：节点信息卡整体去掉（CC 2026-12-12），
+    // 节点名/状态在节点本身上看（绿/橙/红标），开始/暂停/取消在
+    // 节点悬浮小面板，参数栏不重复放。
 
     // ---- 参数卡：按 schema 分组 ----
     QStringList groups;
