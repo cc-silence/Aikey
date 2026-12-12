@@ -55,7 +55,8 @@ ActionButton *makeButton(QAction **actionOut, const QString &text,
     if (actionOut) {
         *actionOut = action;
     }
-    return new ActionButton(action, QString(), 0, parent);
+    return new ActionButton(action, QString(), 0, parent,
+                            ActionButton::Appearance::Outline);
 }
 
 

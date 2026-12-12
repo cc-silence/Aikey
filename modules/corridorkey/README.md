@@ -13,7 +13,7 @@
   模型，没有单独的幕色参数。
 - 环境：Python 3.10+，`pip install -r requirements.txt`
   （torch==2.8.0 + CUDA 12.8、timm==1.0.26、safetensors、
-  numpy、Pillow、opencv-python）。推理固定正方形拉伸到
+  numpy、Pillow）。推理固定正方形拉伸到
   512/1024/2048 再缩放回原尺寸；2048 画质最好、显存最吃，
   显存不够降到 1024。
 - 权重：放 `models/corridorkey/` 里，不放这里。绿/蓝各约

@@ -52,9 +52,21 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge,
     m_workspace->model()->clearUndoHistory();
     m_stack = new QStackedWidget(this);
     m_stack->addWidget(m_workspace);
+    // 菜单兜底行：Linux 非自定义边框（Xvfb/不支持的桌面）时模板
+    // 把标题栏整个藏掉，菜单放标题栏里就跟着没了（审计实测主
+    // 窗口无菜单栏）。这时菜单改放内容区顶部一行，照样可见可点；
+    // Windows 自定义边框时标题栏在，兜底行保持隐藏。
+    auto *contentWrapper = new QWidget(this);
+    auto *contentLayout = new QVBoxLayout(contentWrapper);
+    contentLayout->setContentsMargins(0, 0, 0, 0);
+    contentLayout->setSpacing(0);
+    m_menuFallbackLayout = new QVBoxLayout();
+    m_menuFallbackLayout->setContentsMargins(8, 4, 8, 0);
+    contentLayout->addLayout(m_menuFallbackLayout);
+    contentLayout->addWidget(m_stack, 1);
     // 模板演示页默认不建（懒加载）、不显示：菜单打开时才建，
     // 关回节点界面时销毁内容（模板规矩，不缓存隐藏窗口树）。
-    setContent(m_stack);
+    setContent(contentWrapper);
 
     connect(m_workspace, &NodeWorkspace::graphEdited, this,
             &MatteBoxMainWindow::markModified);
@@ -105,7 +117,14 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge,
 void MatteBoxMainWindow::buildMenus()
 {
     auto *menus = new TitleMenuBar(titleBar());
-    titleBar()->addCommandWidget(menus);
+    menus->setObjectName(QStringLiteral("matteboxMenuBar"));
+    if (titleBar()->isHidden()) {
+        // 标题栏被藏（Linux 系统边框）：菜单放内容区兜底行。
+        menus->setParent(this);
+        m_menuFallbackLayout->addWidget(menus);
+    } else {
+        titleBar()->addCommandWidget(menus);
+    }
     connect(menus, &TitleMenuBar::commandAdded, titleBar(),
             &TitleBar::commandWidgetAdded);
     const auto menuAction = [this](const char *id, const QString &label,
@@ -407,11 +426,19 @@ void MatteBoxMainWindow::openModelManagerWindow()
     ChildWindowHost::forOwner(this)->open(
         "model-manager", tr("模型管理"),
         [this] { return buildModelManagerBody(m_bridge, this); },
-        QSize(1290, 900), QSize(1000, 480), true);
+        QSize(1290, 960), QSize(1000, 480), true);
 }
 
 void MatteBoxMainWindow::openShortcutSettingsWindow()
 {
+    // 防叠开：已经开着就把那一个提到前面，不再建第二个。
+    if (auto *existing = ChildWindowHost::forOwner(this)->find(
+            QStringLiteral("shortcuts"));
+        existing && existing->isVisible()) {
+        existing->raise();
+        existing->activateWindow();
+        return;
+    }
     ChildWindowHost::forOwner(this)->open(
         "shortcuts", tr("快捷键设置"),
         [this] { return MatteboxShortcuts::buildSettingsBody(this); },

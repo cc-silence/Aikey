@@ -147,6 +147,10 @@ private:
     ActionButton *m_fitButton = nullptr;
     ActionButton *m_oneToOneButton = nullptr;
     ActionButton *m_labelsButton = nullptr;
+    ActionButton *m_zoomOutButton = nullptr;
+    ActionButton *m_moreButton = nullptr;  // 窄宽溢出菜单入口
+    QAction *m_labelsAction = nullptr;
+    bool m_viewSegWanted = false;
     bool m_exportLogWanted = false;
     void adjustTopBar();
     QAction *m_fullscreenAction = nullptr;      // 顶栏最左“全屏”

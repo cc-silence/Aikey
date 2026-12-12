@@ -9,6 +9,7 @@
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonParseError>
+#include <QProcessEnvironment>
 
 MatteboxBridgeClient::MatteboxBridgeClient(const QString &appDir,
                                            const QString &pythonExecutable,
@@ -57,6 +58,12 @@ bool MatteboxBridgeClient::start() {
                              .arg(script));
         return false;
     }
+    // 桥协议是 UTF-8：Windows 默认 cp936 时中文请求会崩桥/乱码。
+    // 启动桥时钉 PYTHONUTF8=1（桥和 runner 入口也 reconfigure，
+    // 双保险）；继承系统环境，只覆盖这一项。
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("PYTHONUTF8"), QStringLiteral("1"));
+    m_process->setProcessEnvironment(env);
     m_process->start(m_pythonExecutable, QStringList{script});
     if (!m_process->waitForStarted(5000)) {
         // 不把 QProcess::errorString 的英文原文弹给用户（CC 英文不好）。

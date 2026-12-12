@@ -22,6 +22,28 @@ from process_tools import _remove_quiet
 from task_control import _check_stop, _run_interruptible, _set_partial, run_runner
 
 
+def _ignored_params_warning(params, specs):
+    """桥接受但 runner 暂不生效的参数：非默认值时回 warning 明说，
+    不让用户以为调了生效。specs=[(键, 默认值, 中文名)]。"""
+    ignored = ["%s（%s=%r）" % (label, key, params[key])
+               for key, default, label in specs
+               if params.get(key) is not None and params[key] != default]
+    if not ignored:
+        return ""
+    return ("注意：%s 目前暂不生效（runner 还没接通这个参数），"
+            "这次按默认行为跑的；界面里置灰的就是这个原因。"
+            % "、".join(ignored))
+
+
+def _image_size(path):
+    try:
+        from PIL import Image
+        with Image.open(path) as img:
+            return img.size
+    except Exception:
+        return None
+
+
 def _frame_size(frame_dir, frame_idx=0):
     """读一帧图的尺寸（校验打点/框坐标用）。Pillow 没有就回 None，
     调用方跳过尺寸校验（不猜、不拦错）。"""
@@ -165,7 +187,13 @@ def do_sam2_track(params):
     payload = dict(params)
     payload["model_path"] = path
     payload["config"] = params.get("config", "")
-    result = run_runner("sam2", payload)
+    result = run_runner("sam2", payload, expected_frames=len(_frames),
+                        expected_size=_image_size(_frames[0]))
+    _warn = _ignored_params_warning(params, [
+        ("track_direction", "both", "跟踪方向"),
+        ("non_overlap_masks", True, "多目标不重叠")])
+    if _warn:
+        result["warning"] = (result.get("warning", "") + " " + _warn).strip()
     # 代理模式修掉（B6）：导入时若用了 1/2 或 1/4 代理，帧是半分辨率的，
     # SAM2 出的 mask 也是半分辨率的；直接拿去抠像，全分辨率视频 +
     # 半分辨率 mask 尺寸对不上。桥在这里把 mask 放大回原片尺寸
@@ -364,6 +392,21 @@ def _synth_matte_input_video(frame_dir, video, fps):
             % ffmpeg_err)
 
 
+def _probe_video_frames(video):
+    """ffprobe 数视频帧数（nb_frames 元数据）；数不出来回 None。"""
+    if not video or not os.path.isfile(video):
+        return None
+    try:
+        proc = _run_interruptible(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=nb_frames", "-of", "csv=p=0",
+             video], timeout=60, label="抠像")
+        value = int((proc.stdout or "").strip())
+        return value if value > 0 else None
+    except Exception:
+        return None
+
+
 def do_matanyone2_matte(params):
     model_id = params.get("model", "matanyone2")
     if not isinstance(model_id, str):
@@ -416,7 +459,7 @@ def do_matanyone2_matte(params):
     # 否则 MatAnyone2 轻则报错、重则错位出坏片。代理 mask 已在
     # sam2Track 里放大回原片尺寸，这里再拦一道，别让错配溜过去。
     # 截取段时用拼出来的临时视频比（它的第 0 帧就是截取段第 0 帧）。
-    _check_mask_video_size(video, params.get("mask", ""))
+    _video_size = _check_mask_video_size(video, params.get("mask", ""))
     # B-S2：重跑之前清掉上次的 fg_*/alpha_*——以前旧输出留在
     # out_dir 里，新跑出来的帧数如果比上次少，旧的多余帧会被当成
     # 这次的结果，导出帧数就对不上。
@@ -455,7 +498,35 @@ def do_matanyone2_matte(params):
     payload["video"] = video
     payload["model_path"] = path
     payload["module"] = "matanyone2"
-    return run_runner("matanyone2", payload)
+    # 期望帧数：有帧文件夹按截取段算；没有就 ffprobe 数视频帧数，
+    # 数不出来不猜（None 只查 fg/alpha 彼此一致）。
+    _expected_frames = None
+    if frame_dir and os.path.isdir(frame_dir):
+        _all = _expand_pattern(os.path.join(frame_dir, "frame_%04d.png"))
+        if _all:
+            _last = end_frame if end_frame >= 0 else len(_all) - 1
+            _expected_frames = max(0, min(_last, len(_all) - 1)
+                                   - start_frame + 1) or None
+    if _expected_frames is None:
+        _expected_frames = _probe_video_frames(video)
+    # 期望尺寸：max_size 会降采样时输出本就比输入小，只在不降
+    # 采样时才钉尺寸。
+    _expected_size = None
+    if (isinstance(_video_size, (tuple, list)) and len(_video_size) == 2
+            and all(_video_size)
+            and (max_size == -1 or max(_video_size) <= max_size)):
+        _expected_size = _video_size
+    result = run_runner("matanyone2", payload,
+                        expected_frames=_expected_frames,
+                        expected_size=_expected_size)
+    _warn = _ignored_params_warning(params, [
+        ("memory_frames", 8, "记忆帧数"),
+        ("long_term_memory", True, "长期记忆"),
+        ("anchor_every_n_frames", 48, "锚点间隔"),
+        ("deflicker_radius", 1, "去闪烁半径")])
+    if _warn:
+        result["warning"] = (result.get("warning", "") + " " + _warn).strip()
+    return result
 
 
 def _check_mask_video_size(video, mask):
@@ -520,6 +591,7 @@ def _check_mask_video_size(video, mask):
             "mask 是 %dx%d，视频是 %dx%d，尺寸对不上，不能抠。\n"
             "一般是导入时用了代理模式：重新导入时选“原片”再跟踪，"
             "或者检查第一帧 mask 是不是别的视频的。" % (mw, mh, vw, vh))
+    return (vw, vh) if vw and vh else None
 
 
 def do_vitmatte_refine(params):
@@ -544,7 +616,8 @@ def do_vitmatte_refine(params):
     _set_partial(out_dir=params.get("out_dir", ""))
     payload = dict(params)
     payload["model_path"] = path
-    return run_runner("vitmatte", payload)
+    return run_runner("vitmatte", payload, expected_frames=1,
+                      expected_size=_image_size(params.get("image", "")))
 
 
 def do_corridorkey_matte(params):
@@ -626,6 +699,11 @@ def do_corridorkey_matte(params):
             "（AlphaHint），把粗选跟踪的蒙版口接到粗蒙版口，再点开始。")
     if not out_dir:
         raise BridgeError("PARAM_INVALID", "没给输出目录（out_dir）。")
+    if os.path.exists(out_dir) and not os.path.isdir(out_dir):
+        raise BridgeError(
+            "PARAM_INVALID",
+            "输出目录（out_dir）指向的是一个文件，不是文件夹：%s\n"
+            "换一个文件夹再跑。" % out_dir)
     image_files = _expand_pattern(image_pattern)
     mask_files = _expand_pattern(mask_pattern)
     if not image_files:
@@ -725,4 +803,6 @@ def do_corridorkey_matte(params):
         "mask_files": mask_files,
         "out_dir": out_dir,
     })
-    return run_runner("corridorkey", payload)
+    return run_runner("corridorkey", payload,
+                      expected_frames=len(image_files),
+                      expected_size=_image_size(image_files[0]))

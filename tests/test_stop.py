@@ -251,6 +251,14 @@ class TestStop(unittest.TestCase):
 
 class TestErrorLog(unittest.TestCase):
     def setUp(self):
+        # 预置日志隔离：仓库 logs/ 里可能已有上次运行/真机留下的
+        # 精修/导出日志，setUp 先清掉再起桥，断言 count 不受存量
+        # 污染（以前只在 tearDown 清，预置日志时必挂）。
+        for name in ("精修.log", "导出.log"):
+            try:
+                os.remove(os.path.join(LOG_DIR, name))
+            except OSError:
+                pass
         self.b = Bridge()
 
     def tearDown(self):

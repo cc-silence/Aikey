@@ -34,6 +34,14 @@ import os
 import re
 import sys
 
+# stdio 钉 UTF-8：Windows 默认 cp936 时中文 NDJSON 请求会崩桥/
+# 乱码（桥协议是 UTF-8）。入口处 reconfigure，不靠环境变量。
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
@@ -274,7 +282,21 @@ def main():
     out_dir = payload.get("out_dir", "")
     if not out_dir:
         fail("没给输出目录（out_dir）。")
+    if os.path.exists(out_dir) and not os.path.isdir(out_dir):
+        fail("输出目录（out_dir）指向的是一个文件，不是文件夹：%s\n"
+             "换一个文件夹再跑。" % out_dir)
     image_files, mask_files = _frame_files(payload)
+    # 输出=源目录且输入名正好 fg_/alpha_ 时，写出会覆盖输入帧：
+    # 加载模型之前就中文拒绝，绝不边读边毁输入。
+    _inputs = {os.path.normcase(os.path.realpath(f))
+               for f in image_files + mask_files}
+    for _i in range(len(image_files)):
+        for _name in ("fg_%04d.png" % _i, "alpha_%04d.png" % _i):
+            _dest = os.path.join(out_dir, _name)
+            if os.path.normcase(os.path.realpath(_dest)) in _inputs:
+                fail("输出会覆盖输入帧：%s\n输出目录和素材/粗蒙版在"
+                     "同一个文件夹、文件名又撞上（fg_/alpha_），"
+                     "换一个输出目录再跑。" % _dest)
     # 先逐帧验尺寸再加载模型：尺寸错配别等模型加载完才报。
     # 只读文件头尺寸，不整帧解码（长序列别白读一遍）。
     try:
@@ -305,9 +327,10 @@ def main():
         fail("CorridorKey 依赖没装好：%s\n"
              "装法：pip install -r modules/corridorkey/requirements.txt"
              "（torch 2.8 + CUDA 12.8、timm==1.0.26、safetensors、"
-             "numpy、Pillow、opencv-python）。装进 MatteBox 用的"
+             "numpy、Pillow）。装进 MatteBox 用的"
              "那个 Python 环境里再试。" % e)
-    from corridorkey_post import clean_matte, despill, linear_to_srgb
+    from corridorkey_post import (clean_matte_with_warning, despill,
+                                 linear_to_srgb)
 
     model, device = _load_model(model_path, params["image_size"])
     os.makedirs(out_dir, exist_ok=True)
@@ -317,6 +340,7 @@ def main():
     total = len(image_files)
     fg_files = []
     alpha_files = []
+    warnings = []
     print("PROGRESS 0 %d corridorkey" % total, file=sys.stderr, flush=True)
     for i, (img_path, mask_path) in enumerate(
             zip(image_files, mask_files)):
@@ -358,7 +382,10 @@ def main():
                      params["screen_channel"])
         alpha = np.clip(alpha, 0.0, 1.0)
         if params["auto_despeckle"]:
-            alpha = clean_matte(alpha, params["despeckle_size"])
+            alpha, _warn = clean_matte_with_warning(
+                alpha, params["despeckle_size"])
+            if _warn and _warn not in warnings:
+                warnings.append("第 %d 帧：%s" % (i, _warn))
         fg_path = os.path.join(out_dir, "fg_%04d.png" % i)
         alpha_path = os.path.join(out_dir, "alpha_%04d.png" % i)
         Image.fromarray(
@@ -371,8 +398,11 @@ def main():
         alpha_files.append(alpha_path)
         print("PROGRESS %d %d corridorkey" % (i + 1, total),
               file=sys.stderr, flush=True)
-    print(json.dumps({"ok": True, "fg": fg_files, "alpha": alpha_files},
-                     ensure_ascii=False))
+    result = {"ok": True, "fg": fg_files, "alpha": alpha_files}
+    if warnings:
+        # 去小岛整幅清掉等警告必须回传界面可见，不能只留在日志里。
+        result["warning"] = " ".join(warnings)
+    print(json.dumps(result, ensure_ascii=False))
 
 
 if __name__ == "__main__":

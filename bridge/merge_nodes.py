@@ -19,7 +19,8 @@ import numpy as np
 from color_nodes import _merged_params, _read_frame, _write_frame
 from common import (
     BridgeError, _as_bool, _as_float, _as_int,
-    _check_frame_numbers_match, _check_str, _expand_pattern)
+    _check_frame_numbers_match, _check_str, _expand_pattern,
+    unknown_node_params_warning)
 from node_outputs import build_outputs, prepare_frame_out_dir, require_out_dir
 from task_control import _check_stop, _set_partial, emit_progress
 
@@ -246,9 +247,23 @@ def _merge_frames(params, bg_files, fg_files, mask_files, out_dir,
                 weight = 1.0 - weight
             weight = np.clip(weight, 0.0, 1.0)[..., None]
             base_alpha = np.ones_like(out_alpha) if bg_alpha is None \
-                else bg_alpha
-            out_rgb = bg_rgb + (out_rgb - bg_rgb) * weight
-            out_alpha = base_alpha + (out_alpha - base_alpha) * weight[..., 0]
+                else np.clip(bg_alpha, 0.0, 1.0)
+            # 预乘口径混合：透明区的直通色是垃圾值，不能按直通色
+            # 混进来（bg 透明蓝 + fg 不透明红 + 蒙版 0.5 应得
+            # (255,0,0,128)，直通混会得紫色半透明）。
+            w = weight[..., 0]
+            blended_a = base_alpha + (out_alpha - base_alpha) * w
+            blended_pre = (bg_rgb * base_alpha[..., None]
+                           + (out_rgb * out_alpha[..., None]
+                              - bg_rgb * base_alpha[..., None]) * weight)
+            safe = np.maximum(blended_a, 1e-6)[..., None]
+            merged_rgb = out_rgb
+            out_rgb = np.where(blended_a[..., None] > 1e-6,
+                               blended_pre / safe, 0.0)
+            # 端点精确：蒙版 0 = 纯背景、1 = 纯合成结果。
+            out_rgb = np.where(weight <= 0.0, bg_rgb, out_rgb)
+            out_rgb = np.where(weight >= 1.0, merged_rgb, out_rgb)
+            out_alpha = blended_a
         dest = os.path.join(out_dir, "frame_%04d.png" % index)
         clipped_total += _write_frame(dest, out_rgb, out_alpha)
         written.append(dest)
@@ -265,9 +280,15 @@ def _merge_frames(params, bg_files, fg_files, mask_files, out_dir,
             clipped_total / max(len(written), 1), 6),
         "outputs": build_outputs(node_id, out_dir, {"image": written}),
     }
+    _warns = []
     if result["clipped_ratio"] > 0:
         # plus 相加最容易溢出：限幅了必须明说，不能静默截断。
-        result["warning"] = (
+        _warns.append(
             "合成结果有像素超过 1 被限幅（plus 相加溢出最常见），"
             "8 位 PNG 存不下超出的部分；降低 gain 或换合成方式。")
+    _unknown = unknown_node_params_warning(params)
+    if _unknown:
+        _warns.append(_unknown)
+    if _warns:
+        result["warning"] = " ".join(_warns)
     return result

@@ -25,6 +25,14 @@ import json
 import queue
 import os
 import sys
+
+# stdio 钉 UTF-8：Windows 默认 cp936 时中文 NDJSON 请求会崩桥/
+# 乱码（桥协议是 UTF-8）。入口处 reconfigure，不靠环境变量。
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 import threading
 
 from common import (
@@ -135,7 +143,9 @@ def do_get_model_status(params):
     out = []
     for model in MODELS:
         path = model_path(model)
-        installed = os.path.isfile(path)
+        # 已装判定复用 check_installed 大小/SHA/文件头口径：
+        # 只看文件存在时，截断/稀疏假文件也报已装。
+        installed, _installed_why = _manager().check_installed(model)
         out.append({
             "id": model["id"], "module": model["module"], "name": model["name"],
             "family": model.get("family", model["module"]),
@@ -151,7 +161,9 @@ def do_get_model_status(params):
             "recommended": model.get("recommended", False),
             "supported": model_supported(model),
             "installed": installed,
-            "installed_bytes": os.path.getsize(path) if installed else 0,
+            "installed_note": _installed_why,
+            "installed_bytes": (os.path.getsize(path)
+                                if os.path.isfile(path) else 0),
             "module_installed": module_installed(model["module"]),
         })
     return {"models": out, "models_dir": MODELS_DIR}

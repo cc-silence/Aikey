@@ -13,6 +13,14 @@ import json
 import os
 import sys
 
+# stdio 钉 UTF-8：Windows 默认 cp936 时中文 NDJSON 请求会崩桥/
+# 乱码（桥协议是 UTF-8）。入口处 reconfigure，不靠环境变量。
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 
 def main():
     try:

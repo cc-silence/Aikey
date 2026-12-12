@@ -18,6 +18,14 @@ import json
 import os
 import sys
 
+# stdio 钉 UTF-8：Windows 默认 cp936 时中文 NDJSON 请求会崩桥/
+# 乱码（桥协议是 UTF-8）。入口处 reconfigure，不靠环境变量。
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "..", "bridge"))
 
@@ -254,8 +262,8 @@ def _feather_alpha(alpha, radius):
     try:
         import cv2
         k = np.ones((radius * 2 + 1, radius * 2 + 1), np.uint8)
-        outer = cv2.dilate(binary, k)
-        inner = cv2.erode(binary, k)
+        outer = cv2.dilate(binary, k, borderType=cv2.BORDER_REPLICATE)
+        inner = cv2.erode(binary, k, borderType=cv2.BORDER_REPLICATE)
         band = (outer - inner) > 0
     except ImportError:
         from PIL import Image
@@ -276,7 +284,9 @@ def _morph_alpha(alpha, amount):
     try:
         import cv2
         kernel = np.ones((k, k), np.uint8)
-        out = cv2.dilate(u8, kernel) if amount > 0 else cv2.erode(u8, kernel)
+        out = (cv2.dilate(u8, kernel, borderType=cv2.BORDER_REPLICATE)
+               if amount > 0 else
+               cv2.erode(u8, kernel, borderType=cv2.BORDER_REPLICATE))
         return out.astype(np.float32) / 255.0
     except ImportError:
         pass

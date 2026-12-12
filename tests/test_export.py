@@ -177,10 +177,8 @@ class TestExport(unittest.TestCase):
                                    compression="NOT_A_CODEC")
 
     def test_prores_command_shape(self):
-        # export_prores4444 真跑 ffmpeg，这里只验证它拼的命令：
-        # 用一个不存在的 ffmpeg 骗它报错，看报错里带的命令参数。
-        # 更直接的办法：临时把 PATH 里的 ffmpeg 换成假脚本。
-        # 前置检查要求序列文件真实存在，所以先造两个假 PNG。
+        # 假 ffmpeg exit 0 不写文件：命令形状对了也不能算成功，
+        # 产物校验必须中文报错（以前钉的是假成功行为）。
         with tempfile.TemporaryDirectory() as d:
             import PIL.Image
             for name in ("fg_%04d.png", "alpha_%04d.png"):
@@ -196,21 +194,24 @@ class TestExport(unittest.TestCase):
             calls = {}
 
             def fake_run(cmd, **kw):
+                if cmd[0] == "ffprobe":
+                    return real_run(cmd, **kw)
                 calls["cmd"] = cmd
-                return real_run([fake] + cmd[1:], capture_output=True, text=True,
+                return real_run([fake] + cmd[1:], capture_output=True,
+                                text=True,
                                 env={**os.environ, "PATH": env_path})
 
             exporters.subprocess.run = fake_run
             try:
-                out = export_prores4444(
-                    os.path.join(d, "fg_%04d.png"),
-                    os.path.join(d, "alpha_%04d.png"),
-                    os.path.join(d, "out.mov"), fps=25)
+                with self.assertRaises(RuntimeError) as ctx:
+                    export_prores4444(
+                        os.path.join(d, "fg_%04d.png"),
+                        os.path.join(d, "alpha_%04d.png"),
+                        os.path.join(d, "out.mov"), fps=25)
             finally:
                 exporters.subprocess.run = real_run
-            self.assertEqual(out, os.path.join(d, "out.mov"))
-            cmd = calls["cmd"]
-            joined = " ".join(cmd)
+            self.assertIn("产物不对", str(ctx.exception))
+            joined = " ".join(calls["cmd"])
             self.assertIn("prores_ks", joined)
             self.assertIn("4444", joined)
             self.assertIn("alphamerge", joined)

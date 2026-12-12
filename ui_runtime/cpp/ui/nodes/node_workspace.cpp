@@ -101,11 +101,13 @@ NodeWorkspace::NodeWorkspace(MatteboxBridgeClient *bridge, QWidget *parent)
     layout->addWidget(m_paramSplitter, 1);
 
     // 视频面板小悬浮操作栏：节点面板藏起来时，左上角这颗按钮再打开。
-    auto *showAction = new QAction(QStringLiteral("节点面板"), this);
+    auto *showAction = new QAction(QStringLiteral("显示节点面板"), this);
     showAction->setToolTip(
         QStringLiteral("显示节点面板（F5）。节点面板右上角悬浮栏"
                        "的隐藏按钮可以再藏起来。"));
-    m_showPanelButton = new ActionButton(showAction, QString(), 0, this);
+    m_showPanelButton = new ActionButton(showAction, QStringLiteral("chevron"),
+                                         0, this,
+                                         ActionButton::Appearance::Outline);
     m_showPanelButton->setVisible(false);
     connect(m_showPanelButton, &ActionButton::clicked, this, [this] {
         if (m_fullscreen)
@@ -451,7 +453,7 @@ void NodeWorkspace::setFullscreen(bool fullscreen)
     positionFloatingBar();
     showStatus(fullscreen
                    ? QStringLiteral("全屏查看：参数面板和节点面板已隐藏，"
-                                    "按 F4 或点左上角按钮回来。")
+                                    "按 F4 或点左上角「显示节点面板」回来。")
                    : QStringLiteral("已退出全屏。"));
 }
 

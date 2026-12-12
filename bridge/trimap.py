@@ -56,22 +56,25 @@ def _morph(mask, kernel, erode):
         # 核 1 = 不腐蚀/不膨胀；也不能传给 Pillow Min/MaxFilter(1)
         # （会浮点异常崩进程，见 _pillow_morph_filter）。
         return mask
+    # 统一奇数核口径：偶数核 cv2 锚点偏一格、Pillow 补成奇数，
+    # 两路径差 1px。两边都用 kernel（偶数时 +1）的奇数核，
+    # 边界都按边缘复制（cv2 BORDER_REPLICATE 与 Pillow 一致）。
+    odd = kernel if kernel % 2 == 1 else kernel + 1
     try:
         import cv2
-        k = np.ones((kernel, kernel), np.uint8)
+        k = np.ones((odd, odd), np.uint8)
         op = cv2.erode if erode else cv2.dilate
-        return op(mask, k)
+        return op(mask, k, borderType=cv2.BORDER_REPLICATE)
     except ImportError:
         pass
     try:
         from PIL import Image
         img = Image.fromarray(mask)
-        size = kernel if kernel % 2 == 1 else kernel + 1
-        return np.asarray(_pillow_morph_filter(img, size, erode))
+        return np.asarray(_pillow_morph_filter(img, odd, erode))
     except ImportError:
         pass
     # 最后兜底：numpy 逐像素（1080p/4K 上非常慢，只保证不断）。
-    k = kernel if kernel % 2 == 1 else kernel + 1
+    k = odd
     pad = k // 2
     padded = np.pad(mask, pad, mode="edge")
     out = np.empty_like(mask)

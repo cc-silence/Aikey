@@ -63,13 +63,23 @@ void MatteBoxToolBar::relayout() {
     };
     if (m_maxHeight > 0
         && heightFor(1, buttonDp, spacingDp) > m_maxHeight) {
-        columns = 2;
-        spacingDp = 6;
+        // 先单列逐档缩小（48→28、间距收紧）：单列只占 60dp 宽，
+        // 不压画面；实在放不下才折两列。以前一不够高就两列
+        // 48dp，118dp 宽把小窗画面盖掉一大块。
         while (buttonDp > 28
-               && heightFor(columns, buttonDp, spacingDp) > m_maxHeight) {
+               && heightFor(1, buttonDp, spacingDp) > m_maxHeight) {
             buttonDp -= 4;
-            if (buttonDp <= 36) {
-                spacingDp = 4;
+            spacingDp = buttonDp <= 36 ? 4 : 6;
+        }
+        if (heightFor(1, buttonDp, spacingDp) > m_maxHeight) {
+            columns = 2;
+            // 两列按钮封顶 36dp、间距 4、内边距 6：总宽约 88dp，
+            // 精修 10 工具两列不再过宽压画面。
+            buttonDp = qMin(buttonDp, 36);
+            spacingDp = 4;
+            while (buttonDp > 28
+                   && heightFor(columns, buttonDp, spacingDp) > m_maxHeight) {
+                buttonDp -= 4;
             }
         }
         // 两列最小按钮还放不下（工具很多/画布极矮）：继续加列，
@@ -82,7 +92,7 @@ void MatteBoxToolBar::relayout() {
     const int rows = (count + columns - 1) / columns;
     const int widthDp = columns == 1
         ? kBarWidthDp
-        : columns * buttonDp + (columns - 1) * spacingDp + kPaddingDp * 2;
+        : columns * buttonDp + (columns - 1) * spacingDp + 12;
     setFixedSize(Theme::dp(widthDp), heightFor(columns, buttonDp, spacingDp));
     m_layout->setContentsMargins(0, Theme::dp(kPaddingDp), 0,
                                   Theme::dp(kPaddingDp));

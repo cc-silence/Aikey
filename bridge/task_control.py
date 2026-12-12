@@ -125,7 +125,8 @@ def _run_interruptible(cmd, timeout=3600, label="任务"):
     以前 subprocess.run 一跑就是几十分钟，停按钮按了也没用。
     返回 CompletedProcess；被停时抛 TASK_STOPPED。"""
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True)
+                            stderr=subprocess.PIPE, text=True,
+                            encoding="utf-8", errors="replace")
     _register_proc(proc)
     if _task_paused():
         # 暂停抢在子进程起来之前点了：新起的子进程也要冻住，
@@ -256,7 +257,10 @@ except (ValueError, OSError, AttributeError):
 atexit.register(_kill_current_runner)
 
 
-def run_runner(module, payload):
+def run_runner(module, payload, expected_frames=None, expected_size=None):
+    # expected_frames/expected_size：调用方按输入算出的期望帧数与
+    # 尺寸 (宽, 高)。runner 少交帧、交错尺寸以前都放行（只查
+    # fg/alpha 彼此帧数与同路尺寸一致），下游才错位。
     """调 modules/<module>/runner.py 子进程，传 JSON，收 JSON。
     runner 说 ok:true 也要验：fg/alpha/mask 列表是空的就等于没跑成，
     不能当成功回给界面。
@@ -299,7 +303,8 @@ def run_runner(module, payload):
     proc = subprocess.Popen(
         [sys.executable, runner],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, text=True)
+        stderr=subprocess.PIPE, text=True,
+        encoding="utf-8", errors="replace")
     _register_proc(proc)
     if _task_paused():
         _suspend_child(proc.pid)  # 同 _run_interruptible：暂停后起的也冻
@@ -447,6 +452,7 @@ def run_runner(module, payload):
               "corridorkey": ("fg", "alpha"),
               "rvm": ("fg", "alpha"), "vitmatte": ("alpha",)}.get(module, ())
     route_files = {}
+    route_sizes = {}
     for route in routes:
         files = result.get(route)
         if isinstance(files, str):
@@ -463,7 +469,10 @@ def run_runner(module, payload):
         # 记多次凑帧数，以前都当成功，下游才炸/全程错位
         # （第2轮假 runner 实测）。逐个真解码验 + 查重复 +
         # 同一路尺寸一致。
-        if len(set(files)) != len(files):
+        # 路径规范化去重：同一文件用 ./x.png 与 x.png、符号链接
+        # 等不同字符串重复凑帧数，以前 set(files) 查不出来。
+        _canon = [os.path.normcase(os.path.realpath(f)) for f in files]
+        if len(set(_canon)) != len(files):
             raise BridgeError(
                 "RUNNER_EMPTY_RESULT",
                 "模块 %s 交出的 %s 里有重复文件（同一帧记了多次），"
@@ -494,6 +503,7 @@ def run_runner(module, payload):
                         % (module, route, path, cur[0], cur[1],
                            size[0], size[1]))
         route_files[route] = files
+        route_sizes[route] = size
     if "fg" in route_files and "alpha" in route_files and \
             len(route_files["fg"]) != len(route_files["alpha"]):
         raise BridgeError(
@@ -501,6 +511,32 @@ def run_runner(module, payload):
             "模块 %s 交出的前景 %d 帧、alpha %d 帧，帧数对不上，"
             "不算成功。" % (module, len(route_files["fg"]),
                            len(route_files["alpha"])))
+    if route_sizes.get("fg") is not None and \
+            route_sizes.get("alpha") is not None and \
+            route_sizes["fg"] != route_sizes["alpha"]:
+        raise BridgeError(
+            "RUNNER_EMPTY_RESULT",
+            "模块 %s 交出的前景是 %dx%d、alpha 是 %dx%d，尺寸对不上，"
+            "逐帧配对会错位，不算成功。请看桥日志。"
+            % (module, route_sizes["fg"][0], route_sizes["fg"][1],
+               route_sizes["alpha"][0], route_sizes["alpha"][1]))
+    for route, files in route_files.items():
+        if expected_frames is not None and len(files) != expected_frames:
+            raise BridgeError(
+                "RUNNER_EMPTY_RESULT",
+                "模块 %s 交出的 %s 是 %d 帧，输入应有 %d 帧（少帧/"
+                "多帧都算没跑对），不算成功。请看桥日志。"
+                % (module, route, len(files), expected_frames))
+        if expected_size is not None \
+                and route_sizes.get(route) is not None \
+                and tuple(route_sizes[route]) != tuple(expected_size):
+            raise BridgeError(
+                "RUNNER_EMPTY_RESULT",
+                "模块 %s 交出的 %s 是 %dx%d，输入帧/关键帧是 %dx%d，"
+                "尺寸对不上，不算成功。请看桥日志。"
+                % (module, route, route_sizes[route][0],
+                   route_sizes[route][1], expected_size[0],
+                   expected_size[1]))
     return result
 
 

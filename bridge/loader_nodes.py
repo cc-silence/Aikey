@@ -37,7 +37,7 @@ import numpy as np
 import color_math
 from common import (
     BridgeError, _as_bool, _as_float, _as_int, _check_str,
-    _merged_node_params)
+    _merged_node_params, unknown_node_params_warning)
 from node_outputs import build_outputs, prepare_frame_out_dir, require_out_dir
 from task_control import _check_stop, _set_partial, emit_progress
 
@@ -504,6 +504,14 @@ def apply_loader(params, source_files, out_dir, node_id=""):
                      written=len(written), total=len(resolved))
         emit_progress("导入素材", index + 1, len(resolved), node_id)
     warnings = []
+    if lp["trim_out"] >= len(source_files):
+        warnings.append(
+            "Trim 结束帧 %d 超过源序列总帧数，已按最后一帧"
+            "（第 %d 帧）处理。" % (lp["trim_out"],
+                                    len(source_files) - 1))
+    _unknown = unknown_node_params_warning(_merged(params))
+    if _unknown:
+        warnings.append(_unknown)
     if lp["loop"] and lp["global_in"] < 0:
         warnings.append("Loop 开了但没给 Global 范围：没有目标长度，"
                         "这次没有循环。给 Global 起始/结束帧才会填满。")

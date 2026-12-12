@@ -93,8 +93,17 @@ def module_dir(module):
 
 
 def module_installed(module):
-    """模块装没装：modules/<module>/runner.py 在不在。"""
-    return os.path.isfile(os.path.join(module_dir(module), "runner.py"))
+    """模块装没装：runner.py 在、非空、且能解析（空文件/坏语法
+    以前也报已装，进 runner 才炸）。"""
+    path = os.path.join(module_dir(module), "runner.py")
+    try:
+        if os.path.getsize(path) == 0:
+            return False
+        with open(path, "r", encoding="utf-8") as handle:
+            compile(handle.read(), path, "exec")
+    except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+        return False
+    return True
 
 
 def model_path(model):
@@ -130,30 +139,18 @@ def require_model(model_id):
             "打开模型管理，下载 %s（%s）再试；也可以只拷这个文件过来。" % (
                 model["name"], model["module"], model["file"],
                 model["name"], model["remark"]))
-    # R14-6：文件在不等于文件对——手动拷错了（下了个 404 网页、
-    # 下到一半的空文件），以前要等进了 runner 加载权重才炸，
-    # 报的是 torch 的英文错。先闻一下文件头：权重是 ZIP（PK 开头）
-    # 或 pickle（\x80 开头）或 safetensors（数字长度 + JSON），
-    # 网页一定是 < 开头，空文件什么都没有。
-    try:
-        with open(path, "rb") as f:
-            head = f.read(64)
-    except OSError:
-        head = None
-    if head is not None:
-        if len(head) == 0:
-            raise BridgeError(
-                "MODEL_CORRUPT",
-                "模型文件是空的：%s\n删掉它，在模型管理里重新下载。" % path)
-        stripped = head.lstrip()
-        if stripped[:1] == b"<" or b"<html" in head.lower() \
-                or b"<!doctype" in head.lower():
-            raise BridgeError(
-                "MODEL_CORRUPT",
-                "模型文件 %s 看起来是个网页，不是权重（可能是下载时"
-                "链接错了，下回来个 404 页面）。\n删掉它，在模型管理"
-                "里重新下载；手动拷的话，去核对一下文件头是不是 PK "
-                "或 \x80 开头。" % path)
+    # 文件在不等于文件对：复用 download_manager.check_installed
+    # 的大小/SHA/文件头口径（截断/稀疏假文件/随机字节/文本权重
+    # 在这里中文拒绝，不进 runner 炸 torch 英文错）。
+    from download_manager import check_installed
+    _ok, _why = check_installed(model, path)
+    if not _ok:
+        raise BridgeError(
+            "MODEL_CORRUPT",
+            "模型 %s 的文件不对：%s\n%s\n删掉它，在模型管理里"
+            "重新下载 %s（%s）再试。"
+            % (model["name"], _why, path, model["name"],
+               model["remark"]))
     return model, path
 
 
@@ -199,9 +196,10 @@ def _as_int(params, key, default, minimum, maximum, label):
 
 def _as_float(params, key, default, minimum, maximum, label):
     raw = params.get(key, default)
-    if isinstance(raw, bool):
+    if isinstance(raw, bool) or isinstance(raw, str):
+        # 与 _as_int 一致：数字字符串（"0.5"）也不认，类型错当场报。
         raise BridgeError("PARAM_INVALID",
-                          "参数 %s 不是数字：收到的是布尔值 %s，请改成 %s 到 %s 之间的数字。"
+                          "参数 %s 不是数字：收到的是 %s，请改成 %s 到 %s 之间的数字。"
                           % (label, _short(raw), minimum, maximum))
     try:
         value = float(raw)
@@ -411,6 +409,59 @@ def _check_frame_numbers_match(pairs):
                    label_b, nums_b[0], nums_b[-1]))
 
 
+# node_params 已知键（桥各方法真读的键 + 调色动态键前缀）。
+# 打错参数名以前静默忽略，用户以为调了其实没生效；现在未知键
+# 记进 _unknown_node_param_keys，调用方回 warning 明说。
+KNOWN_NODE_PARAM_KEYS = {
+    "add_curve", "alpha_pattern", "auto_despeckle",
+    "background_pattern", "blur_radius", "box", "color_type",
+    "config", "config_path", "conversion", "core_erode",
+    "custom_primaries", "depth", "despill", "despill_strength",
+    "dilate", "dwa_quality", "effect_mask_pattern", "end_frame",
+    "erode", "export_alpha", "export_fg", "exr_bit_depth",
+    "exr_compression", "feather", "fg_pattern", "fill_hole",
+    "foreground_pattern", "format", "fps", "frame_dir",
+    "frame_idx", "frames", "gain", "global_in", "global_out",
+    "histogram_mode", "hold_first", "hold_last", "image",
+    "image_pattern", "image_size", "in_frame", "input_dir",
+    "input_files", "input_is_linear", "input_name",
+    "input_pattern", "invert_alpha", "invert_effect_mask",
+    "labels", "level_black", "level_gamma", "level_out_high",
+    "level_out_low", "level_white", "look", "loop", "make_alpha_solid",
+    "mask", "mask_pattern", "max_size", "memory_frames",
+    "missing_frames", "model", "model_id", "node_id",
+    "non_overlap_masks", "obj_id", "offset_x", "offset_y",
+    "operator", "out", "out_dir", "out_frame", "outer_dilate",
+    "output_curve", "output_space", "path", "pixel_aspect",
+    "points", "post_multiply", "pre_divide", "prefix",
+    "preview_mp4", "proxy", "range_highlight_start",
+    "range_shadow_end", "reference_pattern", "refined_dir",
+    "remove_curve", "reverse", "sequence_files", "shrink_expand",
+    "source_curve", "source_gamma", "source_space", "start_frame",
+    "temporal_smooth", "temporal_smooth_strength", "threshold",
+    "track_direction", "trim_in", "trim_out", "video",
+    "video_height", "video_width", "warmup", "white_adaptation",
+    "window", "long_term_memory", "anchor_every_n_frames",
+    "deflicker_radius", "sequence_files",
+}
+KNOWN_NODE_PARAM_KEYS |= {
+    "%s_%s" % (range_name, key)
+    for range_name in ("master", "shadows", "midtones", "highlights")
+    for key in ("tint_r", "tint_g", "tint_b", "hue", "saturation",
+                "contrast", "gain", "lift", "gamma", "brightness")}
+KNOWN_NODE_PARAM_KEYS |= {
+    "suppress_%s" % color for color in
+    ("red", "yellow", "green", "cyan", "blue", "magenta")}
+
+
+def unknown_node_params_warning(merged):
+    unknown = merged.get("_unknown_node_param_keys") or []
+    if not unknown:
+        return ""
+    return ("注意：参数 %s 不认识（可能是名字打错了），这次没有"
+            "生效；检查参数名再跑。" % "、".join(unknown))
+
+
 def _merged_node_params(params):
     """节点参数平铺或放 node_params 里（工程文件透传），统一合并。
     node_params 不是对象（比如传了字符串）必须报错——以前静默忽略，
@@ -424,6 +475,11 @@ def _merged_node_params(params):
                 "node_params 必须是参数对象，收到的是：%s。"
                 "检查工程文件/调用方传参。" % _short(nested))
         merged.update(nested)
+        unknown = sorted(
+            k for k in nested
+            if k not in KNOWN_NODE_PARAM_KEYS)
+        if unknown:
+            merged["_unknown_node_param_keys"] = unknown
     for key, value in params.items():
         if key != "node_params":
             merged[key] = value

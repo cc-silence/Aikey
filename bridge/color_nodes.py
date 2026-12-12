@@ -23,7 +23,7 @@ import color_math
 from common import (
     BridgeError, _as_bool, _check_frame_numbers_match,
     _check_sequence_contiguous, _check_str, _expand_pattern,
-    _merged_node_params)
+    _merged_node_params, unknown_node_params_warning)
 from node_outputs import build_outputs, prepare_frame_out_dir, require_out_dir
 from task_control import _check_stop, _set_partial, emit_progress
 
@@ -266,7 +266,21 @@ def _run_sequence_frames(params, label, transform, extra_result, files,
             else:
                 weight = (mask_rgb
                           @ np.array([0.2126, 0.7152, 0.0722]))[..., None]
-            out = rgb + (out - rgb) * np.clip(weight, 0.0, 1.0)
+            # 预乘口径混合（同合成节点）：透明区直通色是垃圾值，
+            # 直通混合会把垃圾色混进半透明结果。alpha 两边相同，
+            # 混合后 alpha 不变；alpha=0 处结果色归零不留垃圾色。
+            wgt = np.clip(weight, 0.0, 1.0)
+            if alpha is not None:
+                a = np.clip(alpha, 0.0, 1.0)[..., None]
+                blended_pre = rgb * a + (out * a - rgb * a) * wgt
+                safe = np.maximum(a, 1e-6)
+                out = np.where(a > 1e-6, blended_pre / safe, 0.0)
+                # 蒙版 0 = 完全保留原图、1 = 完全效果图，端点精确
+                # （预乘往返会把 alpha=0 处的原色清掉，蒙版全黑时
+                # 不该动原图一像素）。
+                out = np.where(wgt <= 0.0, rgb, out)
+            else:
+                out = rgb + (out - rgb) * wgt
         dest = os.path.join(out_dir, "frame_%04d.png" % index)
         clipped_total += _write_frame(dest, out, alpha)
         written.append(dest)
@@ -281,9 +295,15 @@ def _run_sequence_frames(params, label, transform, extra_result, files,
         "clipped_ratio": round(clipped_total / max(len(written), 1), 6),
         "outputs": build_outputs(node_id, out_dir, {"image": written}),
     }
+    _warns = []
     if result["clipped_ratio"] > 0:
-        result["warning"] = ("有像素超出 0..1 被限幅（8 位 PNG 存不下"
-                             "线性光的高光）；要保浮点请走 EXR 导出。")
+        _warns.append("有像素超出 0..1 被限幅（8 位 PNG 存不下"
+                      "线性光的高光）；要保浮点请走 EXR 导出。")
+    _unknown = unknown_node_params_warning(params)
+    if _warns or _unknown:
+        if _unknown:
+            _warns.append(_unknown)
+        result["warning"] = " ".join(_warns)
     if extra_result:
         result.update(extra_result)
     return result

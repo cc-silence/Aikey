@@ -26,7 +26,9 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QKeyEvent>
+#include <QAbstractButton>
 #include <QProcess>
+#include <QSplitter>
 #include <QScreen>
 #include <QTimer>
 #include <cstdio>
@@ -35,8 +37,10 @@ using namespace mattebox::nodes;
 
 namespace {
 int failures = 0;
+int checks = 0;
 void check(const QString &name, bool ok)
 {
+    ++checks;
     std::printf("CHECK %s %s\n", ok ? "PASS" : "FAIL", qPrintable(name));
     std::fflush(stdout);
     if (!ok)
@@ -156,6 +160,47 @@ int main(int argc, char *argv[])
     workspace->setProjectBaseDir(workDir);
     auto *timeline = window.findChild<PageShared::TimelineBar *>();
     check("timeline-exist", timeline != nullptr);
+    // 菜单栏在主窗口内可见（标题栏里的 TitleMenuBar，不是原生
+    // menuBar；Xvfb 无窗口管理器时也应画在窗口内）。
+    {
+        auto *menuBar = window.findChild<QWidget *>(
+            QStringLiteral("matteboxMenuBar"));
+        check("menu-bar-visible-in-window",
+              menuBar && menuBar->isVisible()
+                  && menuBar->width() > 100 && menuBar->height() > 10
+                  && window.rect().contains(
+                         menuBar->mapTo(&window, QPoint(0, 0))));
+    }
+    // 极端小窗 1100x700 + 参数面板最宽：适应/1:1/导出日志/更多
+    // 溢出入口必须可见且在窗口内（以前关键按钮被逐级藏掉）。
+    {
+        window.resize(1100, 700);
+        if (auto *splitter = workspace->findChild<QSplitter *>()) {
+            splitter->setSizes({400, 560});
+        }
+        pump(400);
+        QHash<QString, bool> seen;
+        for (QAbstractButton *button :
+             window.findChildren<QAbstractButton *>()) {
+            const QString text = button->text();
+            if (!button->isVisible() || text.isEmpty())
+                continue;
+            const QPoint topLeft = button->mapTo(&window, QPoint(0, 0));
+            const bool inside = topLeft.x() >= 0 && topLeft.y() >= 0
+                && topLeft.x() + button->width() <= window.width() + 2;
+            if (inside)
+                seen.insert(text, true);
+        }
+        check("small-window-key-buttons-reachable",
+              seen.value(QStringLiteral("适应"))
+                  && seen.value(QStringLiteral("1:1"))
+                  && seen.value(QStringLiteral("导出日志"))
+                  && seen.value(QStringLiteral("更多")));
+        saveGrab(&window,
+                 shotDir + QStringLiteral("/selfcheck-small-window.png"));
+        window.resize(1920, 1080);
+        pump(400);
+    }
 
     QHash<QString, QString> idByType;
     for (const NodeInstance &node : model->nodes())
@@ -486,6 +531,6 @@ int main(int argc, char *argv[])
     bridge.stop();
     pump(500);
     check("bridge-stopped-no-residue", bridgeProcessCount() == 0);
-    std::printf("ROUND3 DONE failures=%d\n", failures);
+    std::printf("ROUND3 DONE checks=%d failures=%d\n", checks, failures);
     return failures ? 1 : 0;
 }

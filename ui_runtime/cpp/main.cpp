@@ -38,6 +38,7 @@
 #include "ui/theme/localized_text.h"
 #include "ui/theme/theme.h"
 #include "ui/theme/theme_appearance.h"
+#include "ui/controls/app_dialog.h"
 #include "ui/controls/scroll_style.h"
 #include "ui/windows/mattebox_main_window.h"
 #include "runtime/mattebox_bridge_client.h"
@@ -151,17 +152,20 @@ int main(int argc, char **argv) {
     const QString bridgeExecutable = resolveBridgeExecutable(appDir);
     auto bridge =
         std::make_unique<MatteboxBridgeClient>(appDir, bridgeExecutable);
+    // 桥启动失败不再弹原生白色 QMessageBox（和深色主题脱节）：
+    // 先记下中文说明，等主题初始化、主窗口显示后用模板
+    // AppDialog 弹，排版和主题一致。
+    QString bridgeWarning;
     if (bridgeExecutable.isEmpty()) {
-        QMessageBox::warning(
-            nullptr, product,
-            QStringLiteral("找不到 Python：程序旁边没有 runtime/common "
-                           "里的 Python，系统里也找不到 Python（python3 / python）。\n"
-                           "界面还能打开，但粗选、抠像、精修这些 AI 功能用不了；"
-                           "导入、导出、模板演示照常用。"));
+        bridgeWarning = QStringLiteral(
+            "找不到 Python：程序旁边没有 runtime/common 里的 Python，"
+            "系统里也找不到 Python（python3 / python）。\n"
+            "界面还能打开，但粗选、抠像、精修这些 AI 功能用不了；"
+            "导入、导出、模板演示照常用。");
     } else if (!bridge->start()) {
-        QMessageBox::warning(nullptr, product,
-                            QStringLiteral("Python 业务桥没有启动，粗选、抠像、精修"
-                                           "这些功能暂时用不了（见桥日志）。"));
+        bridgeWarning = QStringLiteral(
+            "Python 业务桥没有启动，粗选、抠像、精修这些功能暂时"
+            "用不了（见桥日志）。");
     }
 
     ScrollStyle::install();
@@ -182,6 +186,10 @@ int main(int argc, char **argv) {
     window.restoreNavigation();
     window.setStateKey("main");
     window.showSavedState();
+    if (!bridgeWarning.isEmpty()) {
+        AppDialog::message(&window, product + QStringLiteral(" · 桥没起来"),
+                           bridgeWarning);
+    }
     PerformancePolicy::instance()->start();
     if (window.isVisible()) {
         PerformancePolicy::instance()->afterFrame(&window, "startup-settled");

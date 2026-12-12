@@ -340,12 +340,20 @@ def _apply_range(rgb, range_name, params):
     out = rgb.copy()
     out = out + tint * weight
     if hue_deg != 0.0 or sat != 1.0:
-        hsv = _rgb_to_hsv(np.clip(out, 0.0, None))
-        hsv[..., 0] = (hsv[..., 0] + hue_deg / 360.0) % 1.0
-        hsv[..., 1] = np.clip(hsv[..., 1] * sat, 0.0, 1.0)
+        # 饱和度按亮度口径（0.2126/0.7152/0.0722，与 suppress/bw
+        # 一致）：sat=0 得亮度灰（纯红≈54），不是 HSV 明度灰
+        # （纯红会变白 255）。色相旋转仍走 HSV，旋完再按亮度缩放饱和。
+        work = out
+        if hue_deg != 0.0:
+            hsv = _rgb_to_hsv(np.clip(work, 0.0, None))
+            hsv[..., 0] = (hsv[..., 0] + hue_deg / 360.0) % 1.0
+            work = _hsv_to_rgb(hsv)
+        if sat != 1.0:
+            lum_work = (work @ np.array([0.2126, 0.7152, 0.0722]))[..., None]
+            work = lum_work + (work - lum_work) * sat
         # 以 tint 后的 out 为基准混合：以前拿原 rgb 当基准，
         # shadows 等 weight<1 时 tint 被 weight 乘了两次、变淡。
-        out = out + (_hsv_to_rgb(hsv) - out) * weight
+        out = out + (work - out) * weight
     # lift/gain/gamma/contrast/brightness：标准 lift-gamma-gain 顺序，
     # contrast 绕 0.5 中灰，brightness 是整体偏移。
     graded = (out + lift * (1.0 - out)) * gain

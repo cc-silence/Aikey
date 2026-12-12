@@ -168,6 +168,13 @@ def validate_project(project):
                       "工程文件可能损坏，已拒绝打开。"
                       % (node.get("name") or node_id, total_files,
                          MAX_OUTPUT_FILES))
+        # 坐标钳 ±1e6 与 C++ pointFromJson 一致（桥 loadProject
+        # 返回的工程也不能带 1e300 坐标飞到无穷远）。
+        for _axis in ("x", "y"):
+            _v = node.get(_axis)
+            if isinstance(_v, (int, float)) \
+                    and not isinstance(_v, bool):
+                node[_axis] = max(-1e6, min(1e6, float(_v)))
         state = node.get("state", "idle")
         if not isinstance(state, str) or state not in NODE_STATES:
             _fail("节点「%s」的状态不认识：%r。"
@@ -199,6 +206,9 @@ def validate_project(project):
                 and not isinstance(w.get("y"), bool)
                 for w in waypoints):
             _fail("第 %d 条连线的折点（waypoints）格式不对。" % (index + 1))
+        for _w in waypoints:
+            for _axis in ("x", "y"):
+                _w[_axis] = max(-1e6, min(1e6, float(_w[_axis])))
     _validate_connections(connections, node_types)
     frames = graph.get("frames", [])
     if not isinstance(frames, list):
@@ -217,6 +227,15 @@ def validate_project(project):
             if not isinstance(member, str) or member not in node_ids:
                 _fail("框「%s」里有不存在的节点：%r。"
                       % (frame.get("name") or frame.get("id"), member))
+    _settings = graph.get("settings")
+    if isinstance(_settings, dict) \
+            and isinstance(_settings.get("pan"), dict):
+        for _axis in ("x", "y"):
+            _v = _settings["pan"].get(_axis)
+            if isinstance(_v, (int, float)) \
+                    and not isinstance(_v, bool):
+                _settings["pan"][_axis] = max(
+                    -1e6, min(1e6, float(_v)))
     return project
 
 
@@ -289,6 +308,23 @@ def _validate_connections(connections, node_types):
                 path.pop()
 
 
+def _files_decodable(files):
+    """结果文件真解码一遍：坏图（文本改名/截断）以前只查存在，
+    打开工程仍标 done，下游才炸。Pillow 没装时无法验，不拦
+    （桥环境正常带 Pillow；没装时其它节点也跑不了）。"""
+    try:
+        from PIL import Image
+    except ImportError:
+        return True
+    for path in files:
+        try:
+            with Image.open(path) as img:
+                img.load()
+        except Exception:
+            return False
+    return True
+
+
 def _result_warnings(project):
     """打开时查节点结果还在不在：done 节点的 outputs 路径没了就
     标回 dirty 并警告，不让界面拿着空槽当有结果。"""
@@ -332,9 +368,13 @@ def _result_warnings(project):
             # frame_count 是 bool/小数/负数、或同一文件重复记
             # 多次凑帧数，都是坏记录，不能算 done（第2轮实测
             # 以前 frame_count=true/99.5、同一文件记 5 次都放行）。
+            _canon = [os.path.normcase(os.path.realpath(f))
+                      for f in files] if all(
+                          isinstance(f, str) for f in files) else []
             if (not files
                     or not all(os.path.isfile(f) for f in files)
-                    or len(set(files)) != len(files)
+                    or len(set(_canon)) != len(files)
+                    or not _files_decodable(files)
                     or (frame_count is not None and (
                         not isinstance(frame_count, int)
                         or isinstance(frame_count, bool)
@@ -343,8 +383,8 @@ def _result_warnings(project):
         if missing:
             node["state"] = "dirty"
             warnings.append(
-                "节点「%s」的结果文件不完整（%s：有帧缺失或帧数"
-                "对不上），已标为需要重跑。"
+                "节点「%s」的结果文件不完整（%s：有帧缺失、帧数"
+                "对不上或图片读不出来），已标为需要重跑。"
                 % (node.get("name") or node["id"], "、".join(missing)))
     return warnings
 

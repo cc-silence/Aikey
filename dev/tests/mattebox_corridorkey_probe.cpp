@@ -108,6 +108,9 @@ int main(int argc, char *argv[])
                                       {640, 0});
     const QString exporter = model->addNode(QStringLiteral("export"),
                                             {960, 0});
+    std::printf("node ids loader=%s select=%s ck=%s export=%s\n",
+                qPrintable(loader), qPrintable(select), qPrintable(ck),
+                qPrintable(exporter));
     check("nodes-added", !loader.isEmpty() && !select.isEmpty()
                              && !ck.isEmpty() && !exporter.isEmpty());
     check("wire-loader-select",

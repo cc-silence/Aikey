@@ -188,11 +188,19 @@ def do_export(params):
     # 停止标志：导出在工作线程里跑，stopTask 置位后各写出函数逐帧查它。
     stop_event = current_stop_event()
     try:
-        return _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
+        result = _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
                                 bit_depth, compression, export_fg,
                                 export_alpha, stop_event,
                                 in_frame=in_frame, out_frame=out_frame,
                                 preview_mp4=preview_mp4)
+        if out_frame >= 0:
+            _total = len(_expand_pattern(fg_pattern))
+            if _total and out_frame >= _total:
+                _w = ("导出出点第 %d 帧超过序列总帧数，已按最后一帧"
+                      "（第 %d 帧）处理。" % (out_frame, _total - 1))
+                result["warning"] = (
+                    result.get("warning", "") + " " + _w).strip()
+        return result
     except exporters.ExportStopped as e:
         # 半截序列留在原地，但回 TASK_STOPPED，别当完成。
         raise BridgeError(

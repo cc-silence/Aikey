@@ -18,6 +18,7 @@ class MatteboxBridgeClient;
 class QAction;
 class QCloseEvent;
 class QStackedWidget;
+class QVBoxLayout;
 class QTimer;
 
 namespace mattebox::nodes {
@@ -75,6 +76,7 @@ private:
     MatteboxBridgeClient *m_bridge = nullptr;
     mattebox::nodes::NodeWorkspace *m_workspace = nullptr;
     QStackedWidget *m_stack = nullptr; // 0 节点工作区 / 1 模板演示
+    QVBoxLayout *m_menuFallbackLayout = nullptr; // 标题栏被藏时的菜单兜底行
     QAction *m_templateDemoAction = nullptr;
     QAction *m_fullscreenAction = nullptr;
     QAction *m_nodePanelAction = nullptr;

@@ -680,7 +680,7 @@ QWidget *NodeParamPanel::buildParamControl(const NodeInstance &node,
         edit->setPlaceholderText(
             key == QStringLiteral("out_dir")
                 ? QStringLiteral("留空 = 节点自己的输出目录")
-                : QStringLiteral("点下面按钮选，或把文件拖到查看器上"));
+                : QStringLiteral("点下面按钮选文件"));
         PageShared::makeFullWidthRow(card, def.label, edit, tooltip);
         auto *row = new QHBoxLayout();
         row->setSpacing(6);
@@ -688,7 +688,8 @@ QWidget *NodeParamPanel::buildParamControl(const NodeInstance &node,
                            const QString &label, bool directory) {
             auto *action = new QAction(label, card->parentWidget());
             auto *button =
-                new ActionButton(action, QString(), 0, card->parentWidget());
+                new ActionButton(action, QString(), 0, card->parentWidget(),
+                                 ActionButton::Appearance::Outline);
             connect(button, &ActionButton::clicked, this,
                     [this, edit, key, directory] {
                         const QString chosen =
@@ -726,7 +727,7 @@ QWidget *NodeParamPanel::buildParamControl(const NodeInstance &node,
             auto *edit = new TextInput(card->parentWidget());
             edit->setText(primariesText(value));
             edit->setPlaceholderText(QStringLiteral(
-                "留空不用；填 [红x,红y,绿x,绿y,蓝x,蓝y,白x,白y]"));
+                "留空不用；[红x,红y,…] 见提示"));
             PageShared::makeFullWidthRow(card, def.label, edit, tooltip);
             connect(edit, &QLineEdit::editingFinished, this,
                     [this, edit, key] {

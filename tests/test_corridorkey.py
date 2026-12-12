@@ -110,7 +110,7 @@ class TestBridgeTask(unittest.TestCase):
         old = mkframes(self.out, [0, 5], prefix="fg")[0]
         captured = {}
 
-        def fake_runner(module, payload):
+        def fake_runner(module, payload, **_kw):
             captured["module"] = module
             captured["payload"] = payload
             fg = mkframes(self.out, [0, 1], prefix="fg")

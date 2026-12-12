@@ -74,6 +74,22 @@ def check_installed(model, dest):
         return False, "已装文件读不出来：%s" % e
     if head.lstrip()[:1] == b"<":
         return False, "已装文件看起来是网页，不是权重"
+    # 文件头魔数：无 SHA 模型以前稀疏假文件（truncate 到对的
+    # 大小、全零）/随机字节/文本改名都报 already_installed。
+    # 已知权重格式必须对上文件头：.pt/.pth/.torchscript 是
+    # ZIP（PK）或 pickle（\x80），.safetensors 是 8 字节头长+JSON。
+    _name = (model.get("file") or dest).lower()
+    if _name.endswith((".pt", ".pth", ".torchscript")):
+        if not (head[:2] == b"PK" or head[:1] == b"\x80"):
+            return False, ("已装文件文件头不对（不是权重格式，"
+                           "可能是稀疏假文件/随机字节/文本改名）")
+    elif _name.endswith(".safetensors"):
+        import struct as _struct
+        _hlen = _struct.unpack("<Q", head[:8])[0] if len(head) >= 8 else 0
+        if not (0 < _hlen <= 100 * 1024 * 1024
+                and head[8:9] == b"{"):
+            return False, ("已装文件文件头不对（不是 safetensors "
+                           "格式，可能是稀疏假文件/下坏了）")
     expected = model.get("size_mb")
     if expected:
         want = expected * 1000 * 1000

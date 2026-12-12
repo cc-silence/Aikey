@@ -83,9 +83,11 @@ def _run_ffmpeg(cmd, stop_event=None, label="导出", pause_check=None):
     没人能停它时（stop_event 是 None，比如测试）就走原来的
     subprocess.run，行为和以前一模一样。"""
     if stop_event is None and pause_check is None:
-        return subprocess.run(cmd, capture_output=True, text=True)
+        return subprocess.run(cmd, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True)
+                            stderr=subprocess.PIPE, text=True,
+                            encoding="utf-8", errors="replace")
     frozen = False
     try:
         import time
@@ -281,7 +283,12 @@ def _read_alpha8(path):
         if img.mode in ("RGBA", "LA", "PA") or (
                 img.mode == "P" and "transparency" in img.info):
             return np.asarray(img.convert("RGBA"))[..., 3]
-        return np.asarray(img.convert("L"))
+        # 彩色 alpha 图按亮度系数 0.2126/0.7152/0.0722 取（与节点
+        # 口径一致；Pillow convert("L") 是 BT.601 0.299/0.587/0.114，
+        # 同一张彩色图在导出和节点里会算出两个 alpha）。
+        rgb = np.asarray(img.convert("RGB"), dtype=np.float64)
+        return np.clip(np.round(
+            rgb @ np.array([0.2126, 0.7152, 0.0722])), 0, 255).astype(np.uint8)
 
 
 def _load_pair(fg_path, al_path):
@@ -598,6 +605,74 @@ def _check_fps(fps, label):
     return value
 
 
+def _verify_video_output(out_path, expected_frames, label):
+    """ffmpeg 退出码 0 不等于产物对：验文件存在/非空/可解码/帧数。
+
+    假 ffmpeg（exit 0 不写文件、写垃圾、少帧）以前都报导出成功。
+    有 ffprobe 用它数帧（-count_frames 真解码计数）；没 ffprobe
+    退到容器魔数 + ffmpeg 整段解码到 null（解码失败/帧数对不上
+    都报错）。验不过抛中文 RuntimeError，半截产物删掉不留假成功。
+    """
+    def _bad(why):
+        try:
+            if os.path.isfile(out_path):
+                os.remove(out_path)
+        except OSError:
+            pass
+        raise RuntimeError(
+            "%s失败：ffmpeg 说跑完了，但产物不对（%s）：%s\n"
+            "这不算导出成功。检查 ffmpeg 是不是装对了、输出目录"
+            "能不能写，再重新导出。" % (label, why, out_path))
+    if not os.path.isfile(out_path):
+        _bad("输出文件不存在")
+    if os.path.getsize(out_path) == 0:
+        _bad("输出文件是空的")
+    import shutil as _shutil
+    if _shutil.which("ffprobe"):
+        try:
+            probe = subprocess.run(
+                ["ffprobe", "-v", "error", "-count_frames",
+                 "-select_streams", "v:0",
+                 "-show_entries", "stream=nb_read_frames,codec_name",
+                 "-of", "csv=p=0", out_path],
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=600)
+        except (OSError, subprocess.SubprocessError) as e:
+            _bad("ffprobe 验不了产物：%s" % e)
+        fields = [f.strip() for f in (probe.stdout or "").strip().split(",")]
+        frames = None
+        for f in fields:
+            if f.isdigit():
+                frames = int(f)
+        if probe.returncode != 0 or frames is None:
+            _bad("产物解码不了或没有视频流")
+        if frames != expected_frames:
+            _bad("产物只有 %d 帧，应有 %d 帧" % (frames, expected_frames))
+        return
+    # 没 ffprobe：先看容器魔数（mp4/mov 的 ftyp），再整段解码计数。
+    try:
+        with open(out_path, "rb") as fh:
+            head = fh.read(16)
+    except OSError as e:
+        _bad("产物读不出来：%s" % e)
+    if len(head) < 8 or head[4:8] not in (b"ftyp", b"moov", b"mdat",
+                                          b"free", b"skip", b"wide"):
+        _bad("产物不是 mp4/mov 容器")
+    try:
+        dec = subprocess.run(
+            ["ffmpeg", "-v", "info", "-i", out_path,
+             "-f", "null", "-"],
+            capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=600)
+    except (OSError, subprocess.SubprocessError) as e:
+        _bad("解码验证跑不起来：%s" % e)
+    import re as _re
+    counts = _re.findall(r"frame=\s*(\d+)", dec.stderr or "")
+    if dec.returncode != 0 or not counts:
+        _bad("产物解码不了")
+    if int(counts[-1]) != expected_frames:
+        _bad("产物只有 %s 帧，应有 %d 帧" % (counts[-1], expected_frames))
+
 def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25,
                        stop_event=None, pause_check=None,
                        in_frame=0, out_frame=-1):
@@ -690,6 +765,7 @@ def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25,
             "ffmpeg 导出 MP4 预览失败了，检查一下：1）ffmpeg 装了没 "
             "2）前景/alpha 路径对不对 3）两路帧数一样吗\n" + (result.stderr or "")[-500:]
         )
+    _verify_video_output(out_path, expected, "MP4 预览")
     return out_path
 
 
@@ -770,4 +846,5 @@ def export_prores4444(fg_pattern, alpha_pattern, out_path, fps=25,
             "ffmpeg 导出 ProRes 失败了，检查一下：1）ffmpeg 装了没 "
             "2）前景/alpha 路径对不对 3）两路帧数一样吗\n" + (result.stderr or "")[-500:]
         )
+    _verify_video_output(out_path, expected, "ProRes 导出")
     return out_path

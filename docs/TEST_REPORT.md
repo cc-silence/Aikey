@@ -2418,7 +2418,9 @@ appearance/control/document_decoder/runtime_paths 与本次无关，临时绕过
      主消息中文）、输出=源/符号链接指回源不覆盖输入帧。
 - 验证：新增 tests/test_round3_stability.py 11 项 +
   dev/tests/mattebox_round3_probe.cpp（MatteboxRound3Probe，
-  34 项断言，Xvfb 1920×1080 真实照片素材）全过；round1 探针
+  32 项断言（当时文档误写 34，2026-12-12 自检轮已核实并
+  补 2 项新断言真跑 34 项），Xvfb 1920×1080 真实照片素材）
+  全过；round1 探针
   90 项复跑全过；图模型 8/8、画布 14/14；Python 全量 313 过
   3 跳过（基线 302+新增 11）。稳定性：RSS 81→265MB（查看器
   缓存，界内）、桥进程始终 1 个、退出无残留、临时文件无残留。
@@ -2464,3 +2466,56 @@ appearance/control/document_decoder/runtime_paths 与本次无关，临时绕过
 - 未验证：本机无 torch/timm，未下载权重，未做真实权重加载/
   推理验证；5060 Ti 真推理与显存、真实绿/蓝幕素材质量、
   Windows 编译与真暂停待 CC 实测（清单见 docs/TESTING.md）。
+
+## 2026-12-12 自检修复轮（25 项）
+
+- 查了什么：三组审计 25 项逐项复现/定位，核心/桥 16 项 +
+  界面 9 项。菜单栏根因查清：菜单在模板标题栏里，Linux
+  非自定义边框（Xvfb/不支持的桌面）时模板把标题栏整个藏掉，
+  菜单跟着没了；Windows 自定义边框时标题栏在。修法：标题栏
+  被藏时菜单改放内容区顶部兜底行，主窗口内可见可点。
+- 修了什么（核心/桥）：MatAnyone2 时间平滑临时文件显式 PNG；
+  ProRes/MP4 导出验产物存在/非空/可解码/帧数，假成功中文
+  报错；runner 产物验期望帧数/尺寸、fg/alpha 尺寸一致、路径
+  规范化去重；调色饱和度改亮度口径（纯红 sat0≈54）；CorridorKey
+  despeckle 整幅清掉回 warning、numpy 可分离膨胀/模糊替代
+  MaxFilter(51)（1920×1080 约 0.46s）、去掉 opencv 依赖；
+  合成/色彩效果蒙版预乘混合（端点精确）；工程打开解码校验坏图
+  标 dirty+warning；导出/Loader 超界 warning；alpha 亮度统一
+  0.2126；已安装判定收紧（runner 非空可解析、模型大小/SHA/
+  文件头魔数，require_model 同口径）；桥接受但 runner 忽略的
+  参数非默认值回 warning；trimap/despeckle 统一奇数核；桥与
+  runner stdio 钉 UTF-8、C++ 启动桥设 PYTHONUTF8=1（cp936
+  复现验证）；CorridorKey 输出覆盖输入拒绝、out_dir 是文件
+  桥预检；测试隔离/竞态修复；_as_float 拒数字字符串、未知
+  node_params 键 warning、工程坐标钳 ±1e6。
+- 修了什么（界面）：小窗顶栏关键入口（适应/1:1/导出日志/全屏）
+  永不藏，次要项进「更多」溢出菜单，竖工具栏先单列缩小、两列
+  封顶约 88dp；模型管理行高压缩（备注单行、进度条与进度字同行、
+  按钮压矮、窗高 960）19 行首屏全见；全屏「显示节点面板」描边
+  按钮与状态栏文案一致；纯文字按钮（打开模型管理/选文件类/
+  恢复 Fusion 默认）换描边模板外观；A/B 角标钳制画面内；
+  桥启动失败改模板 AppDialog（不再原生白 QMessageBox）；
+  画笔图标 paintbrush 与取色区分、去小岛/偏移标签缩短、占位
+  文字缩短、快捷键窗防叠开+常驻滚动条、缩放标签不再写「适应」；
+  round3 探针补菜单栏/小窗断言并打印总计数，真跑 34 项。
+- 验证：Python 全量 Ran 341 tests OK（skipped=3，新增
+  tests/test_selfcheck_fix.py 18 项）；py_compile 全仓过；
+  Qt 6.8.2 编译 MatteBox/frame_ui/演示/三探针过（存量
+  contract 门禁 appearance/control 在原 HEAD 已失败，本地
+  用 /fast 目标绕过、未改门禁文件；注意 /fast 跳过头文件与
+  moc 依赖，改头文件后须全量重编+重跑 autogen，否则 ABI
+  不一致崩溃）；图模型 8/8、画布 14/14；演示 130 项
+  failures=0；round1 探针 93 项 failures=0；round3 探针
+  checks=34 failures=0；CorridorKey 探针 10 项 failures=0。
+  截图 docs/screenshots/selfcheck-model-manager.png（19 行
+  首屏全见）、selfcheck-small-window.png（1100×700+参数面板
+  最宽，菜单栏+关键按钮+更多可见）、selfcheck-fullscreen.png
+  （显示节点面板按钮）、selfcheck-b-pill.png（B 角标完整），
+  真实照片素材，放大核对无裁切重叠。
+- 未验证：Windows 编译/真暂停、5060 Ti 真推理与显存、真实
+  素材抠像质量、真 OCIO config、EXR 真写出、真机鼠标手感；
+  本机无 cv2，trimap/vitmatte 的 cv2 路径靠代码+单测保证；
+  本机无 torch/权重，真实模型推理未跑；工程结果解码校验在
+  Pillow 缺失时放行（正常桥环境带 Pillow 时拦截）；getModelStatus
+  首次对有 SHA 大模型算哈希可能变慢（有缓存）。

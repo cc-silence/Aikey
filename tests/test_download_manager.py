@@ -222,8 +222,16 @@ class TestDownloadManager(unittest.TestCase):
                 model["sha256"] = hashlib.sha256(payload).hexdigest()
                 model["size_mb"] = len(payload) / 1000000  # R23：size_mb 是十进制 MB
                 task = mgr.start(model)
-                time.sleep(0.5)
+                # 等状态而不是睡固定时间：快机器上 0.5 秒可能已下完
+                # 一部分甚至更多，慢机器上可能还没连上。等到真在下
+                # （downloaded>0 且未结束）再取消。
+                deadline = time.time() + 10
+                while time.time() < deadline and not (
+                        task.status == "downloading"
+                        and task.downloaded > 0):
+                    time.sleep(0.02)
                 self.assertEqual(task.status, "downloading")
+                self.assertGreater(task.downloaded, 0)
                 mgr.cancel("test_model")
                 self.assertEqual(wait_for(task, timeout=10), "cancelled")
                 # .part 留着（能续传），正式文件不能有：
@@ -306,8 +314,13 @@ class TestDownloadManager(unittest.TestCase):
             mgr._queue = ["test_model"]
             new.status = "queued"
             mgr._task_finished(old)  # 旧线程收尾
-            # 新任务应该被启动（状态变成 downloading），而不是被踢出队列：
-            self.assertEqual(new.status, "downloading")
+            # 新任务应该被启动而不是被踢出队列。URL 是快拒连
+            # （127.0.0.1:1），启动后可能瞬间变 error——等状态离开
+            # queued 再断言，不钉死 downloading 这个竞态瞬间。
+            deadline = time.time() + 10
+            while time.time() < deadline and new.status == "queued":
+                time.sleep(0.02)
+            self.assertIn(new.status, ("downloading", "error", "done"))
             self.assertNotIn("test_model", mgr._queue)
             wait_for(new, timeout=10)
 

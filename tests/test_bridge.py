@@ -319,33 +319,31 @@ class TestBridge(unittest.TestCase):
     def test_export_prores_returns_files_shape(self):
         # ProRes 回包必须和序列导出同形（files + frames），
         # 以前只回 out_path，界面显示“导出完成：0 帧”。
+        # 真跑 ffmpeg（假 ffmpeg exit0 不写文件现在会被产物校验
+        # 拦下，不能再拿它钉成功形状）。
+        import shutil
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("没装 ffmpeg/ffprobe，跳过 ProRes 真导出")
         with tempfile.TemporaryDirectory() as d:
-            fake = os.path.join(d, "ffmpeg")
-            with open(fake, "w") as f:
-                f.write("#!/bin/sh\nexit 0\n")
-            os.chmod(fake, 0o755)
-            env = dict(os.environ)
-            env["PATH"] = d + os.pathsep + env.get("PATH", "")
-            b = Bridge(env=env)
-            try:
-                import PIL.Image
-                import numpy as np
-                arr = np.zeros((8, 8, 3), dtype=np.uint8)
-                PIL.Image.fromarray(arr).save(os.path.join(d, "fg_0000.png"))
-                PIL.Image.fromarray(arr[:, :, 0]).save(
-                    os.path.join(d, "alpha_0000.png"))
-                r = b.call("export", {
-                    "fg_pattern": os.path.join(d, "fg_%04d.png"),
-                    "alpha_pattern": os.path.join(d, "alpha_%04d.png"),
-                    "format": "prores4444",
-                    "out_dir": os.path.join(d, "out"),
-                })
-                self.assertTrue(r["ok"], r)
-                self.assertEqual(r["result"]["frames"], 1)
-                self.assertEqual(len(r["result"]["files"]), 1)
-                self.assertTrue(r["result"]["files"][0].endswith(".mov"))
-            finally:
-                b.close()
+            import PIL.Image
+            import numpy as np
+            arr = np.zeros((16, 16, 3), dtype=np.uint8)
+            arr[:, :, 0] = 200
+            PIL.Image.fromarray(arr).save(os.path.join(d, "fg_0000.png"))
+            PIL.Image.fromarray(arr[:, :, 0]).save(
+                os.path.join(d, "alpha_0000.png"))
+            r = self.b.call("export", {
+                "fg_pattern": os.path.join(d, "fg_%04d.png"),
+                "alpha_pattern": os.path.join(d, "alpha_%04d.png"),
+                "format": "prores4444",
+                "out_dir": os.path.join(d, "out"),
+            })
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(r["result"]["frames"], 1)
+            self.assertEqual(len(r["result"]["files"]), 1)
+            self.assertTrue(r["result"]["files"][0].endswith(".mov"))
+            self.assertGreater(
+                os.path.getsize(r["result"]["files"][0]), 0)
 
     def test_rvm_blocked_at_bridge(self):
         # RVM 还是 Phase 2：桥在这里直接拦，不进 runner、不假装能跑。

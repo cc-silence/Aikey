@@ -22,6 +22,7 @@
 #include <QLineEdit>
 #include "../controls/action_button.h"
 #include "../theme/theme.h"
+#include <QScrollBar>
 #include <QTableWidget>
 #include <QVBoxLayout>
 
@@ -367,6 +368,10 @@ QWidget *buildSettingsBody(QWidget *parent) {
     table->setWordWrap(true);
     table->verticalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
     table->setMinimumHeight(400);
+    // 底行半截时要看得出能滚：纵向滚动条常驻（模板 ScrollStyle
+    // 认 scrollPersistent），不藏起来。
+    table->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+    table->verticalScrollBar()->setProperty("scrollPersistent", true);
     auto *status = new QLabel(QCoreApplication::translate("MatteboxShortcuts", "就绪"), body);
     for (int row = 0; row < list.size(); ++row) {
         const Action &a = list[row];
@@ -464,7 +469,8 @@ QWidget *buildSettingsBody(QWidget *parent) {
     auto *restoreAction = new QAction(QCoreApplication::translate("MatteboxShortcuts", "恢复 Fusion 9.0.2 默认"), body);
     restoreAction->setToolTip(QCoreApplication::translate("MatteboxShortcuts", "全部快捷键回到 Fusion 9.0.2 独立版默认，"
                                  "立刻生效。"));
-    auto *restoreButton = new ActionButton(restoreAction, QString(), 0, body);
+    auto *restoreButton = new ActionButton(restoreAction, QString(), 0, body,
+                                           ActionButton::Appearance::Outline);
     QObject::connect(restoreButton, &ActionButton::clicked, [table, status] {
         restoreDefaults();
         // 表里的编辑框也要跟着回默认，不然显示的还是旧键。

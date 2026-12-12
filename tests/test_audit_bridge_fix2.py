@@ -333,8 +333,12 @@ class TestExport(Base):
             import subprocess
             return subprocess.CompletedProcess(cmd, 0, "", "")
         with mock.patch.object(exporters, "_run_ffmpeg", fake_run):
-            exporters.export_prores4444(
-                fg, al, os.path.join(self.tmp, "o.mov"))
+            # 假 ffmpeg exit0 不写文件 = 假成功，现在中文报错；
+            # 命令形状（bt709 标签）照样验。
+            with self.assertRaises(RuntimeError) as cm:
+                exporters.export_prores4444(
+                    fg, al, os.path.join(self.tmp, "o.mov"))
+            self.assertIn("产物不对", str(cm.exception))
         cmd = captured["cmd"]
         for flag in ("-color_primaries", "-color_trc", "-colorspace"):
             self.assertEqual(cmd[cmd.index(flag) + 1], "bt709")

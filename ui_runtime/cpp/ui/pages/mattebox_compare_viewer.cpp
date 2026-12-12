@@ -4,6 +4,7 @@
 
 #include "mattebox_tool_bar.h"
 #include "../controls/action_button.h"
+#include "../controls/app_menu.h"
 #include "../controls/segmented_control.h"
 #include "../theme/pixel_paint.h"
 #include "../theme/theme.h"
@@ -720,7 +721,12 @@ private:
         font.setPixelSize(15);
         painter.setFont(font);
         const QFontMetrics fm(font);
-        const int w = fm.horizontalAdvance(text) + 18;
+        // 角标钳在画面内：文字太长先省略号截短，x/y 再钳进
+        // area 与画布，B 角标不再被右缘裁掉。
+        const int maxW = qMax(40, qMin(area.width(), width()) - 16);
+        const QString shown = fm.elidedText(text, Qt::ElideRight,
+                                            maxW - 18);
+        const int w = qMin(maxW, fm.horizontalAdvance(shown) + 18);
         const int h = 28;
         int x;
         if (centred) {
@@ -730,13 +736,15 @@ private:
         } else {
             x = area.right() - 8 - w;
         }
-        const int y = area.bottom() - 8 - h;
+        x = qBound(4, x, qMax(4, width() - w - 4));
+        const int y = qBound(4, area.bottom() - 8 - h,
+                             qMax(4, height() - h - 4));
         // 深色圆角 pill：填色 + 浅边都走 PixelPaint 的 roundedSurface。
         PixelPaint::roundedSurface(painter, QRectF(x, y, w, h), 6,
                                    QColor(0, 0, 0, 175), QColor(255, 255, 255, 70));
         painter.save();
         painter.setPen(Qt::white);
-        painter.drawText(QRect(x, y, w, h), Qt::AlignCenter, text);
+        painter.drawText(QRect(x, y, w, h), Qt::AlignCenter, shown);
         painter.restore();
     }
     QRect displayedRect() const {
@@ -837,6 +845,7 @@ CompareViewer::CompareViewer(QWidget *parent) : QWidget(parent) {
         return button;
     };
     auto *zoomOut = zoomButton(tr("−"), tr("缩小：200% → 100% → 50% → 25%。"));
+    m_zoomOutButton = zoomOut;
     connect(zoomOut, &ActionButton::clicked, this, [this] {
         const int cur = m_canvas->effectiveZoomPercent();
         int target = 25;
@@ -847,7 +856,7 @@ CompareViewer::CompareViewer(QWidget *parent) : QWidget(parent) {
         }
         setZoomPercent(target);
     });
-    m_zoomLabelButton = zoomButton(tr("适应"), tr("当前缩放：点一下放大一档（25% → 50% → 100% → 200% → 适应）。"),
+    m_zoomLabelButton = zoomButton(tr("—"), tr("当前缩放：点一下放大一档（25% → 50% → 100% → 200% → 适应）。"),
                                    &m_zoomLabelAction);
     connect(m_zoomLabelButton, &ActionButton::clicked, this, [this] {
         const int cur = m_canvas->effectiveZoomPercent();
@@ -868,6 +877,7 @@ CompareViewer::CompareViewer(QWidget *parent) : QWidget(parent) {
     QAction *labelsAction = nullptr;
     m_labelsButton = zoomButton(tr("⚙"), tr("设置：显示 / 隐藏 A/B 角标。"),
                                     &labelsAction);
+    m_labelsAction = labelsAction;
     labelsAction->setCheckable(true);
     labelsAction->setChecked(true);
     connect(labelsAction, &QAction::toggled, this, [this](bool checked) {
@@ -885,6 +895,76 @@ CompareViewer::CompareViewer(QWidget *parent) : QWidget(parent) {
     connect(m_exportLogButton, &ActionButton::clicked, this,
             [this] { emit exportLogClicked(); });
     bar->addWidget(m_exportLogButton);
+    // 窄宽溢出入口「更多」：顶栏放不下时被藏的模式/预览/缩放/
+    // 角标设置都进这个菜单，关键入口（适应/1:1/导出日志/全屏）
+    // 永远留在顶栏上，不再被挤出够不着。
+    auto *moreAction = new QAction(tr("更多"), this);
+    moreAction->setToolTip(tr("顶栏放不下的设置：查看模式、预览、缩放、角标。"));
+    m_moreButton = new ActionButton(moreAction, QString(), 0, this,
+                                    ActionButton::Appearance::Outline);
+    m_moreButton->setVisible(false);
+    connect(m_moreButton, &ActionButton::clicked, this, [this] {
+        AppMenu menu(this);
+        auto *modeMenu = menu.addSubMenu(tr("查看模式"));
+        const QStringList modes = {tr("单窗口"), tr("双窗口"),
+                                   tr("A/B对比"), tr("擦除")};
+        for (int i = 0; i < modes.size(); ++i) {
+            QAction *a = modeMenu->addAction(modes.at(i));
+            a->setCheckable(true);
+            a->setChecked(m_mode == i);
+            connect(a, &QAction::triggered, this, [this, i] {
+                setMode(i);
+                emit modeChanged(i);
+            });
+        }
+        if (m_viewSegWanted) {
+            auto *viewMenu = menu.addSubMenu(tr("预览"));
+            const QStringList views = {tr("原片"), tr("前景"),
+                                       tr("Alpha"), tr("合成")};
+            for (int i = 0; i < views.size(); ++i) {
+                QAction *a = viewMenu->addAction(views.at(i));
+                a->setCheckable(true);
+                a->setChecked(m_view == i);
+                connect(a, &QAction::triggered, this, [this, i] {
+                    setViewMode(i);
+                    emit viewChanged(i);
+                });
+            }
+        }
+        QAction *zoomOutAction = menu.addAction(tr("缩小"));
+        connect(zoomOutAction, &QAction::triggered, this, [this] {
+            const int cur = m_canvas->effectiveZoomPercent();
+            int target = 25;
+            for (const int level : {25, 50, 100, 200}) {
+                if (level < cur)
+                    target = level;
+            }
+            setZoomPercent(target);
+        });
+        QAction *zoomInAction = menu.addAction(tr("放大"));
+        connect(zoomInAction, &QAction::triggered, this, [this] {
+            const int cur = m_canvas->effectiveZoomPercent();
+            for (const int level : {25, 50, 100, 200}) {
+                if (level > cur) {
+                    setZoomPercent(level);
+                    return;
+                }
+            }
+            setZoomPercent(0);
+        });
+        QAction *labels = menu.addAction(tr("显示 A/B 角标"));
+        labels->setCheckable(true);
+        labels->setChecked(m_canvas->showLabels);
+        connect(labels, &QAction::toggled, this, [this](bool checked) {
+            m_canvas->showLabels = checked;
+            if (m_labelsAction)
+                m_labelsAction->setChecked(checked);
+            m_canvas->update();
+        });
+        menu.exec(m_moreButton->mapToGlobal(
+            QPoint(0, m_moreButton->height())));
+    });
+    bar->addWidget(m_moreButton);
     layout->addLayout(bar);
     // 画布 + 悬浮竖工具栏（参考图：胶囊条浮在画面右侧，不占布局宽度，
     // 查看器恢复满宽）。工具栏是画布的子控件，不进布局；位置在
@@ -1054,22 +1134,40 @@ void CompareViewer::updateZoomLabel() {
         return;
     }
     const int percent = m_canvas->effectiveZoomPercent();
-    m_zoomLabelAction->setText(percent <= 0 ? tr("适应")
+    // 缩放标签只显示百分比/—，不写「适应」和适应按钮撞字。
+    m_zoomLabelAction->setText(percent <= 0 ? QStringLiteral("—")
                                             : QStringLiteral("%1%").arg(percent));
 }
 
 void CompareViewer::adjustTopBar() {
-    // 顶栏总宽不够时逐级藏次要按钮，模式/预览切换和缩放百分比
-    // 保留；不藏的话分段条被挤压重叠（小窗口实测）。
+    // 顶栏窄宽逐级藏次要项（预览切换→模式切换→缩放百分比/缩小→
+    // 角标齿轮），被藏的进「更多」溢出菜单；关键入口适应/1:1/
+    // 导出日志/全屏永远可达。以前反过来藏关键按钮，小窗+参数
+    // 面板最宽时适应/1:1/导出日志全够不着。
     const int w = width();
-    if (m_exportLogButton)
-        m_exportLogButton->setVisible(m_exportLogWanted && w >= 1080);
+    const bool showView = m_viewSegWanted && w >= 980;
+    const bool showMode = w >= 760;
+    const bool showZoom = w >= 640;
+    const bool showLabels = w >= 560;
+    if (m_viewSeg)
+        m_viewSeg->setVisible(showView);
+    if (m_modeSeg)
+        m_modeSeg->setVisible(showMode);
+    if (m_zoomOutButton)
+        m_zoomOutButton->setVisible(showZoom);
+    if (m_zoomLabelButton)
+        m_zoomLabelButton->setVisible(showZoom);
     if (m_labelsButton)
-        m_labelsButton->setVisible(w >= 1020);
-    if (m_oneToOneButton)
-        m_oneToOneButton->setVisible(w >= 960);
+        m_labelsButton->setVisible(showLabels);
     if (m_fitButton)
-        m_fitButton->setVisible(w >= 900);
+        m_fitButton->setVisible(true);
+    if (m_oneToOneButton)
+        m_oneToOneButton->setVisible(true);
+    if (m_exportLogButton)
+        m_exportLogButton->setVisible(m_exportLogWanted);
+    if (m_moreButton)
+        m_moreButton->setVisible(!showMode || !showZoom || !showLabels
+                                 || (m_viewSegWanted && !showView));
 }
 
 void CompareViewer::resizeEvent(QResizeEvent *event) {
@@ -1156,9 +1254,8 @@ void CompareViewer::setViewMode(int index) {
 
 // 预览切换条只在抠像页显示：别的页（导入/粗选/精修/导出）不动。
 void CompareViewer::setPreviewSwitchVisible(bool visible) {
-    if (m_viewSeg) {
-        m_viewSeg->setVisible(visible);
-    }
+    m_viewSegWanted = visible;
+    adjustTopBar();
 }
 
 void CompareViewer::setExportLogVisible(bool visible) {

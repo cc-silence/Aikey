@@ -23,6 +23,14 @@ import json
 import os
 import sys
 
+# stdio 钉 UTF-8：Windows 默认 cp936 时中文 NDJSON 请求会崩桥/
+# 乱码（桥协议是 UTF-8）。入口处 reconfigure，不靠环境变量。
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 
 def fail(message):
     print(message, file=sys.stderr)
@@ -194,12 +202,12 @@ def _temporal_smooth(alpha_files, strength):
         cur = load(1)
         # 首尾帧：和唯一的邻居取平均——把自己也放进平均里，
         # (自己+邻居)/2，跟中间帧 (前+后)/2 是一样的算法。
-        Image.fromarray(blend(prev, [prev, cur])).save(tmp_files[0])
+        Image.fromarray(blend(prev, [prev, cur])).save(tmp_files[0], format="PNG")
         for i in range(1, n - 1):
             nxt = load(i + 1)
-            Image.fromarray(blend(cur, [prev, nxt])).save(tmp_files[i])
+            Image.fromarray(blend(cur, [prev, nxt])).save(tmp_files[i], format="PNG")
             prev, cur = cur, nxt
-        Image.fromarray(blend(cur, [prev, cur])).save(tmp_files[n - 1])
+        Image.fromarray(blend(cur, [prev, cur])).save(tmp_files[n - 1], format="PNG")
         for tmp, dst in zip(tmp_files, alpha_files):
             os.replace(tmp, dst)
     finally:

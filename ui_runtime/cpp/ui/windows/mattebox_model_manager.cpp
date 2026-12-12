@@ -174,6 +174,7 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
     // 一遍就是重复标题。参考图里上面只留这一行说明。
     auto *subtitle = new QLabel(QStringLiteral("每个功能一张卡片，点下载即可。"), body);
     subtitle->setWordWrap(true);
+    PageShared::styleHintLabel(subtitle);
     subtitle->setToolTip(QStringLiteral(
         "先走国外直链（GitHub / Hugging Face 官方），不通自动换国内镜像。\n"
         "下完放在 models/<模块>/ 里；SAM3 要先在 Hugging Face 申请权限并登录。\n"
@@ -225,7 +226,7 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
         card->setMinimumWidth(340);
         // 卡内小组之间别留大空：默认 8px 间距三组就是 16px，
         // 最后一行会被挤到卡片区底边外切半行。
-        content->setSpacing(Theme::dp(2));
+        content->setSpacing(Theme::dp(1));
         // AlignTop：不加的话横排布局把三张卡都拉到最高那张的
         // 高度，折叠一张只藏内容、卡身不收缩，留大块空白
         // （审计实测）。顶对齐后折叠真收缩。
@@ -741,7 +742,7 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                              auto *rowWidget = new QWidget;
                              rowWidget->setToolTip(rowTip);
                              auto *rowLayout = new QVBoxLayout(rowWidget);
-                             rowLayout->setContentsMargins(0, 2, 0, 2);
+                             rowLayout->setContentsMargins(0, 1, 0, 1);
                              rowLayout->setSpacing(1);
                              // 一行：名字 + 大小，右边是下载按钮或已安装标。
                              // 名字是长英文（vitmatte-small-composition-1k
@@ -756,7 +757,7 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                              // 行压紧凑（CC 2026-12-11：打开第一眼所有行
                              // 都要完整，不切半行）：名字 13、进度字 12、
                              // 进度条 16 高，一行省十几像素，七行就够了。
-                             nameLabel->setFont(Theme::font(13));
+                             nameLabel->setFont(Theme::font(12));
                              // 名字一行只写名字，不拼大小：名字 + 大小拼一行
                              // 太长时，QLabel 在横向布局里换行后高度不跟着长，
                              // 第二行会被下面的进度条盖住（实测
@@ -804,6 +805,8 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                                      canDownload ? ActionButton::Appearance::Primary
                                                  : ActionButton::Appearance::Plain,
                                      ActionButton::Density::Compact);
+                                 // 按钮压矮：行高由按钮决定，19 行首屏全见。
+                                 downloadButton->setDesignHeight(26);
                                  topRow->addWidget(downloadButton);
                              }
                              // 下载中才露的两个小图标按钮（CC 2026-12-11）：
@@ -847,17 +850,21 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                              // 选哪个下不用逐个悬停看。
                              if (!remark.isEmpty()) {
                                  auto *remarkLabel = new QLabel(remark, rowWidget);
-                                 remarkLabel->setWordWrap(true);
+                                 // 备注压成一行（长备注省略号，全文在
+                                 // 悬浮提示）：19 行首屏全见靠行高压缩，
+                                 // VideoMaMa 长备注换 3 行会把末行挤出。
                                  PageShared::styleHintLabel(remarkLabel);
+                                 // styleHintLabel 会开换行，必须在它之后关。
+                                 remarkLabel->setWordWrap(false);
+                                 remarkLabel->setFixedHeight(Theme::dp(16));
                                  remarkLabel->setToolTip(rowTip);
                                  rowLayout->addWidget(remarkLabel);
                              }
                              auto *bar = new TaskProgress(rowWidget);
                              bar->setFont(Theme::font(11));
-                             bar->setFixedHeight(Theme::dp(16));
+                             bar->setFixedHeight(Theme::dp(14));
                              bar->setProgress(installed ? 100 : 0, 100);
                              bar->setToolTip(rowTip);
-                             rowLayout->addWidget(bar);
                              auto *progressLabel = new QLabel(
                                  installed
                                      ? QStringLiteral("100% · 已安装") +
@@ -868,8 +875,16 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                                      : waitingText(sizeMb),
                                  rowWidget);
                              PageShared::styleHintLabel(progressLabel);
+                             progressLabel->setWordWrap(false);
                              progressLabel->setToolTip(rowTip);
-                             rowLayout->addWidget(progressLabel);
+                             // 进度条和进度字同一行：一行省约 16px，
+                             // 7 行的卡省 112px，19 行首屏全见。
+                             auto *progressRow = new QHBoxLayout();
+                             progressRow->setContentsMargins(0, 0, 0, 0);
+                             progressRow->setSpacing(8);
+                             progressRow->addWidget(bar, 1);
+                             progressRow->addWidget(progressLabel);
+                             rowLayout->addLayout(progressRow);
                              ModelRow row;
                              row.id = modelId;
                              row.module = module;
@@ -1027,8 +1042,8 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                                  cardsWithGroup.insert(cardLayout);
                                  auto *groupWidget = new QWidget;
                                  auto *groupLayout = new QVBoxLayout(groupWidget);
-                                 groupLayout->setContentsMargins(0, 4, 0, 2);
-                                 groupLayout->setSpacing(2);
+                                 groupLayout->setContentsMargins(0, 2, 0, 0);
+                                 groupLayout->setSpacing(1);
                                  auto *header = new QLabel(
                                      QStringLiteral("%1 · 同组选一个就行")
                                          .arg(familyTitle(family)),
@@ -1046,7 +1061,7 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                                  groupLayout->addWidget(header);
                                  groupBody = new QVBoxLayout;
                                  groupBody->setContentsMargins(0, 0, 0, 0);
-                                 groupBody->setSpacing(2);
+                                 groupBody->setSpacing(1);
                                  groupLayout->addLayout(groupBody);
                                  groupBodies.insert(family, groupBody);
                                  cardLayout->addWidget(groupWidget);

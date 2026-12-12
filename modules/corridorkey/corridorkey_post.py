@@ -13,8 +13,8 @@ LICENSE-CorridorKey.md）：
   原 alpha。官方同理只作用在 processed；MatteBox 的 alpha
   直接写清理后的。
 
-这里只用 numpy + Pillow（连通域用行程编码并查集，不依赖
-OpenCV），装了 OpenCV 时膨胀/模糊走官方同款 cv2 路径。
+这里只用 numpy（连通域用行程编码并查集，膨胀/模糊用可分离
+快速实现），不依赖 OpenCV/Pillow，有无 cv2 结果一致。
 """
 from __future__ import annotations
 
@@ -106,32 +106,98 @@ def _component_areas(binary):
     return labels, dict(zip(uniq.tolist(), counts.tolist()))
 
 
+def _separable_max(mask, radius):
+    """方形核膨胀（奇数核 2*radius+1）的可分离快速实现。
+
+    先横后竖做一维滑动最大值（移位取 max，numpy 向量化）：
+    1920x1080、radius=25 是秒级。以前无 cv2 时走 Pillow
+    MaxFilter(51)，实测 37 秒/帧近乎挂死；cv2 椭圆核与
+    Pillow 方形核形状又不一致。现在统一方形奇数核口径，
+    有没有 cv2 结果都一样，也不依赖 cv2。
+    边界按边缘复制（与 trimap 的 Pillow/cv2 口径一致）。
+    """
+    if radius <= 0:
+        return mask
+    out = mask.astype(np.float32)
+    for axis in (1, 0):
+        padded = np.pad(out, [(radius, radius) if axis == 0 else (0, 0),
+                              (radius, radius) if axis == 1 else (0, 0)],
+                        mode="edge")
+        acc = None
+        for shift in range(2 * radius + 1):
+            window = (padded[shift:shift + out.shape[0], :]
+                      if axis == 0 else
+                      padded[:, shift:shift + out.shape[1]])
+            acc = window if acc is None else np.maximum(acc, window)
+        out = acc
+    return out
+
+
+def _separable_gaussian(values, radius):
+    """可分离高斯模糊（奇数核 2*radius+1，sigma=radius/2 量级，
+    与官方 GaussianBlur k=2*blur+1 的过渡带宽一致）。移位加权
+    求和，numpy 向量化，1080p 秒级；不依赖 cv2/Pillow。"""
+    if radius <= 0:
+        return values
+    sigma = max(radius / 2.0, 0.5)
+    taps = np.arange(-radius, radius + 1, dtype=np.float64)
+    kernel = np.exp(-(taps ** 2) / (2.0 * sigma ** 2))
+    kernel /= kernel.sum()
+    out = values.astype(np.float64)
+    for axis in (1, 0):
+        padded = np.pad(out, [(radius, radius) if axis == 0 else (0, 0),
+                              (radius, radius) if axis == 1 else (0, 0)],
+                        mode="edge")
+        acc = np.zeros_like(out)
+        for i, weight in enumerate(kernel):
+            window = (padded[i:i + out.shape[0], :]
+                      if axis == 0 else
+                      padded[:, i:i + out.shape[1]])
+            acc += window * weight
+        out = acc
+    return out.astype(np.float32)
+
+
 def _dilate_blur_safe_zone(keep_mask, dilation=25, blur_size=5):
     """保留区膨胀+模糊成 0-1 安全区（官方 dilation=25/blur=5）。
 
-    装了 OpenCV 走官方同款椭圆核膨胀+高斯模糊；没装用 Pillow
-    MaxFilter 近似（方形核），安全区只决定边缘过渡带，
-    近似不会把小岛放回来。
+    统一走 numpy 可分离实现（方形奇数核）：有无 cv2 结果一致，
+    无 cv2 也不再走 Pillow MaxFilter(51) 的 37 秒/帧慢路。
     """
-    try:
-        import cv2
-        mask8 = (keep_mask.astype(np.uint8)) * 255
-        if dilation > 0:
-            kernel = cv2.getStructuringElement(
-                cv2.MORPH_ELLIPSE, (dilation * 2 + 1, dilation * 2 + 1))
-            mask8 = cv2.dilate(mask8, kernel)
-        if blur_size > 0:
-            k = blur_size * 2 + 1
-            mask8 = cv2.GaussianBlur(mask8, (k, k), 0)
-        return mask8.astype(np.float32) / 255.0
-    except ImportError:
-        from PIL import Image, ImageFilter
-        img = Image.fromarray((keep_mask.astype(np.uint8)) * 255)
-        if dilation > 0:
-            img = img.filter(ImageFilter.MaxFilter(dilation * 2 + 1))
-        if blur_size > 0:
-            img = img.filter(ImageFilter.GaussianBlur(blur_size))
-        return np.asarray(img).astype(np.float32) / 255.0
+    zone = _separable_max(keep_mask.astype(np.float32), dilation)
+    zone = _separable_gaussian(zone, blur_size)
+    return np.clip(zone, 0.0, 1.0)
+
+
+def clean_matte_with_warning(alpha, area_threshold=400, dilation=25,
+                             blur_size=5):
+    """连通域去小岛，返回 (清理后 alpha, 警告文字或空串)。
+
+    主体全部连通块都小于阈值时整幅会被清掉：以前无警告，
+    用户只看到全透明还以为模型没抠出来。现在回 warning，
+    runner 汇总进结果、界面可见，提示调小去小岛面积。
+    """
+    if area_threshold <= 1:
+        return alpha, ""
+    binary = alpha > 0.5
+    if not binary.any():
+        return alpha, ""
+    labels, areas = _component_areas(binary)
+    keep_labels = [lab for lab, area in areas.items()
+                   if area >= area_threshold]
+    if len(keep_labels) == len(areas):
+        return alpha, ""  # 没有小岛，不动原图
+    if not keep_labels:
+        biggest = max(areas.values()) if areas else 0
+        warning = ("去小岛把整幅主体都清掉了：这帧最大的连通块只有 "
+                   "%d 像素，小于去小岛面积阈值 %d，alpha 已全透明。"
+                   "把去小岛面积调小（或关掉自动去小岛）再跑；"
+                   "主体离镜头远/分辨率低时更容易这样。"
+                   % (biggest, area_threshold))
+        return np.zeros_like(alpha), warning
+    keep_mask = np.isin(labels, keep_labels)
+    safe_zone = _dilate_blur_safe_zone(keep_mask, dilation, blur_size)
+    return alpha * safe_zone, ""
 
 
 def clean_matte(alpha, area_threshold=400, dilation=25, blur_size=5):
@@ -140,18 +206,8 @@ def clean_matte(alpha, area_threshold=400, dilation=25, blur_size=5):
     alpha>0.5 二值化，面积 < area_threshold 的连通块清掉；
     保留区膨胀+模糊成安全区乘回原 alpha（边缘软过渡保留）。
     area_threshold<=1 时不删任何块（原样返回）。
+    整幅被清的警告走 clean_matte_with_warning（runner 用那个）。
     """
-    if area_threshold <= 1:
-        return alpha
-    binary = alpha > 0.5
-    if not binary.any():
-        return alpha
-    labels, areas = _component_areas(binary)
-    keep_labels = [lab for lab, area in areas.items()
-                   if area >= area_threshold]
-    if len(keep_labels) == len(areas):
-        return alpha  # 没有小岛，不动原图
-    keep_mask = np.isin(labels, keep_labels) if keep_labels \
-        else np.zeros_like(binary)
-    safe_zone = _dilate_blur_safe_zone(keep_mask, dilation, blur_size)
-    return alpha * safe_zone
+    cleaned, _warning = clean_matte_with_warning(
+        alpha, area_threshold, dilation, blur_size)
+    return cleaned

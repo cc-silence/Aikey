@@ -102,7 +102,7 @@ void NodeWorkspace::setupToolsForNode(const NodeInstance *node)
         };
     } else if (type == QStringLiteral("matte")) {
         tools = {
-            tool("brush", "brush", QStringLiteral("画笔"),
+            tool("brush", "paintbrush", QStringLiteral("画笔"),
                  QStringLiteral("在边缘上画确定前景（白）：精修节点跑时"
                                 "叠到 trimap 上。")),
             tool("trimap", "trimap", QStringLiteral("trimap"),
@@ -116,7 +116,7 @@ void NodeWorkspace::setupToolsForNode(const NodeInstance *node)
         };
     } else if (type == QStringLiteral("refine")) {
         tools = {
-            tool("brush", "brush", QStringLiteral("边缘画笔"),
+            tool("brush", "paintbrush", QStringLiteral("边缘画笔"),
                  QStringLiteral("在边缘上画：画过的地方算一定前景，"
                                 "精修时优先按画的算。"),
                  QStringLiteral("B")),
