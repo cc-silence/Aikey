@@ -886,7 +886,14 @@ bool NodeCanvas::event(QEvent *event)
             const bool fitsNow =
                 QRectF(QPointF(0, 0), QSizeF(resize->size()))
                     .contains(viewBounds);
-            if (fittedBefore && !fitsNow) {
+            // 放大恢复：上次是系统自动适配的、视角没被动过，
+            // 放大后也自动适配（见头文件 m_autoFitted 说明）。
+            const bool grewBack = m_autoFitted
+                && qFuzzyCompare(m_zoom, m_autoFittedZoom)
+                && m_pan == m_autoFittedPan
+                && resize->size().width() * resize->size().height()
+                       > oldSize.width() * oldSize.height();
+            if ((fittedBefore && !fitsNow) || grewBack) {
                 auto *timer = findChild<QTimer *>(
                     QStringLiteral("canvasResizeFitTimer"));
                 if (!timer) {
@@ -898,8 +905,12 @@ bool NodeCanvas::event(QEvent *event)
                         // 排队后用户自己缩放/平移过就不抢视角。
                         if (m_resizeFitPending
                             && qFuzzyCompare(m_zoom, m_resizeFitZoom)
-                            && m_pan == m_resizeFitPan)
+                            && m_pan == m_resizeFitPan) {
                             fitView();
+                            m_autoFitted = true;
+                            m_autoFittedZoom = m_zoom;
+                            m_autoFittedPan = m_pan;
+                        }
                         m_resizeFitPending = false;
                     });
                 }

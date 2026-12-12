@@ -42,6 +42,10 @@ protected:
     void closeEvent(QCloseEvent *event) override;
 
 private:
+    // 全屏时 Esc 退出全屏（第1轮实测：以前 Esc 在全屏里没反应，
+    // 只能再按 F4）。走 QShortcut + 快捷键焦点守卫配合：没全屏
+    // 时守卫把 Esc 还给焦点控件（画布清选中、编辑取消），全屏
+    // 时才触发这里退出。
     // mattebox_main_window.cpp：壳/菜单/全屏/模板演示/子窗口
     void buildMenus();
     void installShortcuts();

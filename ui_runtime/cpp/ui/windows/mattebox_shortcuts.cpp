@@ -14,6 +14,12 @@
 #include <QLabel>
 #include <QSignalBlocker>
 #include <QAction>
+#include <QAbstractSlider>
+#include <QAbstractSpinBox>
+#include <QApplication>
+#include <QComboBox>
+#include <QKeyEvent>
+#include <QLineEdit>
 #include "../controls/action_button.h"
 #include "../theme/theme.h"
 #include <QTableWidget>
@@ -206,10 +212,78 @@ void refreshRegisteredShortcuts()
             sequence(registry.at(i).id, registry.at(i).alt));
     }
 }
+// 焦点控件键盘守卫（第1轮界面深挖实测）：全局快捷键（Space 播放、
+// ←/→ 逐帧、R/G/B 通道等）会抢走焦点控件自己的键——开关按空格
+// 不切换、滑条按方向键不调值反逐帧、下拉按字母切通道。QShortcut
+// 一旦触发就把键吃掉，handler 里再判断也还不回去；正路是在
+// ShortcutOverride 阶段声明「这个键归焦点控件」，Qt 就不触发快捷键、
+// 把 KeyPress 正常发给控件。只护自己吃键的控件（滑条/下拉/数字框/
+// 文本框/开关），且只护无 Ctrl/Alt/Meta 的键（Ctrl+S 保存等照常）；
+// 按钮不护：点完工具按钮按空格仍是播放/暂停（Fusion 习惯）。
+class FocusKeyGuard final : public QObject {
+public:
+    bool eventFilter(QObject *, QEvent *event) override
+    {
+        if (event->type() != QEvent::ShortcutOverride)
+            return false;
+        auto *key = static_cast<QKeyEvent *>(event);
+        if (key->modifiers()
+            & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier))
+            return false;
+        QWidget *focus = QApplication::focusWidget();
+        if (!focus)
+            return false;
+        // 按控件实际吃的键护，不多护：滑条只护方向/翻页键，
+        // 它聚焦时空格仍是播放；开关只护空格/回车。
+        const int code = key->key();
+        const bool arrowKey = code == Qt::Key_Left || code == Qt::Key_Right
+            || code == Qt::Key_Up || code == Qt::Key_Down
+            || code == Qt::Key_Home || code == Qt::Key_End
+            || code == Qt::Key_PageUp || code == Qt::Key_PageDown;
+        // Esc：全屏时归主窗口退全屏快捷键；没全屏时归焦点控件
+        // （画布清选中、改名/数字编辑取消），别被退全屏键吃掉。
+        if (code == Qt::Key_Escape) {
+            if (qApp->property("matteboxFullscreen").toBool())
+                return false; // 归退全屏快捷键，焦点控件也不护
+            event->accept();
+            return true;
+        }
+        bool eatsKeys = false;
+        if (qobject_cast<QAbstractSpinBox *>(focus)
+            || qobject_cast<QLineEdit *>(focus))
+            // 打字/移光标归它，但 F4/F5/F10/F12 等功能键不护，
+            // 不然入点框聚焦时全屏/面板键全失效（第1轮实测）。
+            eatsKeys = !(code >= Qt::Key_F1 && code <= Qt::Key_F35);
+        else if (qobject_cast<QAbstractSlider *>(focus))
+            eatsKeys = arrowKey;
+        else if (qobject_cast<QComboBox *>(focus))
+            eatsKeys = arrowKey || code == Qt::Key_Space
+                || code == Qt::Key_Return || code == Qt::Key_Enter
+                || (code >= Qt::Key_A && code <= Qt::Key_Z)
+                || (code >= Qt::Key_0 && code <= Qt::Key_9);
+        else if (focus->metaObject()->className()
+                 == QLatin1String("PageShared::Switch"))
+            eatsKeys = code == Qt::Key_Space || code == Qt::Key_Return
+                || code == Qt::Key_Enter;
+        if (!eatsKeys)
+            return false;
+        event->accept(); // 声明归焦点控件，快捷键不触发
+        return true;
+    }
+};
+void installFocusKeyGuard()
+{
+    static FocusKeyGuard *guard = nullptr;
+    if (!guard && qApp) {
+        guard = new FocusKeyGuard;
+        qApp->installEventFilter(guard);
+    }
+}
 } // namespace
 
 QShortcut *makeShortcut(QWidget *parent, const QString &id, bool alt)
 {
+    installFocusKeyGuard();
     auto *shortcut = new QShortcut(sequence(id, alt), parent);
     registeredShortcuts().append({shortcut, id, alt});
     return shortcut;

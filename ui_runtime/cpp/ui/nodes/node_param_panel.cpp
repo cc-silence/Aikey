@@ -155,6 +155,7 @@ NodeParamPanel::NodeParamPanel(GraphModel *model, QWidget *parent)
                 rebuild();
             });
     m_scroll = new QScrollArea(this);
+    m_scroll->setFocusPolicy(Qt::NoFocus); // 不占 Tab 停靠，见 focusFirstControl
     m_scroll->setFrameShape(QFrame::NoFrame);
     m_scroll->setWidgetResizable(true);
     m_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -194,6 +195,29 @@ void NodeParamPanel::setLocked(bool locked)
 void NodeParamPanel::refresh()
 {
     rebuild();
+}
+
+void NodeParamPanel::focusFirstControl()
+{
+    // 页签可见时先落页签（切页是面板第一层操作），否则第一个
+    // 可见可用的参数控件。按视觉顺序找：页签在滚动区上方。
+    if (m_tabs && m_tabs->isVisible() && m_tabs->isEnabled()) {
+        for (QWidget *child : m_tabs->findChildren<QWidget *>())
+            if (child->isVisible() && child->isEnabled()
+                && (child->focusPolicy() & Qt::TabFocus)) {
+                child->setFocus(Qt::TabFocusReason);
+                return;
+            }
+    }
+    if (m_content) {
+        for (QWidget *child : m_content->findChildren<QWidget *>())
+            if (child->isVisible() && child->isEnabled()
+                && (child->focusPolicy() & Qt::TabFocus)) {
+                child->setFocus(Qt::TabFocusReason);
+                return;
+            }
+    }
+    setFocus(Qt::TabFocusReason);
 }
 
 bool NodeParamPanel::eventFilter(QObject *watched, QEvent *event)

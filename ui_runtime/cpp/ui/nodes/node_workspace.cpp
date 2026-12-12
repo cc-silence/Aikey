@@ -505,7 +505,7 @@ void NodeWorkspace::focusTimeline()
 void NodeWorkspace::focusParamPanel()
 {
     setParamPanelVisible(true);
-    m_paramPanel->setFocus();
+    m_paramPanel->focusFirstControl();
 }
 
 void NodeWorkspace::resizeEvent(QResizeEvent *event)

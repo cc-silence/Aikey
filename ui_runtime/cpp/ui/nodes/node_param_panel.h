@@ -37,6 +37,10 @@ public:
     // 原地重建当前节点参数（保留滚动位置）：外部改了参数
     // （时间线同步导出入/出点、任务结束）时刷新显示。
     void refresh();
+    // 键盘定位到面板（F10/焦点流）：直接落到第一个能用的控件
+    // （页签或第一个参数），不先停在面板/滚动区这种没反应的
+    // 位置上让人多按两次 Tab（第1轮焦点流实测）。
+    void focusFirstControl();
 
 signals:
     void paramEdited(const QString &nodeId); // 改参：主窗口标未保存

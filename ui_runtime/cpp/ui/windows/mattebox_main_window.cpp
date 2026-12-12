@@ -321,10 +321,20 @@ void MatteBoxMainWindow::installShortcuts()
         if (!typing)
             m_workspace->runSelectedNode();
     });
+    // Esc 退全屏（见头文件说明；守卫靠 matteboxFullscreen 属性
+    // 决定 Esc 归谁，setFullscreen 时同步）。
+    auto *escShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), this);
+    connect(escShortcut, &QShortcut::activated, this, [this] {
+        if (m_workspace->isFullscreen()
+            && !QApplication::activePopupWidget()
+            && !QApplication::activeModalWidget())
+            setFullscreen(false);
+    });
 }
 
 void MatteBoxMainWindow::setFullscreen(bool fullscreen)
 {
+    qApp->setProperty("matteboxFullscreen", fullscreen);
     m_workspace->setFullscreen(fullscreen);
     m_fullscreenAction->setChecked(fullscreen);
     m_nodePanelAction->setChecked(m_workspace->nodePanelVisible());

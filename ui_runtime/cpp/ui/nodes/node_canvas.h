@@ -280,6 +280,13 @@ private:
     qreal m_resizeFitZoom = 1.0;
     QPointF m_resizeFitPan;
     bool m_resizeFitPending = false;
+    // 缩小自动适配后记下适配结果：窗口再放大时若视角没被用户
+    // 动过，自动再适配一次，不然节点缩在角落里（第1轮实测
+    // 小窗 14% 放大回 1920 还是 14%）。用户手动缩放/平移后
+    // zoom/pan 对不上记录，自动失效不抢视角。
+    qreal m_autoFittedZoom = 0.0;
+    QPointF m_autoFittedPan;
+    bool m_autoFitted = false;
 };
 
 } // namespace mattebox::nodes
