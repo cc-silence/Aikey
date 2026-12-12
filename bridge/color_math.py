@@ -355,11 +355,21 @@ def _apply_range(rgb, range_name, params):
         # shadows 等 weight<1 时 tint 被 weight 乘了两次、变淡。
         out = out + (work - out) * weight
     # lift/gain/gamma/contrast/brightness：标准 lift-gamma-gain 顺序，
-    # contrast 绕 0.5 中灰，brightness 是整体偏移。
-    graded = (out + lift * (1.0 - out)) * gain
-    graded = np.sign(graded) * np.abs(graded) ** (1.0 / max(gamma, 1e-6))
-    graded = (graded - 0.5) * contrast + 0.5 + bright
-    return rgb + (graded - rgb) * weight
+    # contrast 绕 0.5 中灰，brightness 是整体偏移。恒等子运算
+    # 跳过：gamma=1 以前也做全图 abs()**1.0+sign，1080p 每段
+    # 白花几十毫秒，四段叠加更明显。
+    if lift == 0.0 and gain == 1.0 and gamma == 1.0 \
+            and contrast == 1.0 and bright == 0.0:
+        return out
+    graded = (out + lift * (1.0 - out)) * gain if (lift or gain != 1.0) else out
+    if gamma != 1.0:
+        graded = np.sign(graded) * np.abs(graded) ** (1.0 / max(gamma, 1e-6))
+    if contrast != 1.0 or bright:
+        graded = (graded - 0.5) * contrast + 0.5 + bright
+    # 基准用 tint 后的 out，不用原 rgb：以前 tint 先乘 weight、
+    # 末段混合又乘一次，阴影 tint 增量只有预期的 weight 倍
+    # （weight=0.25 时只剩 1/16）。hue/sat 分支同理已修。
+    return out + (graded - out) * weight
 
 
 def _apply_levels(rgb, params):
@@ -432,4 +442,7 @@ def color_correct(rgb, params):
     elif mode not in ("keep", None, ""):
         # match 需要参考帧统计，color_nodes 层处理/报错，这里不假装。
         raise ValueError("histogram_mode=%s 不在纯函数层处理" % mode)
-    return out
+    # 极端参数叠加（gain8+gamma0.1+contrast4 多段）会溢出 inf，
+    # 写帧量化时 astype 溢出出怪值。钳到有限大值，下游 clip 到
+    # 0..1 写出就是纯白，不出 NaN/inf。
+    return np.nan_to_num(out, nan=0.0, posinf=1e6, neginf=-1e6)

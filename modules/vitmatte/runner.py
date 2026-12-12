@@ -148,7 +148,7 @@ def main():
     # 四舍五入量化：以前截断，alpha=0.999 存成 254、0.5 存成
     # 127，整幅系统性偏暗一档（第2轮数值核对）。
     Image.fromarray(
-        np.clip(np.round(alpha * 255), 0, 255).astype(np.uint8)).save(out)
+        np.clip(np.round(alpha * 255), 0, 255).astype(np.uint8)).save(out, compress_level=1)
     result = {
         "ok": True, "alpha": out,
         "trimap_band": trimap_band_width(core_erode, outer_dilate)}
@@ -173,7 +173,7 @@ def _despill_image(img, alpha, strength_percent, alpha_out_path):
     base, _ = os.path.splitext(alpha_out_path)
     path = base + "_despilled.png"
     Image.fromarray(
-        np.clip(np.round(rgb), 0, 255).astype(np.uint8)).save(path)
+        np.clip(np.round(rgb), 0, 255).astype(np.uint8)).save(path, compress_level=1)
     return path
 
 
@@ -211,13 +211,32 @@ def _load_model(model_path):
         fail("不认识这个 ViTMatte 权重文件：%s\n"
              "只支持目录里的 ViTMatte_S_DIS.pth / ViTMatte_B_DIS.pth，"
              "别的权重请按这两个名字放。" % model_path)
+    # 结构本地构造，绝不联网：以前 from_pretrained(config_id)
+    # 会把整套权重从 HF 下载一遍再被本地 .pth 覆盖，离线机
+    # 直接失败、在线机白下几百 MB，与“下载一次后全程离线”
+    # 冲突。small 就是 VitMatteConfig 默认值；base 按官方
+    # hustvl/vitmatte-base-composition-1k 的 config.json 写死
+    # 差异项（hidden 768、backbone 覆盖项），其余走默认。
     try:
-        processor = VitMatteImageProcessor.from_pretrained(config_id)
-        model = VitMatteForImageMatting.from_pretrained(config_id)
-    except Exception as e:  # noqa: BLE001 - 要给用户一句能看懂的联网提示
-        fail("下载 ViTMatte 模型结构失败（要联网从 %s 拉配置）：\n%s\n"
-             "没网时请把整个模型目录（含 config.json）放到 models/vitmatte/ 里，"
-             "再用目录方式加载。" % (config_id, e))
+        from transformers import VitMatteConfig
+        if "base" in config_id:
+            config = VitMatteConfig(
+                hidden_size=768,
+                backbone_config={
+                    "image_size": 512, "model_type": "vitdet",
+                    "num_channels": 4, "out_features": ["stage12"],
+                    "out_indices": [12],
+                    "residual_block_indices": [2, 5, 8, 11],
+                    "use_relative_position_embeddings": True,
+                    "window_block_indices": [0, 1, 3, 4, 6, 7, 9, 10],
+                    "window_size": 14,
+                })
+        else:
+            config = VitMatteConfig()
+        processor = VitMatteImageProcessor()
+        model = VitMatteForImageMatting(config)
+    except Exception as e:  # noqa: BLE001 - 结构构造失败也要说人话
+        fail("ViTMatte 模型结构构造失败：%s\n%s" % (config_id, e))
     try:
         state = torch.load(model_path, map_location="cpu", weights_only=True)
     except Exception as e:  # noqa: BLE001 - 权重损坏也要说人话
@@ -229,9 +248,10 @@ def _load_model(model_path):
         fail("权重文件装不进模型结构：%s\n%s\n"
              "可能是下了个别的模型的权重（比如 S 的权重配了 B 的结构），"
              "删掉重下一次。" % (model_path, e))
-    if missing:
-        fail("权重文件和模型结构对不上，缺了这些层：%s\n"
-             "可能下错了版本，删掉重下一次。" % (missing[:5],))
+    if missing or unexpected:
+        fail("权重文件和模型结构对不上，缺了这些层：%s，多了这些层：%s\n"
+             "可能下错了版本，删掉重下一次。"
+             % (missing[:5], unexpected[:5]))
     return processor, model
 
 

@@ -139,9 +139,9 @@ def _write_frame(path, rgb, alpha):
     data = np.clip(np.round(rgb * 255.0), 0, 255).astype(np.uint8)
     if alpha is not None:
         a = np.clip(np.round(alpha * 255.0), 0, 255).astype(np.uint8)
-        Image.fromarray(np.dstack([data, a]), "RGBA").save(path)
+        Image.fromarray(np.dstack([data, a]), "RGBA").save(path, compress_level=1)
     else:
-        Image.fromarray(data, "RGB").save(path)
+        Image.fromarray(data, "RGB").save(path, compress_level=1)
     return clipped
 
 

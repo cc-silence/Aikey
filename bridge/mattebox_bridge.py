@@ -92,7 +92,12 @@ def do_import_video(params):
     loader_params = {k: v for k, v in params.items()
                      if k not in ("start_frame", "end_frame")}
     # 原地应用：先写到旁边临时目录再换回来，避免边读边写同一批文件。
-    staging = info["frame_dir"] + ".loader-%d" % _os.getpid()
+    import tempfile as _tempfile
+    # 唯一暂存名：以前固定 .loader-<pid>，预存同名目录里的文件
+    # 会被搬进帧目录、目录被递归删（第2轮实测）。
+    staging = _tempfile.mkdtemp(
+        prefix=_os.path.basename(info["frame_dir"]) + ".loader-",
+        dir=_os.path.dirname(info["frame_dir"]) or ".")
     import shutil as _shutil
     try:
         applied = apply_loader(loader_params, source, staging,
@@ -316,6 +321,15 @@ def _run_task(req_id, method, fn, params, task):
     """
     response = None
     try:
+        # stop 竞态兜底：stopTask 若在占位后、thread 赋值前进来，
+        # 会清槽并置 finished；这里发现就直接收尾不真跑，避免
+        # 槽已空但任务照样启动、与下一个长任务并发。
+        if task["finished"].is_set() or task["stop_event"].is_set():
+            task["outcome"] = "stopped"
+            response = {"id": req_id, "ok": False, "error": {
+                "code": "TASK_STOPPED",
+                "message": "任务还没开始就被停止了。"}}
+            return
         result = normalize_result(fn(params), params)
         task["outcome"] = "ok"  # D-6：先写 outcome 再发回包
         response = {"id": req_id, "ok": True, "result": result}

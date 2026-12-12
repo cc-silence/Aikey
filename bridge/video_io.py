@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 
 from common import (
@@ -75,7 +76,17 @@ def _staging_dir(frame_dir):
     import glob
     import shutil
     for stale in glob.glob(glob.escape(frame_dir) + ".staging-*"):
-        if os.path.isdir(stale):
+        # 只清自己留下的 .staging-<pid数字>，且里面只有帧文件：
+        # 用户的 clip_frames.staging-important 这种相邻目录以前
+        # 会被递归删掉（第2轮实测，破坏性）。
+        suffix = stale.rsplit(".staging-", 1)[-1]
+        if not suffix.isdigit() or not os.path.isdir(stale):
+            continue
+        try:
+            names = os.listdir(stale)
+        except OSError:
+            continue
+        if all(re.fullmatch(r"frame_\d+\.png", n) for n in names):
             shutil.rmtree(stale, ignore_errors=True)
     staging = frame_dir + ".staging-%d" % os.getpid()
     try:
@@ -144,10 +155,11 @@ def _copy_sequence_frame_proxy(src, dest, proxy):
     factor = 2 if proxy == "half" else 4
     try:
         with Image.open(src) as img:
-            img = img.convert("RGB")
+            # 带 Alpha 的帧代理后保留 Alpha，别 convert("RGB") 丢掉。
+            img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
             img.resize((max(1, img.width // factor),
                         max(1, img.height // factor)),
-                       Image.LANCZOS).save(dest)
+                       Image.LANCZOS).save(dest, compress_level=1)
     except Exception as e:
         raise BridgeError(
             "SEQUENCE_PROXY_FAILED",
@@ -160,7 +172,9 @@ def _natural_key(name):
     以前纯字典序，frame_10 排在 frame_2 前面，没补零的序列
     导进来帧序是乱的，抠出来全程跳帧还不报错（第二轮实测）。"""
     import re
-    return [int(part) if part.isdigit() else part
+    # 数字段用 (长度, 字符串) 比大小，不 int()：5000 位数字
+    # 文件名会撞 Python int 转换上限报错。
+    return [(1, len(part), part) if part.isdigit() else (0, 0, part)
             for part in re.split(r"(\d+)", name)]
 
 
@@ -337,10 +351,13 @@ def _import_image_sequence(params, seq_files, path):
         _missing = (_nums[-1] - _nums[0] + 1) - len(_nums) \
             if _nums == sorted(_nums) else 0
         if _missing > 0:
-            _seq_warning = ("序列文件名中间缺了 %d 个号，导入时按"
+            _gap_warning = ("序列文件名中间缺了 %d 个号，导入时按"
                             "现有文件顺序重编号了，后面的帧会往前挪，"
                             "和原片时间对不上。缺帧先补齐再导。"
                             % _missing)
+            # 两条警告都要留：以前缺号警告覆盖了忽略文件警告。
+            _seq_warning = ((_seq_warning + " ") if _seq_warning else "") \
+                + _gap_warning
     _validate_sequence_frames(chosen)
     frame_dir = os.path.join(os.path.dirname(base_dir) or ".", stem + "_frames")
     # 第三轮：序列导入也要锁 + 暂存区（以前只有视频解帧有锁）——

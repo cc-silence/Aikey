@@ -78,7 +78,9 @@ def do_apply_refined(params):
     # 精修帧一起删掉。正常界面里 refined/ 和 refined_merged/ 是
     # 两个目录，撞上说明目录选错了，直接讲清楚。
     _merged_abs = os.path.normcase(os.path.realpath(merged_dir))
-    for _src in matte_files + refined_files:
+    _fg_early = _expand_pattern(params.get("fg_pattern") or "") \
+        if params.get("fg_pattern") else []
+    for _src in matte_files + refined_files + _fg_early:
         if os.path.normcase(os.path.realpath(os.path.dirname(_src))) == _merged_abs:
             raise BridgeError(
                 "PARAM_INVALID",

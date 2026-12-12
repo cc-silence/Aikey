@@ -20,7 +20,9 @@ from task_control import _set_partial, _task_paused, current_stop_event
 # 老测试/老代码从这里 import 它，下面重新导出一行，不用改调用方。
 from apply_refined import do_apply_refined  # noqa: F401,E402
 
-_PREFIX_BAD = set('/\\:*?"<>|')
+_PREFIX_BAD = set('/\\:*?"<>|%[]')
+_WIN_RESERVED = {"CON", "PRN", "AUX", "NUL"} | \
+    {"COM%d" % i for i in range(1, 10)} | {"LPT%d" % i for i in range(1, 10)}
 
 
 def _validate_export_params(params):
@@ -62,7 +64,8 @@ def _validate_export_params(params):
             or any(c in _PREFIX_BAD for c in prefix)
             or any(ord(c) < 32 or ord(c) == 127 for c in prefix)
             or prefix != prefix.strip() or prefix.endswith(".")
-            or len(prefix.encode("utf-8")) > 100):
+            or len(prefix.encode("utf-8")) > 100
+            or prefix.split(".")[0].upper() in _WIN_RESERVED):
         # 控制字符/换行、首尾空格、结尾的点在 Windows 上会被系统
         # 改名或直接拒绝；前缀太长写文件时才炸 ENAMETOOLONG。
         raise BridgeError("EXPORT_BAD_PREFIX",
@@ -133,7 +136,9 @@ def do_export(params):
         _check_str(fg_pattern, "前景序列路径", code="EXPORT_NO_INPUT")
     if alpha_pattern is not None:
         _check_str(alpha_pattern, "alpha 序列路径", code="EXPORT_NO_INPUT")
-    if not fg_pattern or not alpha_pattern:
+    # 两路输入都空先报没输入，别让导出目录为空的错把它盖住
+    # （单导一边时另一边为空是合法的，下面按勾选再判）。
+    if not fg_pattern and not alpha_pattern:
         raise BridgeError("EXPORT_NO_INPUT",
                           "导出没有输入：先在抠像页跑出前景 + alpha 序列再导出。")
     fmt, out_dir, prefix, fps, dwa, bit_depth, compression = \
@@ -146,6 +151,13 @@ def do_export(params):
     if not export_fg and not export_alpha:
         raise BridgeError("EXPORT_NOTHING_SELECTED",
                           "前景和 alpha 都没勾：至少勾一个再导出。")
+    # 只要求真正要导的那边有输入：单导前景时 alpha_pattern
+    # 为空不该报没输入（以前两路都必填，单导承诺落空）。
+    need_fg = export_fg or fmt != "png_sequence"
+    need_alpha = export_alpha or fmt != "png_sequence"
+    if (need_fg and not fg_pattern) or (need_alpha and not alpha_pattern):
+        raise BridgeError("EXPORT_NO_INPUT",
+                          "导出没有输入：先在抠像页跑出前景 + alpha 序列再导出。")
     if fmt in ("exr_sequence", "prores4444") and not (export_fg and export_alpha):
         raise BridgeError(
             "EXPORT_NEEDS_BOTH",
@@ -274,8 +286,11 @@ def _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
         result = {"files": [out_path], "frames": len(fg_files), "fps": fps,
                   "out_path": out_path}
     elif fmt == "png_sequence":
-        fg_files = _slice(_expand_pattern(fg_pattern))
-        al_files = _slice(_expand_pattern(alpha_pattern))
+        # 单导一边时另一边连展开/切片都不做：alpha 只有 1 帧、
+        # 入点在第 2 帧时只导前景不该被 alpha 的范围卡住。
+        fg_files = _slice(_expand_pattern(fg_pattern)) if export_fg else []
+        al_files = _slice(_expand_pattern(alpha_pattern)) \
+            if export_alpha else []
         # B20：只导一边时别查另一边——以前 _check_sequences 要求两路
         # 都在，alpha 损坏/尺寸不对也会让“只导前景”失败，违背单导承诺。
         if export_fg:
@@ -288,6 +303,20 @@ def _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
             _check_sequences(fg_files, al_files, fg_pattern, alpha_pattern)
         which = ("both" if export_fg and export_alpha
                  else "fg" if export_fg else "alpha")
+        # 单导一边时另一边输入也要防覆盖：输出目录/前缀撞上
+        # alpha 输入名时以前直接把 alpha 源文件写掉（第2轮实测）。
+        _other = []
+        if which == "fg" and alpha_pattern:
+            _other = _expand_pattern(alpha_pattern)
+        elif which == "alpha" and fg_pattern:
+            _other = _expand_pattern(fg_pattern)
+        if _other:
+            _names = ["%s_%s_%04d.png" % (prefix, which, i)
+                      for i in range(len(fg_files or al_files))]
+            try:
+                exporters._check_no_output_overlap(_other, out_dir, _names)
+            except ValueError as e:
+                raise BridgeError("EXPORT_OVERLAP", str(e))
         written = exporters.write_png_sequence(
             fg_files, al_files, out_dir, prefix, which=which,
             stop_event=stop_event, pause_check=_task_paused)

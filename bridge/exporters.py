@@ -30,6 +30,8 @@ import os
 import subprocess
 import threading
 
+from process_tools import _remove_quiet
+
 
 class ExportStopped(Exception):
     """导出被用户点了停止：written 是停下来之前已写出的帧数。
@@ -490,10 +492,18 @@ def _pattern_files(pattern):
     if "%" not in pattern:
         return [pattern] if os.path.isfile(pattern) else []
     d, f = os.path.split(pattern)
-    files = glob.glob(os.path.join(
-        glob.escape(d), re.sub(r"%\d*d", "*", f)))
-    name_re = re.compile(
-        "^" + re.sub(r"%\d*d", lambda m: r"(\d+)", re.escape(f)) + "$")
+    # 同 common._expand_pattern：只有最后一个 %04d 是帧号占位，
+    # 前缀里的 %/[ ] 按字面 escape。
+    head, sep, tail = f.rpartition("%")
+    if sep and re.fullmatch(r"\d*d.*", tail, re.S):
+        m = re.match(r"(\d*d)(.*)", tail, re.S)
+        glob_name = glob.escape(head) + "*" + glob.escape(m.group(2))
+        name_re = re.compile(
+            "^" + re.escape(head) + r"(\d+)" + re.escape(m.group(2)) + "$")
+    else:
+        glob_name = glob.escape(f)
+        name_re = re.compile("^" + re.escape(f) + "$")
+    files = glob.glob(os.path.join(glob.escape(d), glob_name))
     files = [p for p in files if name_re.match(os.path.basename(p))]
     # 第三轮：按帧号数值排，不按字典序——过 9999 帧后 frame_10000
     # 字典序排在 frame_9999 前面，首帧号判断和帧序都会错。
@@ -761,6 +771,7 @@ def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25,
             "自带；如果是在源码模式跑，先装好 ffmpeg 再放进 PATH。"
         ) from e
     if result.returncode != 0:
+        _remove_quiet(out_path)  # 半截产物别留着冒充成品
         raise RuntimeError(
             "ffmpeg 导出 MP4 预览失败了，检查一下：1）ffmpeg 装了没 "
             "2）前景/alpha 路径对不对 3）两路帧数一样吗\n" + (result.stderr or "")[-500:]
@@ -842,6 +853,7 @@ def export_prores4444(fg_pattern, alpha_pattern, out_path, fps=25,
             "应该自带；如果是在源码模式跑，先装好 ffmpeg 再放进 PATH。"
         ) from e
     if result.returncode != 0:
+        _remove_quiet(out_path)  # 半截产物别留着冒充成品
         raise RuntimeError(
             "ffmpeg 导出 ProRes 失败了，检查一下：1）ffmpeg 装了没 "
             "2）前景/alpha 路径对不对 3）两路帧数一样吗\n" + (result.stderr or "")[-500:]

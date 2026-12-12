@@ -308,15 +308,41 @@ def _validate_connections(connections, node_types):
                 path.pop()
 
 
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff",
+               ".webp", ".gif"}
+
+
 def _files_decodable(files):
-    """结果文件真解码一遍：坏图（文本改名/截断）以前只查存在，
-    打开工程仍标 done，下游才炸。Pillow 没装时无法验，不拦
-    （桥环境正常带 Pillow；没装时其它节点也跑不了）。"""
+    """结果文件抽查解码：坏图（文本改名/截断）以前只查存在，
+    打开工程仍标 done，下游才炸。只解图片扩展名，抽首/中/尾
+    三帧（全解码 250 帧要十几秒，还堵住 stop/pause 队列）；
+    ProRes/MP4/EXR Pillow 解不出来，以前一律误标脏——这类
+    只查存在且非空（存在已由调用方查）。Pillow 没装时无法
+    验，不拦。"""
+    images = [f for f in files
+              if os.path.splitext(f)[1].lower() in _IMAGE_EXTS]
+    for path in files:
+        try:
+            if os.path.getsize(path) == 0:
+                return False
+        except OSError:
+            return False
+    if not images:
+        return True
     try:
         from PIL import Image
     except ImportError:
         return True
-    for path in files:
+    # 逐帧验文件头（Image.open 只读头，不全解码）：中间坏帧
+    # 以前抽样抽不到就标 done（第2轮实测 7 帧坏第2帧放行）。
+    for path in images:
+        try:
+            with Image.open(path) as img:
+                img.verify()
+        except Exception:
+            return False
+    sample = {images[0], images[len(images) // 2], images[-1]}
+    for path in sample:
         try:
             with Image.open(path) as img:
                 img.load()

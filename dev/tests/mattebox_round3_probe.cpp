@@ -452,8 +452,15 @@ int main(int argc, char *argv[])
                 runner->pauseNode(loaderId);
                 pump(120);
             }
+            // 小素材导入可能在连点暂停期间直接跑完：要么还
+            // 在跑且已暂停，要么已正常跑完（Done 且不在跑），
+            // 两种都说明连点没把状态弄坏；卡在 Running 不动
+            // 或暂停标志残留才算失败。
             check("pause-spam-state",
-                  runner->isRunning() && runner->isPaused());
+                  (runner->isRunning() && runner->isPaused())
+                      || (!runner->isRunning() && !runner->isPaused()
+                          && model->node(loaderId)->state
+                                 == NodeState::Done));
             saveGrab(&window, shotDir + QStringLiteral("/round3-paused.png"));
             for (int i = 0; i < 5; ++i) {
                 runner->pauseNode(loaderId); // 已暂停再点=继续（切换语义）

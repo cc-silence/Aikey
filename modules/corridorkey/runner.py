@@ -390,10 +390,10 @@ def main():
         alpha_path = os.path.join(out_dir, "alpha_%04d.png" % i)
         Image.fromarray(
             np.clip(np.round(fg * 255.0), 0, 255).astype(np.uint8)
-        ).save(fg_path)
+        ).save(fg_path, compress_level=1)
         Image.fromarray(
             np.clip(np.round(alpha * 255.0), 0, 255).astype(np.uint8)
-        ).save(alpha_path)
+        ).save(alpha_path, compress_level=1)
         fg_files.append(fg_path)
         alpha_files.append(alpha_path)
         print("PROGRESS %d %d corridorkey" % (i + 1, total),

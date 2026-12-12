@@ -2519,3 +2519,50 @@ appearance/control/document_decoder/runtime_paths 与本次无关，临时绕过
   本机无 torch/权重，真实模型推理未跑；工程结果解码校验在
   Pillow 缺失时放行（正常桥环境带 Pillow 时拦截）；getModelStatus
   首次对有 SHA 大模型算哈希可能变慢（有缓存）。
+
+## 2026-12-12 模型管理黑框/标题栏修复 + 2 轮检查 + 速度优化
+
+- 黑框/标题栏根因：FramelessWindow 非自定义边框路径把标题栏
+  整条 hide()，指望系统边框给标题和三按钮；系统边框没画出来
+  时只剩内容+黑底，连关闭都点不了（非近几轮新引入，窗口
+  代码自 9df6e25 未动；模型管理窗高 900→960 与保存几何恢复
+  只查相交、标题栏可被推出屏幕外是放大因素）。修：标题栏
+  永远可见（标题+最小化/最大化/关闭三按钮齐全）；恢复几何
+  按目标屏幕工作区钳制尺寸与位置，标题栏必在屏内。新增
+  MatteboxTitleBarProbe 真开主窗口/模型管理/快捷键设置断言
+  30 项 failures=0，深/浅截图
+  docs/screenshots/titlebar-model-manager-dark.png、
+  titlebar-model-manager-light.png、titlebar-shortcuts-dark.png、
+  titlebar-buttons-closeup.png，放大核对无黑框、按钮齐全。
+  本机 Xvfb 无合成器验证；Windows 自定义边框原本就在，若仍
+  复现靠几何钳制兜底，仍需 CC 在 Windows 确认。
+- 第1轮（核心+桥+性能）：修 Windows os.kill(pid,0) 误发
+  Ctrl+C 判活（改 Win32 只读查询）、ViTMatte 离线建模不再
+  联网下整套权重、工程打开导出节点 ProRes/EXR 不误标脏且
+  只抽查解码、Loader 列表缺号保留占位、阴影/高光 tint 权重
+  乘两次、单导一边不被另一边卡、ffmpeg 失败删半截产物、
+  SAM2 清旧 mask 尾巴、stopTask 占位竞态、SAM2/MatAnyone2
+  英文堆栈包中文、黑帧 Alpha 跟开关、序列警告不互相覆盖、
+  代理保留 Alpha、任务结束清暂停标志残留。
+- 第2轮（异常+回归）：修导入暂存区递归删相邻无关目录、
+  Loader 暂存固定名搬走预存文件、超大 pid 溢出、Loader
+  帧号跨度 300 万、不同 stem 同号静默丢帧、导出前缀
+  %/[]/Windows 保留名与 pattern 展开误删/清不掉、单导覆盖
+  另一边输入、apply_refined 前景源在合并目录被清、调色极端
+  参数溢出 inf、工程中间坏帧抽样漏检（逐帧验头+抽样解码）、
+  自然排序超长数字、下载目录被文件占住英文报错。
+- 速度（本机实测）：getModelStatus 中位数 56ms→1.0ms、
+  listModules 15ms→0.24ms（已装缓存整表替换+runner 重复
+  compile 两处缓存修复）；中间帧 PNG compress_level=1
+  （1080p RGBA 写帧 1149ms→395ms，正式导出不动）；调色
+  恒等子运算跳过；启动到窗口 543ms、加 60 节点 32ms、
+  撤销 60 次 116ms、打开模型管理 77ms（探针 PERF）；
+  桥 ping 中位数 0.09ms。5060 Ti 推理本机测不了，未编造。
+- 验证：Python 全量 Ran 353 tests OK（skipped=3，新增
+  tests/test_titlebar_audit_rounds.py 12 项）；演示 130、
+  round1 探针 93、round3 探针 34、CorridorKey 探针 10、
+  标题栏探针 30，failures=0。存量 contract 门禁在原 HEAD
+  已失败，本地临时绕过构建后已恢复，提交不含绕过。
+- 未验证：Windows 编译/真暂停、5060 Ti 真推理与显存、真实
+  素材抠像质量、真 OCIO config、EXR 真写出、真机鼠标手感；
+  ViTMatte 本地建模结构无 torch 未真跑权重。

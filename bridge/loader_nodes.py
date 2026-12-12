@@ -269,6 +269,30 @@ def _source_files(params):
                     "没法确定用哪份。只留一份再导入。"
                     % (number, seen[key], path))
             seen[key] = path
+        # 列表路径也要保留缺号占位，和 pattern 路径一致：以前
+        # [frame_0000, frame_0002] 直接返回两帧静默重编号，
+        # missing_frames 策略根本没机会生效，下游帧号全错位。
+        numbered = []
+        stems = set()
+        for path in files:
+            match = re.search(r"(\d+)\.[^.]+$",
+                              os.path.basename(path))
+            if not match or len(match.group(1)) > 9:
+                numbered = None
+                break
+            stems.add(os.path.basename(path)[:match.start(1)])
+            numbered.append((int(match.group(1)), path))
+        if numbered and len(numbered) > 1 and len(stems) == 1:
+            numbered.sort()
+            span = numbered[-1][0] - numbered[0][0] + 1
+            if span > 1000000:
+                raise BridgeError(
+                    "PARAM_INVALID",
+                    "源序列帧号跨度太大（%d 帧）：文件名帧号可能写错了，"
+                    "检查素材命名再导入。" % span)
+            by_number = dict(numbered)
+            return [by_number.get(n) for n in range(
+                numbered[0][0], numbered[-1][0] + 1)]
         return list(files)
     pattern = params.get("input_pattern") or ""
     if not pattern and params.get("frame_dir"):
@@ -383,7 +407,10 @@ def _transform_frame(src, dest, lp, black_size, verified=False):
             # 黑帧也要按 pixel_aspect 缩放后的尺寸，和真帧一致，
             # 不然一串帧里黑帧尺寸对不上。
             width = max(1, int(round(width * lp["pixel_aspect"])))
-        Image.new("RGBA", (width, height), (0, 0, 0, 0)).save(dest)
+        # 黑帧 Alpha 跟开关走：纯色 Alpha 开时黑帧也要不透明，
+        # 反转时全透明变全不透明，别写死 0。
+        _alpha = 255 if (lp["make_alpha_solid"] or lp["invert_alpha"]) else 0
+        Image.new("RGBA", (width, height), (0, 0, 0, _alpha)).save(dest, compress_level=1)
         return 0.0
     if not needs_pixels:
         if not verified:
@@ -397,7 +424,7 @@ def _transform_frame(src, dest, lp, black_size, verified=False):
                 if img.format == "PNG":
                     shutil.copyfile(src, dest)
                 else:
-                    img.save(dest, format="PNG")
+                    img.save(dest, format="PNG", compress_level=1)
         except BridgeError:
             raise
         except Exception as e:
@@ -441,7 +468,7 @@ def _transform_frame(src, dest, lp, black_size, verified=False):
     if lp["pixel_aspect"] != 1.0:
         new_width = max(1, int(round(image.width * lp["pixel_aspect"])))
         image = image.resize((new_width, image.height), Image.LANCZOS)
-    image.save(dest)
+    image.save(dest, compress_level=1)
     return clipped
 
 

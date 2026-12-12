@@ -94,20 +94,28 @@ def main():
     except ImportError as e:
         fail("MatAnyone2 没装好：%s\n装法：git clone https://github.com/pq-yang/MatAnyone2，"
              "进目录 pip install -e .，再把 matanyone2 装进 modules/matanyone2/ 的环境里。" % e)
-    processor = MatAnyone2.from_pretrained(model_path)
+    try:
+        processor = MatAnyone2.from_pretrained(model_path)
+    except Exception as e:  # noqa: BLE001 - 英文堆栈用户看不懂，包中文
+        fail("MatAnyone2 模型加载失败：%s\n权重可能下坏了，删掉重下一次；"
+             "显存不够也会这样。" % e)
     # process_video 是黑盒，一帧一帧的进度拿不到：只发开始和结束，
     # 界面显示“正在抠像…”不定进度，别假装有逐帧进度。
     print("PROGRESS 0 1 matanyone2", file=sys.stderr, flush=True)
-    fg_path, alpha_path = processor.process_video(
-        input_path=video,
-        mask_path=mask,
-        output_path=out_dir,
-        n_warmup=warmup,
-        r_erode=erode,
-        r_dilate=dilate,
-        save_image=True,
-        max_size=max_size,
-    )
+    try:
+        fg_path, alpha_path = processor.process_video(
+            input_path=video,
+            mask_path=mask,
+            output_path=out_dir,
+            n_warmup=warmup,
+            r_erode=erode,
+            r_dilate=dilate,
+            save_image=True,
+            max_size=max_size,
+        )
+    except Exception as e:  # noqa: BLE001 - 英文堆栈用户看不懂，包中文
+        fail("MatAnyone2 抠像跑失败了：%s\n常见原因：显存不够"
+             "（降 max_size 或换短一点的段）、素材/mask 尺寸对不上。" % e)
     import glob
     import re
     # R14-4：out_dir 里可能有视频名带的 [ ] * ?，先 escape 目录部分。
@@ -202,12 +210,12 @@ def _temporal_smooth(alpha_files, strength):
         cur = load(1)
         # 首尾帧：和唯一的邻居取平均——把自己也放进平均里，
         # (自己+邻居)/2，跟中间帧 (前+后)/2 是一样的算法。
-        Image.fromarray(blend(prev, [prev, cur])).save(tmp_files[0], format="PNG")
+        Image.fromarray(blend(prev, [prev, cur])).save(tmp_files[0], format="PNG", compress_level=1)
         for i in range(1, n - 1):
             nxt = load(i + 1)
-            Image.fromarray(blend(cur, [prev, nxt])).save(tmp_files[i], format="PNG")
+            Image.fromarray(blend(cur, [prev, nxt])).save(tmp_files[i], format="PNG", compress_level=1)
             prev, cur = cur, nxt
-        Image.fromarray(blend(cur, [prev, cur])).save(tmp_files[n - 1], format="PNG")
+        Image.fromarray(blend(cur, [prev, cur])).save(tmp_files[n - 1], format="PNG", compress_level=1)
         for tmp, dst in zip(tmp_files, alpha_files):
             os.replace(tmp, dst)
     finally:
@@ -220,4 +228,10 @@ def _temporal_smooth(alpha_files, strength):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001 - 英文堆栈用户看不懂，包中文
+        fail("MatAnyone2 抠像跑失败了：%s\n常见原因：显存不够（换小一档模型/"
+             "降分辨率）、权重下坏了（删掉重下）。" % e)

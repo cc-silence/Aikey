@@ -328,7 +328,15 @@ FramelessWindow::FramelessWindow(QWidget *logicalParent)
         m_agent->setHitTestVisible(m_titleBar->pinButton,true);
         m_agent->setHitTestVisible(m_titleBar->themeButton,true);
         m_agent->setHitTestVisible(m_titleBar->paletteButton,true);
-    }else m_titleBar->hide();
+    }
+    // 标题栏永远可见，不再按边框模式整条藏掉（CC 2026-12-12：
+    // 模型管理黑框、标题栏和关闭/最小化/最大化按钮都没了）。
+    // 以前非自定义边框路径把标题栏 hide()，指望系统边框提供
+    // 标题和按钮；没有窗口管理器、系统边框没画出来或被环境
+    // 吃掉时，窗口就只剩内容和一圈黑底，用户连关都关不掉。
+    // 窗口内标题栏是唯一保证：标题文字 + 三按钮在任何平台、
+    // 任何边框模式下都在。系统边框还在时最多多一条标题，
+    // 不会丢功能。
     connect(this,&QWidget::windowTitleChanged,m_titleBar,&TitleBar::setTitle);
     connect(m_titleBar->minimizeButton,&QAbstractButton::clicked,this,&FramelessWindow::showMinimized);
     connect(m_titleBar->maximizeButton,&QAbstractButton::clicked,this,&FramelessWindow::toggleMaximized);
@@ -379,9 +387,28 @@ void FramelessWindow::setStateKey(const QString &key,QSize restoreMinimum){
     m_savedState=static_cast<Qt::WindowStates>(settings.value("state",0).toInt())&~Qt::WindowMinimized;
     if(normal.isValid()){
         normal.setSize(normal.size().expandedTo(restoreMinimum));
-        bool intersects=false;
-        for(auto *screen:QGuiApplication::screens())if(screen->availableGeometry().intersects(normal)){intersects=true;break;}
-        if(!intersects&&QGuiApplication::primaryScreen())normal.moveTopLeft(QGuiApplication::primaryScreen()->availableGeometry().topLeft()+QPoint(30,30));
+        // 恢复几何必须把标题栏留在屏幕内（CC 2026-12-12 模型
+        // 管理标题栏没了）：以前只查“和某个屏幕相交”，保存位置
+        // 顶边在屏幕上方、或窗口比工作区还高时照样恢复，标题
+        // 栏和三按钮被推出屏幕外，只剩内容和黑框。现在按窗口
+        // 中心所在屏幕的工作区钳制：尺寸不超过工作区，顶边不
+        // 高于工作区顶，左右至少留一段标题栏可抓。
+        QScreen *target=nullptr;
+        for(auto *screen:QGuiApplication::screens())
+            if(screen->availableGeometry().contains(normal.center())){target=screen;break;}
+        if(!target)
+            for(auto *screen:QGuiApplication::screens())
+                if(screen->availableGeometry().intersects(normal)){target=screen;break;}
+        if(!target)target=QGuiApplication::primaryScreen();
+        if(target){
+            const QRect available=target->availableGeometry();
+            normal.setSize(normal.size().boundedTo(available.size()));
+            const int grab=120;
+            normal.moveLeft(qBound(available.left()-normal.width()+grab,
+                                   normal.left(),available.right()-grab));
+            normal.moveTop(qBound(available.top(),normal.top(),
+                                  qMax(available.top(),available.bottom()-60)));
+        }
         setGeometry(normal);
         m_normalPlacement=normal;
     }

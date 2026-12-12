@@ -229,7 +229,7 @@ def do_sam2_track(params):
                     with Image.open(mask_path) as img:
                         if img.size != (target_w, target_h):
                             img.resize((target_w, target_h),
-                                       Image.NEAREST).save(mask_path)
+                                       Image.NEAREST).save(mask_path, compress_level=1)
         except BridgeError:
             raise  # 停止（TASK_STOPPED）原样上抛，别报成放大失败
         except Exception as e:  # noqa: BLE001 - 放大失败不能静默出半尺寸 mask

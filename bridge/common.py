@@ -92,18 +92,37 @@ def module_dir(module):
     return os.path.join(MODULES_DIR, module)
 
 
+_module_installed_cache = {}
+
+
 def module_installed(module):
     """模块装没装：runner.py 在、非空、且能解析（空文件/坏语法
-    以前也报已装，进 runner 才炸）。"""
+    以前也报已装，进 runner 才炸）。
+    结果按 (路径,大小,mtime) 缓存：getModelStatus 对 19 个模型
+    各问一次，以前每次都重读+compile runner.py，单次状态查询
+    中位数 56ms；文件变了缓存自动失效。"""
     path = os.path.join(module_dir(module), "runner.py")
     try:
-        if os.path.getsize(path) == 0:
-            return False
-        with open(path, "r", encoding="utf-8") as handle:
-            compile(handle.read(), path, "exec")
-    except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+        st = os.stat(path)
+        key = (path, st.st_size, st.st_mtime_ns)
+    except OSError:
         return False
-    return True
+    cached = _module_installed_cache.get(key)
+    if cached is not None:
+        return cached
+    try:
+        if st.st_size == 0:
+            result = False
+        else:
+            with open(path, "r", encoding="utf-8") as handle:
+                compile(handle.read(), path, "exec")
+            result = True
+    except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+        result = False
+    for old in [k for k in _module_installed_cache if k[0] == path]:
+        del _module_installed_cache[old]
+    _module_installed_cache[key] = result
+    return result
 
 
 def model_path(model):
@@ -311,13 +330,20 @@ def _expand_pattern(pattern):
         # glob 会把它们当通配符，文件明明在却一个都找不回来。
         # 只 escape 目录，文件名里的 %04d 还是要换成 *。
         d, f = os.path.split(pattern)
-        glob_pattern = os.path.join(
-            glob.escape(d), re.sub(r"%\d*d", "*", f))
-        files = glob.glob(glob_pattern)
-        # 注意：re.sub 的替换串里 \d 会报 bad escape，必须用函数替换，
-        # 返回值才按原样用。
-        name_re = re.compile(
-            "^" + re.sub(r"%\d*d", lambda m: r"(\d+)", re.escape(f)) + "$")
+        # 只有最后一个 %04d 是帧号占位；前缀里自带的 %/[ ] 是
+        # 字面字符，要 escape，不然 clip%04d 前缀会误删
+        # clip1234_fg_0007、clip[ab] 前缀的旧帧又清不掉。
+        head, sep, tail = f.rpartition("%")
+        if sep and re.fullmatch(r"\d*d.*", tail, re.S):
+            m = re.match(r"(\d*d)(.*)", tail, re.S)
+            glob_name = glob.escape(head) + "*" + glob.escape(m.group(2))
+            name_re = re.compile(
+                "^" + re.escape(head) + r"(\d+)"
+                + re.escape(m.group(2)) + "$")
+        else:
+            glob_name = glob.escape(f)
+            name_re = re.compile("^" + re.escape(f) + "$")
+        files = glob.glob(os.path.join(glob.escape(d), glob_name))
         files = [p for p in files
                  if name_re.match(os.path.basename(p))]
         # 第三轮：不能按文件名字典序排——帧数过 9999 后文件名变 5 位，

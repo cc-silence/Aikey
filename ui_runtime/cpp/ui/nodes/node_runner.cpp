@@ -588,6 +588,11 @@ void NodeRunner::setRunning(const QString &nodeId)
 {
     const bool was = isRunning();
     m_runningNodeId = nodeId;
+    // 任务结束（跑完/失败/取消）必须清暂停标志：连点暂停时
+    // 任务可能在暂停确认回来前就跑完，标志残留会让界面以为
+    // 还暂停着（Round3 探针实测 paused=1 running=0）。
+    if (nodeId.isEmpty())
+        m_paused = false;
     if (was != isRunning())
         emit runningChanged(isRunning());
 }

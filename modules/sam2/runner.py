@@ -60,6 +60,17 @@ def main():
         os.makedirs(out_dir, exist_ok=True)
     except OSError as e:
         fail("建不出 mask 输出目录：%s\n%s" % (out_dir, e))
+    # 清旧 mask 尾巴：重跑更短的片子时旧 mask_*.png 还在，
+    # 下游按 pattern 展开会把旧帧算进来错位。只清 mask_####.png
+    # 这一种自己的产物，不动目录里别的文件。
+    import glob as _glob
+    import re as _re
+    for _old in _glob.glob(os.path.join(_glob.escape(out_dir), "mask_*.png")):
+        if _re.fullmatch(r"mask_\d+\.png", os.path.basename(_old)):
+            try:
+                os.remove(_old)
+            except OSError:
+                pass
     # 提示校验放加载模型之前：以前是先加载 torch、建好 predictor 才发现
     # 没给点/框，白白等几十秒。现在先拦下来。
     points = payload.get("points") or None
@@ -152,7 +163,11 @@ def main():
         config = "configs/sam2.1/sam2.1_hiera_%s.yaml" % size
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print("设备：%s，模型：%s" % (device, model_path), file=sys.stderr)
-    predictor = build_sam2_video_predictor(config, model_path, device=device)
+    try:
+        predictor = build_sam2_video_predictor(config, model_path, device=device)
+    except Exception as e:  # noqa: BLE001 - 英文堆栈用户看不懂，包中文
+        fail("SAM2 模型建不起来：%s\n权重可能下坏了或和配置对不上，"
+             "删掉重下一次；显存不够也会这样，换小一档模型试试。" % e)
     with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16,
                                                 enabled=(device == "cuda")):
         state = predictor.init_state(video_path=frame_dir)
@@ -239,4 +254,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001 - 英文堆栈用户看不懂，包中文
+        fail("SAM2 跟踪跑失败了：%s\n常见原因：显存不够（换小一档模型/"
+             "降分辨率）、权重下坏了（删掉重下）。" % e)

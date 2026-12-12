@@ -26,6 +26,8 @@ import time
 import urllib.error
 import urllib.request
 
+from process_tools import _pid_alive
+
 CHUNK = 1024 * 64  # 64 KiB 一块：慢速滴流时进度别长时间停在 0
 # 同一个 .part 的写锁（跨任务对象）：取消后立刻重下会建新任务，
 # 旧线程手里还攥着刚读到的一块要写进 .part 保留断点；没有这把锁
@@ -458,13 +460,9 @@ class DownloadTask:
                     pid = int(lf.read().strip() or 0)
             except (OSError, ValueError):
                 pass
-            alive = False
-            if pid and pid > 0:
-                try:
-                    os.kill(pid, 0)
-                    alive = True
-                except OSError:
-                    alive = False
+            # 存活探测走 process_tools：Windows 上 os.kill(pid,0)
+            # 是发 Ctrl+C 不是探测，会误杀另一个 MatteBox。
+            alive = _pid_alive(pid)
             if alive and pid == os.getpid():
                 # R20：取消一个下载、立刻点同一个模型重下，旧线程还没
                 # 退出（卡在读数据上，最长 60 秒超时），锁还在自己
@@ -743,7 +741,14 @@ class DownloadManager:
                 self._maybe_start(task)
                 return task
             dest_dir = os.path.join(self.models_dir, model["module"])
-            os.makedirs(dest_dir, exist_ok=True)
+            try:
+                os.makedirs(dest_dir, exist_ok=True)
+            except OSError as e:
+                # models/<模块> 被同名文件占住时以前冒英文
+                # FileExistsError。讲中文，让用户删掉那个文件。
+                raise RuntimeError(
+                    "模型目录建不出来：%s\n%s\n这个位置可能被一个"
+                    "同名文件占住了，删掉它再点下载。" % (dest_dir, e))
             if task is None or task.status in ("done", "error", "cancelled"):
                 task = DownloadTask(model, dest_dir, on_progress=self.on_progress,
                                     on_done=self._task_finished)
@@ -807,7 +812,14 @@ class DownloadManager:
         if cached is not None:
             return cached
         result = check_installed(model, dest)
-        self._installed_cache = {key: result}
+        # 缓存按文件累积，不要整表替换：以前每次只留最后一个
+        # 模型，getModelStatus 轮询 19 个模型时每个带 SHA 的
+        # 已装模型都把前一个冲掉、每轮重算一遍大文件 SHA256
+        # （实测 getModelStatus 中位数 84ms）。同路径旧条目
+        # （大小/mtime 变了）清掉，缓存不会无限长。
+        self._installed_cache = {
+            k: v for k, v in self._installed_cache.items() if k[0] != dest}
+        self._installed_cache[key] = result
         return result
 
     def pause(self, model_id):
