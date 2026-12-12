@@ -1,0 +1,596 @@
+// 节点工作区工具栏/查看器交互/快捷键。工具列表按选中节点类型换，
+// 功能从老五页抽过来只留一份（打点/框选/画笔 trimap/导入动作/
+// 导出打开文件夹），业务仍走桥（NodeRunner），这里只改节点参数。
+
+#include "node_workspace.h"
+
+#include "node_canvas.h"
+#include "node_param_panel.h"
+#include "../pages/mattebox_compare_viewer.h"
+#include "../pages/mattebox_page_utils.h"
+#include "../pages/mattebox_timeline_bar.h"
+#include "../windows/mattebox_shortcuts.h"
+
+#include <QAbstractSpinBox>
+#include <QApplication>
+#include <QDesktopServices>
+#include <QDir>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QLineEdit>
+#include <QShortcut>
+#include <QUrl>
+
+namespace mattebox::nodes {
+namespace {
+
+MatteBoxToolItem tool(const char *id, const char *icon, const QString &label,
+                      const QString &tip, const QString &shortcut = QString(),
+                      bool enabled = true, bool checkable = true)
+{
+    return {QString::fromLatin1(id), QString::fromLatin1(icon), label, tip,
+            shortcut, enabled, checkable};
+}
+
+bool typingInInput()
+{
+    QWidget *focus = QApplication::focusWidget();
+    return qobject_cast<QLineEdit *>(focus)
+           || qobject_cast<QAbstractSpinBox *>(focus);
+}
+
+} // namespace
+
+void NodeWorkspace::setupToolsForNode(const NodeInstance *node)
+{
+    if (!node) {
+        m_viewer->setTools({});
+        return;
+    }
+    const QString type = node->typeId;
+    QList<MatteBoxToolItem> tools;
+    if (type == QStringLiteral("loader")) {
+        tools = {
+            tool("import-video", "import", QStringLiteral("选择视频"),
+                 QStringLiteral("打开文件对话框选 MP4 / MOV / AVI / MKV，"
+                                "填进这个导入节点的素材参数。"),
+                 QString(), true, false),
+            tool("import-sequence", "frames",
+                 QStringLiteral("导入图片序列"),
+                 QStringLiteral("选一个图片序列文件夹（PNG / JPG / EXR 帧，"
+                                "按文件名排序）。也可以直接把文件夹拖进来。"),
+                 QString(), true, false),
+            tool("detect-sequence", "file", QStringLiteral("序列识别"),
+                 QStringLiteral("检查已选文件夹里的序列帧：共几帧、"
+                                "首尾帧号、有没有缺帧。"),
+                 QString(), true, false),
+            tool("open-folder", "folder",
+                 QStringLiteral("打开素材文件夹"),
+                 QStringLiteral("在文件管理器里打开当前素材所在的文件夹。"),
+                 QString(), true, false),
+            tool("clear-material", "trash",
+                 QStringLiteral("清除已导入素材"),
+                 QStringLiteral("清掉这个节点的素材参数；磁盘上的文件不动，"
+                                "已跑出的结果保留但标脏。"),
+                 QString(), true, false),
+            tool("run", "play", QStringLiteral("开始导入"),
+                 QStringLiteral("只跑这个导入节点：解帧+帧映射。"),
+                 QStringLiteral("Ctrl+R"), true, false),
+        };
+    } else if (type == QStringLiteral("select")) {
+        tools = {
+            tool("point-fg", "circle-plus", QStringLiteral("前景点"),
+                 QStringLiteral("前景点：点一下在画面上打前景点（绿点）。"
+                                "左键按这个打，右键打背景点。")),
+            tool("point-bg", "circle-minus", QStringLiteral("背景点"),
+                 QStringLiteral("背景点：点一下在画面上打背景点（红点）。"
+                                "左键按这个打，右键打前景点。")),
+            tool("marquee", "marquee", QStringLiteral("框选"),
+                 QStringLiteral("在图上拖一个框，框住要抠的人。")),
+            tool("lasso", "lasso", QStringLiteral("套索"),
+                 QStringLiteral("套索拖出选区，按外接框存为框选"
+                                "（跟踪只接点/框）。")),
+            tool("hand", "hand", QStringLiteral("手形"),
+                 QStringLiteral("拖动平移画面（只在固定缩放时有效）。")),
+            tool("zoom", "zoom", QStringLiteral("放大镜"),
+                 QStringLiteral("左键放大一档，右键缩小一档。")),
+            tool("delete-point", "trash", QStringLiteral("删最后一个点"),
+                 QStringLiteral("删掉最近打的那一个点。"), QString(),
+                 true, false),
+            tool("clear-points", "x", QStringLiteral("清空点"),
+                 QStringLiteral("清空已打的全部点和框。"), QString(),
+                 true, false),
+            tool("run", "play", QStringLiteral("开始跟踪"),
+                 QStringLiteral("用已打的点/框跑全片跟踪，出硬 mask。"),
+                 QStringLiteral("Ctrl+R"), true, false),
+        };
+    } else if (type == QStringLiteral("matte")) {
+        tools = {
+            tool("brush", "brush", QStringLiteral("画笔"),
+                 QStringLiteral("在边缘上画确定前景（白）：精修节点跑时"
+                                "叠到 trimap 上。")),
+            tool("trimap", "trimap", QStringLiteral("trimap"),
+                 QStringLiteral("在边缘上画未知带（灰）。")),
+            tool("eraser", "eraser", QStringLiteral("橡皮"),
+                 QStringLiteral("擦掉画过的笔迹（恢复成未画过）。")),
+            tool("hand", "hand", QStringLiteral("手形"),
+                 QStringLiteral("拖动平移画面（只在固定缩放时有效）。")),
+            tool("zoom", "zoom", QStringLiteral("放大镜"),
+                 QStringLiteral("左键放大一档，右键缩小一档。")),
+            tool("run", "play", QStringLiteral("开始抠像"),
+                 QStringLiteral("只跑这个抠像节点。"),
+                 QStringLiteral("Ctrl+R"), true, false),
+        };
+    } else if (type == QStringLiteral("refine")) {
+        tools = {
+            tool("brush", "brush", QStringLiteral("边缘画笔"),
+                 QStringLiteral("在边缘上画：画过的地方算一定前景，"
+                                "精修时优先按画的算。"),
+                 QStringLiteral("B")),
+            tool("trimap", "trimap", QStringLiteral("trimap"),
+                 QStringLiteral("在边缘上画未知带（灰）：只让 ViTMatte "
+                                "重算画过的那条带。")),
+            tool("eraser", "eraser", QStringLiteral("橡皮"),
+                 QStringLiteral("擦掉画过的笔画，恢复成没画过。"),
+                 QStringLiteral("E")),
+            tool("eyedropper", "eyedropper", QStringLiteral("取色笔"),
+                 QStringLiteral("点画面读那一点的颜色（状态栏显示 RGB），"
+                                "给去溢色参考。")),
+            tool("hand", "hand", QStringLiteral("手形"),
+                 QStringLiteral("拖动平移画面（只在固定缩放时有效）。")),
+            tool("zoom", "zoom", QStringLiteral("放大镜"),
+                 QStringLiteral("左键放大一档，右键缩小一档。")),
+            tool("heal", "heal", QStringLiteral("细节修复"),
+                 QStringLiteral("细节修复（破洞/缺块补画）是 Phase 2，"
+                                "本版未接通。"),
+                 QStringLiteral("J"), false),
+            tool("run", "play", QStringLiteral("对这帧精修"),
+                 QStringLiteral("用 ViTMatte 精修选中的关键帧"
+                                "（参数里开了应用到全序列会合并全段）。"),
+                 QStringLiteral("Ctrl+R"), true, false),
+            tool("undo", "undo-2", QStringLiteral("撤销"),
+                 QStringLiteral("把这帧的 alpha 还原成精修之前。"),
+                 QString(), true, false),
+            tool("reset", "rotate-ccw", QStringLiteral("重置这帧"),
+                 QStringLiteral("恢复默认参数，删除这帧的精修结果。"),
+                 QString(), true, false),
+            tool("apply", "upload", QStringLiteral("应用到导出"),
+                 QStringLiteral("把精修应用到全序列并合并：精修过的帧"
+                                "用精修版，没修过的仍用原版。"),
+                 QString(), true, false),
+        };
+    } else if (type == QStringLiteral("export")) {
+        tools = {
+            tool("hand", "hand", QStringLiteral("手形"),
+                 QStringLiteral("拖动平移画面（只在固定缩放时有效）。")),
+            tool("zoom", "zoom", QStringLiteral("放大镜"),
+                 QStringLiteral("左键放大一档，右键缩小一档。")),
+            tool("run", "play", QStringLiteral("开始导出"),
+                 QStringLiteral("只跑这个导出节点。"),
+                 QStringLiteral("Ctrl+R"), true, false),
+            tool("open-folder", "folder",
+                 QStringLiteral("打开导出文件夹"),
+                 QStringLiteral("在文件管理器里打开导出目录。"),
+                 QString(), true, false),
+        };
+    } else {
+        // 色彩/合成节点：查看工具 + 运行。
+        tools = {
+            tool("eyedropper", "eyedropper", QStringLiteral("取色笔"),
+                 QStringLiteral("点画面读那一点的颜色（状态栏显示 RGB）。")),
+            tool("hand", "hand", QStringLiteral("手形"),
+                 QStringLiteral("拖动平移画面（只在固定缩放时有效）。")),
+            tool("zoom", "zoom", QStringLiteral("放大镜"),
+                 QStringLiteral("左键放大一档，右键缩小一档。")),
+            tool("run", "play", QStringLiteral("运行这个节点"),
+                 QStringLiteral("只跑这个节点。"),
+                 QStringLiteral("Ctrl+R"), true, false),
+        };
+    }
+    m_viewer->setTools(tools);
+    onToolChanged(m_viewer->currentTool());
+}
+
+void NodeWorkspace::onToolChanged(const QString &id)
+{
+    using Viewer = PageShared::CompareViewer;
+    if (id == QStringLiteral("point-fg")) {
+        m_viewer->setToolMode(Viewer::ToolSelect);
+        m_viewer->setPointForeground(true);
+    } else if (id == QStringLiteral("point-bg")) {
+        m_viewer->setToolMode(Viewer::ToolSelect);
+        m_viewer->setPointForeground(false);
+    } else if (id == QStringLiteral("marquee")) {
+        m_viewer->setToolMode(Viewer::ToolMarquee);
+    } else if (id == QStringLiteral("lasso")) {
+        m_viewer->setToolMode(Viewer::ToolLasso);
+    } else if (id == QStringLiteral("brush")) {
+        m_viewer->setToolMode(Viewer::ToolBrush);
+    } else if (id == QStringLiteral("trimap")) {
+        m_viewer->setToolMode(Viewer::ToolTrimap);
+    } else if (id == QStringLiteral("eraser")) {
+        m_viewer->setToolMode(Viewer::ToolEraser);
+    } else if (id == QStringLiteral("eyedropper")) {
+        m_viewer->setToolMode(Viewer::ToolEyedropper);
+    } else if (id == QStringLiteral("hand")) {
+        m_viewer->setToolMode(Viewer::ToolHand);
+    } else if (id == QStringLiteral("zoom")) {
+        m_viewer->setToolMode(Viewer::ToolZoom);
+    }
+}
+
+void NodeWorkspace::chooseMaterial(bool sequenceFolder)
+{
+    const NodeInstance *node = m_model.node(m_selectedNodeId);
+    if (!node || node->typeId != QStringLiteral("loader")) {
+        showStatus(QStringLiteral("先选中一个导入节点，再选素材。"), true);
+        return;
+    }
+    const QString current =
+        node->params.value(QStringLiteral("path")).toString();
+    const QString chosen =
+        sequenceFolder
+            ? QFileDialog::getExistingDirectory(
+                  this, QStringLiteral("选择图片序列文件夹"), current)
+            : QFileDialog::getOpenFileName(
+                  this, QStringLiteral("选择视频文件"), current,
+                  QStringLiteral("视频 (*.mp4 *.mov *.avi *.mkv);;"
+                                 "图片 (*.png *.jpg *.jpeg *.exr);;"
+                                 "所有文件 (*)"));
+    if (chosen.isEmpty())
+        return;
+    m_model.setParam(m_selectedNodeId, QStringLiteral("path"), chosen);
+    m_paramPanel->showNode(QString());
+    m_paramPanel->showNode(m_selectedNodeId);
+    emit graphEdited();
+    showStatus(QStringLiteral("素材已选：%1。点节点上的开始导入。")
+                   .arg(QFileInfo(chosen).fileName()));
+}
+
+void NodeWorkspace::onToolActivated(const QString &id)
+{
+    const NodeInstance *node = m_model.node(m_selectedNodeId);
+    if (!node)
+        return;
+    if (id == QStringLiteral("run")) {
+        m_runner->runNode(m_selectedNodeId);
+    } else if (id == QStringLiteral("import-video")) {
+        chooseMaterial(false);
+    } else if (id == QStringLiteral("import-sequence")) {
+        chooseMaterial(true);
+    } else if (id == QStringLiteral("detect-sequence")) {
+        const QString path =
+            node->params.value(QStringLiteral("path")).toString();
+        const QFileInfo info(path);
+        if (!info.isDir()) {
+            showStatus(QStringLiteral("序列识别要先选图片序列文件夹"
+                                      "（现在选的是文件或还没选）。"),
+                       true);
+            return;
+        }
+        const QStringList files = QDir(path).entryList(
+            {QStringLiteral("*.png"), QStringLiteral("*.jpg"),
+             QStringLiteral("*.jpeg"), QStringLiteral("*.exr")},
+            QDir::Files, QDir::Name);
+        if (files.isEmpty()) {
+            showStatus(QStringLiteral("这个文件夹里没有图片帧：%1")
+                           .arg(path),
+                       true);
+            return;
+        }
+        showStatus(QStringLiteral("序列识别：%1 帧，首帧 %2，尾帧 %3。")
+                       .arg(files.size())
+                       .arg(files.first(), files.last()));
+    } else if (id == QStringLiteral("open-folder")) {
+        QString dir;
+        if (node->typeId == QStringLiteral("export")) {
+            dir = node->params.value(QStringLiteral("out_dir")).toString();
+            if (dir.isEmpty())
+                dir = m_runner->nodeOutDir(node->id);
+        } else {
+            const QString path =
+                node->params.value(QStringLiteral("path")).toString();
+            dir = QFileInfo(path).isDir()
+                      ? path
+                      : QFileInfo(path).absolutePath();
+        }
+        if (dir.isEmpty() || !QDir(dir).exists()) {
+            showStatus(QStringLiteral("文件夹还不存在：%1，先选素材/"
+                                      "跑一次导出。")
+                           .arg(dir),
+                       true);
+            return;
+        }
+        QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+    } else if (id == QStringLiteral("clear-material")) {
+        m_model.setParam(m_selectedNodeId, QStringLiteral("path"),
+                         QString());
+        m_paramPanel->showNode(QString());
+        m_paramPanel->showNode(m_selectedNodeId);
+        emit graphEdited();
+        showStatus(QStringLiteral("已清除素材参数，可以重新选。"));
+    } else if (id == QStringLiteral("delete-point")
+               || id == QStringLiteral("clear-points")) {
+        QJsonArray points =
+            node->params.value(QStringLiteral("points")).toArray();
+        QJsonArray labels =
+            node->params.value(QStringLiteral("labels")).toArray();
+        if (id == QStringLiteral("clear-points")) {
+            points = QJsonArray();
+            labels = QJsonArray();
+            m_model.setParam(m_selectedNodeId, QStringLiteral("box"),
+                             QJsonValue());
+        } else if (!points.isEmpty()) {
+            points.removeLast();
+            if (!labels.isEmpty())
+                labels.removeLast();
+        }
+        m_model.setParam(m_selectedNodeId, QStringLiteral("points"),
+                         points);
+        m_model.setParam(m_selectedNodeId, QStringLiteral("labels"),
+                         labels);
+        m_paramPanel->showNode(QString());
+        m_paramPanel->showNode(m_selectedNodeId);
+        emit graphEdited();
+        refreshViewer();
+    } else if (id == QStringLiteral("undo")
+               && node->typeId == QStringLiteral("refine")) {
+        const int frame =
+            node->params.value(QStringLiteral("frame")).toInt(0);
+        const QString out =
+            QDir(m_runner->nodeOutDir(node->id))
+                .filePath(QStringLiteral("refined/%1").arg(
+                    PageShared::frameFileName(
+                        QStringLiteral("alpha_%04d.png"), frame)));
+        const QString backup = out + QStringLiteral(".bak");
+        if (!QFileInfo::exists(backup)) {
+            showStatus(QStringLiteral("这帧没有精修前的备份，"
+                                      "没法撤销（先精修一次才有）。"),
+                       true);
+            return;
+        }
+        const QString tmp = out + QStringLiteral(".undo_tmp");
+        QFile::remove(tmp);
+        if (!QFile::copy(backup, tmp)
+            || (QFileInfo::exists(out) && !QFile::remove(out))
+            || !QFile::rename(tmp, out)) {
+            QFile::remove(tmp);
+            showStatus(QStringLiteral("撤销失败：备份文件拷不回来，"
+                                      "可能是磁盘满了。"),
+                       true);
+            return;
+        }
+        showStatus(QStringLiteral("已撤销这帧的精修。"));
+        refreshViewer();
+    } else if (id == QStringLiteral("reset")
+               && node->typeId == QStringLiteral("refine")) {
+        const int frame =
+            node->params.value(QStringLiteral("frame")).toInt(0);
+        const QString out =
+            QDir(m_runner->nodeOutDir(node->id))
+                .filePath(QStringLiteral("refined/%1").arg(
+                    PageShared::frameFileName(
+                        QStringLiteral("alpha_%04d.png"), frame)));
+        const bool deleted =
+            QFileInfo::exists(out) && QFile::remove(out);
+        QFile::remove(out + QStringLiteral(".bak"));
+        const NodeTypeDef *type = node->type();
+        for (const ParamDef &def : type->params)
+            if (def.key != QStringLiteral("model")
+                && def.key != QStringLiteral("frame"))
+                m_model.setParam(m_selectedNodeId, def.key,
+                                 def.defaultValue);
+        m_paramPanel->showNode(QString());
+        m_paramPanel->showNode(m_selectedNodeId);
+        emit graphEdited();
+        showStatus(deleted ? QStringLiteral("已重置为默认值，并删除了"
+                                            "这帧的精修结果。")
+                           : QStringLiteral("已重置为默认值"
+                                            "（这帧本来就没精修过）。"));
+    } else if (id == QStringLiteral("apply")
+               && node->typeId == QStringLiteral("refine")) {
+        m_model.setParam(m_selectedNodeId,
+                         QStringLiteral("apply_to_sequence"), true);
+        m_paramPanel->showNode(QString());
+        m_paramPanel->showNode(m_selectedNodeId);
+        m_runner->runNode(m_selectedNodeId);
+    }
+}
+
+void NodeWorkspace::onPointClicked(const QPoint &pos, bool foreground)
+{
+    const NodeInstance *node = m_model.node(m_selectedNodeId);
+    if (!node || node->typeId != QStringLiteral("select"))
+        return;
+    QJsonArray points =
+        node->params.value(QStringLiteral("points")).toArray();
+    QJsonArray labels =
+        node->params.value(QStringLiteral("labels")).toArray();
+    points.append(QJsonArray{pos.x(), pos.y()});
+    labels.append(foreground ? 1 : 0);
+    m_model.setParam(m_selectedNodeId, QStringLiteral("points"), points);
+    m_model.setParam(m_selectedNodeId, QStringLiteral("labels"), labels);
+    m_model.setParam(m_selectedNodeId, QStringLiteral("frame_idx"),
+                     m_timeline->frame());
+    m_paramPanel->showNode(QString());
+    m_paramPanel->showNode(m_selectedNodeId);
+    emit graphEdited();
+    refreshViewer();
+    showStatus(QStringLiteral("已打%1点 (%2, %3)，共 %4 个点。"
+                              "点节点上的开始跟踪。")
+                   .arg(foreground ? QStringLiteral("前景")
+                                   : QStringLiteral("背景"))
+                   .arg(pos.x())
+                   .arg(pos.y())
+                   .arg(points.size()));
+}
+
+void NodeWorkspace::onMarqueeSelected(const QRect &rect)
+{
+    const NodeInstance *node = m_model.node(m_selectedNodeId);
+    if (!node || node->typeId != QStringLiteral("select"))
+        return;
+    m_model.setParam(m_selectedNodeId, QStringLiteral("box"),
+                     QJsonArray{rect.left(), rect.top(), rect.right(),
+                                rect.bottom()});
+    m_model.setParam(m_selectedNodeId, QStringLiteral("frame_idx"),
+                     m_timeline->frame());
+    m_paramPanel->showNode(QString());
+    m_paramPanel->showNode(m_selectedNodeId);
+    emit graphEdited();
+    showStatus(QStringLiteral("框选已存：(%1, %2) 到 (%3, %4)。"
+                              "点节点上的开始跟踪。")
+                   .arg(rect.left())
+                   .arg(rect.top())
+                   .arg(rect.right())
+                   .arg(rect.bottom()));
+}
+
+void NodeWorkspace::onTrimapChanged()
+{
+    const NodeInstance *node = m_model.node(m_selectedNodeId);
+    if (!node || (node->typeId != QStringLiteral("refine")
+                  && node->typeId != QStringLiteral("matte")))
+        return;
+    const QString dir =
+        QDir(m_runner->nodeOutDir(node->id))
+            .filePath(QStringLiteral("trimap"));
+    QDir().mkpath(dir);
+    const QString path = QDir(dir).filePath(PageShared::frameFileName(
+        QStringLiteral("trimap_overlay_%04d.png"), m_timeline->frame()));
+    if (!PageShared::saveTrimapOverlay(m_viewer->trimapOverlay(), path))
+        showStatus(QStringLiteral("画笔遮罩存不下来：%1").arg(path), true);
+    else
+        showStatus(QStringLiteral("画笔遮罩已存，精修这帧时叠到 "
+                                  "trimap 上。"));
+}
+
+void NodeWorkspace::onFilesDropped(const QStringList &paths)
+{
+    QStringList local;
+    for (const QString &path : paths)
+        if (!path.startsWith(QStringLiteral("http://"))
+            && !path.startsWith(QStringLiteral("https://")))
+            local.append(path);
+    if (local.isEmpty()) {
+        showStatus(QStringLiteral("浏览器里的在线视频要先下载到本地"
+                                  "再拖进来，直接拖网址导不了。"),
+                   true);
+        return;
+    }
+    // 拖到查看器上：填进选中的导入节点；没选中导入节点就找第一个。
+    QString loaderId;
+    const NodeInstance *selected = m_model.node(m_selectedNodeId);
+    if (selected && selected->typeId == QStringLiteral("loader"))
+        loaderId = selected->id;
+    if (loaderId.isEmpty())
+        for (const NodeInstance &node : m_model.nodes())
+            if (node.typeId == QStringLiteral("loader")) {
+                loaderId = node.id;
+                break;
+            }
+    if (loaderId.isEmpty()) {
+        showStatus(QStringLiteral("图里没有导入节点：先在节点面板"
+                                  "添加一个导入素材节点，再拖文件。"),
+                   true);
+        return;
+    }
+    const QString path = local.size() == 1
+                             ? local.first()
+                             : QFileInfo(local.first()).absolutePath();
+    m_model.setParam(loaderId, QStringLiteral("path"), path);
+    selectNode(loaderId);
+    emit graphEdited();
+    showStatus(QStringLiteral("素材已拖入「%1」：%2。点节点上的开始导入。")
+                   .arg(m_model.node(loaderId)->name,
+                        QFileInfo(path).fileName()));
+}
+
+void NodeWorkspace::setView(int index)
+{
+    m_viewer->setViewMode(index);
+    refreshViewer();
+}
+
+void NodeWorkspace::setChannel(int channel)
+{
+    m_viewer->setChannel(channel);
+    showStatus(channel == 0 ? QStringLiteral("全彩")
+               : channel == 1 ? QStringLiteral("红色通道")
+               : channel == 2 ? QStringLiteral("绿色通道")
+               : channel == 3 ? QStringLiteral("蓝色通道")
+                              : QStringLiteral("Alpha 通道"));
+}
+
+void NodeWorkspace::installShortcuts()
+{
+    // Fusion 查看器快捷键（键位走登记表，设置里改了这里跟着变）。
+    // 节点画布自己的键（Ctrl+C/X/V/Z/Y、Delete、Shift+Space 等）
+    // 在画布聚焦时由画布处理，这里不重复注册，免得 ambiguous。
+    auto add = [this](const char *id, bool alt, auto slot) {
+        const QKeySequence seq =
+            MatteboxShortcuts::sequence(QString::fromLatin1(id), alt);
+        if (seq.isEmpty())
+            return;
+        auto *shortcut = new QShortcut(seq, this);
+        connect(shortcut, &QShortcut::activated, this, [slot] {
+            if (!typingInInput())
+                slot();
+        });
+    };
+    add("viewer_left", false, [this] { setView(0); });
+    add("viewer_right", false, [this] { setView(3); });
+    add("buffer_a", false, [this] { setView(0); });
+    add("buffer_b", false, [this] { setView(3); });
+    add("toggle_wipe", false, [this] {
+        m_viewer->setMode(
+            m_viewer->mode() == PageShared::CompareViewer::WipeCompare
+                ? PageShared::CompareViewer::Single
+                : PageShared::CompareViewer::WipeCompare);
+    });
+    add("channel_r", false, [this] { setChannel(1); });
+    add("channel_g", false, [this] { setChannel(2); });
+    add("channel_a", false, [this] { setChannel(4); });
+    add("channel_c", false, [this] { setChannel(0); });
+    add("channel_m", false, [this] { setChannel(4); });
+    // B：精修/抠像节点是画笔，别的节点是看蓝色通道（老五页分工）。
+    add("brush", false, [this] {
+        const NodeInstance *node = m_model.node(m_selectedNodeId);
+        if (node && (node->typeId == QStringLiteral("refine")
+                     || node->typeId == QStringLiteral("matte")))
+            m_viewer->setCurrentTool(QStringLiteral("brush"));
+        else
+            setChannel(3);
+    });
+    add("eraser", false, [this] {
+        const NodeInstance *node = m_model.node(m_selectedNodeId);
+        if (node && (node->typeId == QStringLiteral("refine")
+                     || node->typeId == QStringLiteral("matte")))
+            m_viewer->setCurrentTool(QStringLiteral("eraser"));
+    });
+    add("fit_viewer", false, [this] { m_viewer->setZoomPercent(0); });
+    add("zoom_100", false, [this] { m_viewer->setZoomPercent(100); });
+    auto zoomStep = [this](int direction) {
+        const int current = m_viewer->effectiveZoomPercent();
+        if (direction > 0) {
+            for (const int level : {25, 50, 100, 200})
+                if (level > current) {
+                    m_viewer->setZoomPercent(level);
+                    return;
+                }
+        } else {
+            int target = 0;
+            for (const int level : {25, 50, 100, 200})
+                if (level < current)
+                    target = level;
+            m_viewer->setZoomPercent(target);
+        }
+    };
+    add("zoom_in", false, [zoomStep] { zoomStep(1); });
+    add("zoom_in", true, [zoomStep] { zoomStep(1); });
+    add("zoom_out", false, [zoomStep] { zoomStep(-1); });
+    add("zoom_out", true, [zoomStep] { zoomStep(-1); });
+}
+
+} // namespace mattebox::nodes

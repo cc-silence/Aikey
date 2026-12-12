@@ -7,6 +7,9 @@
 #include "../theme/pixel_paint.h"
 #include "../theme/theme.h"
 #include "../windows/mattebox_shortcuts.h"
+#include <QAbstractSpinBox>
+#include <QApplication>
+#include <QLineEdit>
 #include <QShortcut>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -305,7 +308,14 @@ TimelineBar::TimelineBar(QWidget *parent) : QWidget(parent) {
                 return;
             }
             auto *sc = new QShortcut(seq, this);
-            connect(sc, &QShortcut::activated, this, slot);
+            connect(sc, &QShortcut::activated, this, [slot] {
+                // 正在参数框里打字时，空格/字母是输入不是播放快捷键。
+                QWidget *focus = QApplication::focusWidget();
+                if (qobject_cast<QLineEdit *>(focus)
+                    || qobject_cast<QAbstractSpinBox *>(focus))
+                    return;
+                slot();
+            });
         };
         addShortcut(QStringLiteral("play_pause"), false, [this] { playPause(); });
         addShortcut(QStringLiteral("reverse"), false, [this] { playReverse(); });

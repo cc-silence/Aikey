@@ -191,6 +191,11 @@ void NodeCanvas::mousePressEvent(QMouseEvent *event)
         setCursor(Qt::ClosedHandCursor);
         return;
     }
+    if (m_editingLocked && event->button() == Qt::RightButton) {
+        showStatus(QStringLiteral("任务运行中：先暂停/取消或等它跑完，"
+                                  "再改节点图。"));
+        return;
+    }
     if (event->button() == Qt::RightButton) {
         const Hit hit = hitTest(m_mouseScene);
         if (hit.kind == Hit::Node
@@ -201,6 +206,19 @@ void NodeCanvas::mousePressEvent(QMouseEvent *event)
     }
     if (event->button() != Qt::LeftButton)
         return;
+    if (m_editingLocked) {
+        const Hit hit = hitTest(m_mouseScene);
+        if (hit.kind == Hit::HoverButton || hit.kind == Hit::ViewerDot) {
+            // 落到下面正常处理（暂停/取消/查看）。
+        } else if (hit.kind == Hit::Node) {
+            setSelection({hit.nodeId}, hit.nodeId);
+            return;
+        } else {
+            showStatus(QStringLiteral("任务运行中：先暂停/取消或等它跑完，"
+                                      "再改节点图。"));
+            return;
+        }
+    }
     const bool ctrlShift = event->modifiers()
         & (Qt::ControlModifier | Qt::ShiftModifier);
     const bool alt = event->modifiers() & Qt::AltModifier;
@@ -630,6 +648,11 @@ void NodeCanvas::mouseDoubleClickEvent(QMouseEvent *event)
 {
     if (!m_model || event->button() != Qt::LeftButton)
         return;
+    if (m_editingLocked) {
+        showStatus(QStringLiteral("任务运行中：先暂停/取消或等它跑完，"
+                                  "再改节点图。"));
+        return;
+    }
     m_mouseScene = widgetToScene(event->position());
     const Hit hit = hitTest(m_mouseScene);
     if (hit.kind == Hit::Node) {
@@ -669,6 +692,20 @@ void NodeCanvas::keyPressEvent(QKeyEvent *event)
     }
     const bool ctrl = event->modifiers() & Qt::ControlModifier;
     const bool shift = event->modifiers() & Qt::ShiftModifier;
+    if (m_editingLocked
+        && (event->key() == Qt::Key_Delete
+            || event->key() == Qt::Key_Backspace
+            || event->key() == Qt::Key_F2
+            || (ctrl && (event->key() == Qt::Key_X
+                         || event->key() == Qt::Key_V
+                         || event->key() == Qt::Key_Z
+                         || event->key() == Qt::Key_Y
+                         || event->key() == Qt::Key_P))
+            || (shift && event->key() == Qt::Key_Space))) {
+        showStatus(QStringLiteral("任务运行中：先暂停/取消或等它跑完，"
+                                  "再改节点图。"));
+        return;
+    }
     switch (event->key()) {
     case Qt::Key_Escape:
         if (!m_placementType.isEmpty())

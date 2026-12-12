@@ -40,6 +40,7 @@ public:
     QPixmap source;
     QPixmap result;
     QString resultLabel = QStringLiteral("合成");
+    QString emptyText = QStringLiteral("还没有素材：选中导入节点，在右边选素材文件，再点节点上的开始");
     int mode = CompareViewer::WipeCompare;
     double wipe = 0.5;
     bool clickable = false;
@@ -95,7 +96,7 @@ protected:
             painter.setPen(Theme::dark ? QColor(180, 180, 180)
                                        : Theme::secondaryTextColor());
             painter.drawText(rect(), Qt::AlignCenter,
-                             tr("还没有视频：先在导入页拖入视频"));
+                             emptyText);
             return;
         }
         if (mode == CompareViewer::Dual) {
@@ -626,6 +627,17 @@ CompareViewer::CompareViewer(QWidget *parent) : QWidget(parent) {
     layout->setSpacing(4);
     auto *bar = new QHBoxLayout();
     bar->setSpacing(6);
+    // 全屏按钮在视频面板左上角（窗口操作栏最左）：隐藏参数面板+
+    // 节点面板，只留视频+时间线；F4 同一动作（主窗口接）。
+    m_fullscreenAction = new QAction(tr("⛶ 全屏"), this);
+    m_fullscreenAction->setToolTip(
+        tr("全屏查看（F4）：隐藏参数面板和节点面板，只留视频和时间线；"
+           "再点一次或按 F4 回来。"));
+    auto *fullscreenButton =
+        new ActionButton(m_fullscreenAction, QString(), 0, this);
+    connect(fullscreenButton, &ActionButton::clicked, this,
+            &CompareViewer::fullscreenClicked);
+    bar->addWidget(fullscreenButton);
     // 左：模式切换（单窗口 / 双窗口 / A/B对比 / 擦除，默认 A/B对比）。
     auto *modeSeg = new SegmentedControl(
         {tr("单窗口"), tr("双窗口"), tr("A/B对比"), tr("擦除")}, this);
@@ -1014,4 +1026,16 @@ void CompareViewer::dropEvent(QDropEvent *event) {
 
 void CompareViewer::setFrameText(const QString &) {}
 
+
+void CompareViewer::setFullscreenState(bool fullscreen) {
+    if (m_fullscreenAction) {
+        m_fullscreenAction->setText(fullscreen ? tr("⛶ 退出全屏")
+                                               : tr("⛶ 全屏"));
+    }
+}
+
+void CompareViewer::setEmptyText(const QString &text) {
+    m_canvas->emptyText = text;
+    m_canvas->update();
+}
 }  // namespace PageShared

@@ -68,6 +68,12 @@ void MatteBoxToolBar::setTools(const QList<MatteBoxToolItem> &tools) {
     if (tools.isEmpty()) {
         return;
     }
+    // 高度按按钮数算死：sizeHint 在新按钮还没 polish 时会算出
+    // 塌掉的高度，查看器按它 resize 就把胶囊压成一条（节点界面
+    // 按选中节点频繁换工具时实测）。定高后 sizeHint 就是对的。
+    setFixedHeight(Theme::dp(kPaddingDp * 2
+                             + int(tools.size()) * kButtonSizeDp
+                             + (int(tools.size()) - 1) * kSpacingDp));
     for (const auto &item : tools) {
         auto *action = new QAction(this);
         action->setCheckable(item.checkable);

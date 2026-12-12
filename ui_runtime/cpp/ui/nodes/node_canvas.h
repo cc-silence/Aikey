@@ -70,6 +70,11 @@ public:
 
     // 顶部面板/右上悬浮卡显隐（第三阶段全屏时可关；隐藏按钮信号另走）。
     void setChromeVisible(bool visible);
+    // 任务运行中锁定改图（第三阶段执行器用）：还能选中节点、点
+    // 暂停/取消、平移缩放；拖节点/连线/删/改名/添加一律拦下并
+    // 中文提示，免得跑着的节点参数和结果对不上。
+    void setEditingLocked(bool locked);
+    bool editingLocked() const { return m_editingLocked; }
 
     // 以下为菜单/快捷键/第三阶段可直接调用的操作（都走图模型校验，
     // 失败弹中文 toast + statusMessage，不静默）。
@@ -249,6 +254,7 @@ private:
     QWidget *m_viewCard = nullptr;
     QAction *m_zoomAction = nullptr;
     bool m_chromeVisible = true;
+    bool m_editingLocked = false;
     // 悬浮卡拖动（平移/缩放按钮按住拖）
     QWidget *m_cardDragButton = nullptr;
     QPoint m_cardDragStart;

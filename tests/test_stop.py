@@ -79,6 +79,23 @@ def _make_frames(d, n=120, size=256):
     return fg_pat, al_pat
 
 
+def _wait_export_started(out_dir, total, timeout=20):
+    """等导出真写出第一帧、又还没写完，再返回。
+
+    以前固定睡 0.3 秒：机器快时 60 帧可能已经导完，停止自然
+    回没停，test_stop_twice 就时好时坏（存量时序竞态，不是
+    产品 bug）。轮询输出目录才是确定性的。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if os.path.isdir(out_dir):
+            written = [f for f in os.listdir(out_dir)
+                       if f.startswith("t_fg_")]
+            if 0 < len(written) < total:
+                return
+        time.sleep(0.01)
+    raise AssertionError("导出一直没开始写帧")
+
+
 class TestStop(unittest.TestCase):
     def setUp(self):
         self.b = Bridge()
@@ -140,13 +157,13 @@ class TestStop(unittest.TestCase):
 
     def test_stop_twice(self):
         with tempfile.TemporaryDirectory() as d:
-            fg_pat, al_pat = _make_frames(d, n=60)
+            fg_pat, al_pat = _make_frames(d, n=240)
             out_dir = os.path.join(d, "out")
             self.b.send("export", {
                 "fg_pattern": fg_pat, "alpha_pattern": al_pat,
                 "format": "png_sequence", "out_dir": out_dir,
                 "prefix": "t", "fps": 25, "window": "导出"})
-            time.sleep(0.3)
+            _wait_export_started(out_dir, 240)
             self.b.send("stopTask")
             self.b.read()  # 导出回包
             r1 = self.b.read()  # 停止回包
@@ -172,13 +189,13 @@ class TestStop(unittest.TestCase):
         # 停完马上重开：任务状态要清干净，不然新任务会被
         # TASK_ALREADY_RUNNING 拦下来；重开要能跑完，半成品会被覆盖。
         with tempfile.TemporaryDirectory() as d:
-            fg_pat, al_pat = _make_frames(d, n=60)
+            fg_pat, al_pat = _make_frames(d, n=240)
             out_dir = os.path.join(d, "out")
             self.b.send("export", {
                 "fg_pattern": fg_pat, "alpha_pattern": al_pat,
                 "format": "png_sequence", "out_dir": out_dir,
                 "prefix": "t", "fps": 25, "window": "导出"})
-            time.sleep(0.3)
+            _wait_export_started(out_dir, 240)
             self.b.send("stopTask")
             self.b.read()  # 导出回包
             r1 = self.b.read()  # 停止回包
@@ -188,18 +205,18 @@ class TestStop(unittest.TestCase):
                 "format": "png_sequence", "out_dir": out_dir,
                 "prefix": "t", "fps": 25, "window": "导出"})
             self.assertTrue(r["ok"], r)
-            self.assertEqual(r["result"]["frames"], 60)
+            self.assertEqual(r["result"]["frames"], 240)
 
     def test_double_stop_back_to_back(self):
         # 连点两次停止：第一次真停了，第二次回 idle，别两次都报 stopped。
         with tempfile.TemporaryDirectory() as d:
-            fg_pat, al_pat = _make_frames(d, n=60)
+            fg_pat, al_pat = _make_frames(d, n=240)
             out_dir = os.path.join(d, "out")
             self.b.send("export", {
                 "fg_pattern": fg_pat, "alpha_pattern": al_pat,
                 "format": "png_sequence", "out_dir": out_dir,
                 "prefix": "t", "fps": 25, "window": "导出"})
-            time.sleep(0.3)
+            _wait_export_started(out_dir, 240)
             first_id = self.b.send("stopTask")
             second_id = self.b.send("stopTask")
             r_exp = self.b.read()
@@ -214,7 +231,7 @@ class TestStop(unittest.TestCase):
 
     def test_second_long_task_while_busy(self):
         with tempfile.TemporaryDirectory() as d:
-            fg_pat, al_pat = _make_frames(d, n=60)
+            fg_pat, al_pat = _make_frames(d, n=240)
             out_dir = os.path.join(d, "out")
             self.b.send("export", {
                 "fg_pattern": fg_pat, "alpha_pattern": al_pat,

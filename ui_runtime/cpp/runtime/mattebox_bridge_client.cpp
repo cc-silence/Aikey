@@ -156,7 +156,10 @@ bool MatteboxBridgeClient::isQueryMethod(const QString &method) {
         QStringLiteral("getModelStatus"), QStringLiteral("getDefaults"),
         QStringLiteral("listExrCompressions"),
         QStringLiteral("getDownloadStatus"), QStringLiteral("downloadModel"),
-        QStringLiteral("pauseDownload"), QStringLiteral("cancelDownload")};
+        QStringLiteral("pauseDownload"), QStringLiteral("cancelDownload"),
+        // 工程存读是短文件操作：任务跑着也能存工程（自动保存靠它），
+        // 不占长任务位。桥那边 loadProject 本来就在只读名单里。
+        QStringLiteral("saveProject"), QStringLiteral("loadProject")};
     return kQueries.contains(method);
 }
 
@@ -227,6 +230,12 @@ QString MatteboxBridgeClient::taskDescriptionForMethod(const QString &method) {
     if (method == QStringLiteral("vitmatteRefine")) return QStringLiteral("精修");
     if (method == QStringLiteral("applyRefined")) return QStringLiteral("应用精修到导出");
     if (method == QStringLiteral("export")) return QStringLiteral("导出");
+    if (method == QStringLiteral("loaderNode")) return QStringLiteral("导入素材");
+    if (method == QStringLiteral("colorCorrector")) return QStringLiteral("调色");
+    if (method == QStringLiteral("ocioColorSpace")) return QStringLiteral("OCIO 色彩转换");
+    if (method == QStringLiteral("gamut")) return QStringLiteral("色域转换");
+    if (method == QStringLiteral("colorSpace")) return QStringLiteral("通道模型转换");
+    if (method == QStringLiteral("merge")) return QStringLiteral("合成");
     return QString();
 }
 
@@ -398,7 +407,12 @@ bool MatteboxBridgeClient::isLongTaskMethod(const QString &method) {
     static const QStringList kLongTasks = {
         QStringLiteral("importVideo"), QStringLiteral("sam2Track"),
         QStringLiteral("matanyone2Matte"), QStringLiteral("vitmatteRefine"),
-        QStringLiteral("applyRefined"), QStringLiteral("export")};
+        QStringLiteral("applyRefined"), QStringLiteral("export"),
+        // 节点化：导入/色彩/合成节点也是长任务（和桥 LONG_METHODS 一致），
+        // 不然界面以为没任务在跑，重复点开始会撞桥的互斥。
+        QStringLiteral("loaderNode"), QStringLiteral("colorCorrector"),
+        QStringLiteral("ocioColorSpace"), QStringLiteral("gamut"),
+        QStringLiteral("colorSpace"), QStringLiteral("merge")};
     return kLongTasks.contains(method);
 }
 

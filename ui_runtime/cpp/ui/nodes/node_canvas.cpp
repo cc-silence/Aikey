@@ -176,6 +176,15 @@ void NodeCanvas::fitView()
     update();
 }
 
+void NodeCanvas::setEditingLocked(bool locked)
+{
+    m_editingLocked = locked;
+    if (locked)
+        cancelPlacement();
+    if (m_topBar)
+        m_topBar->setEnabled(!locked);
+}
+
 void NodeCanvas::setChromeVisible(bool visible)
 {
     m_chromeVisible = visible;

@@ -58,6 +58,11 @@ public:
     // 导出日志按钮（顶栏最右，缩放组后面）：默认隐藏，只有抠像页开它；
     // 别的页导出日志还在各自工具栏里。点它发 exportLogClicked。
     void setExportLogVisible(bool visible);
+    // 全屏按钮（顶栏最左，节点化第三阶段）：点它发 fullscreenClicked，
+    // 主窗口据此隐藏/显示参数面板+节点面板（F4 同一动作）。
+    void setFullscreenState(bool fullscreen);
+    // 空槽文案：没图时画布中央那行字（节点界面按选中节点改）。
+    void setEmptyText(const QString &text);
     void setFrameText(const QString &text);
     // 缩放：0 = 适应；否则 25 / 50 / 100 / 200。
     void setZoomPercent(int percent);
@@ -92,6 +97,7 @@ signals:
     void modeChanged(int mode);
     void pointClicked(const QPoint &pos, bool foreground);
     void exportLogClicked();
+    void fullscreenClicked();
     // 视频/图片序列拖到大画面上：文件路径列表（本地文件）。
     // 主窗口接住：不在导入页就先切到导入页，再由导入页导入。
     void fileDropped(const QStringList &paths);
@@ -136,6 +142,7 @@ private:
     ActionButton *m_zoomLabelButton = nullptr;
     QAction *m_zoomLabelAction = nullptr;
     ActionButton *m_exportLogButton = nullptr;  // 顶栏“导出日志”
+    QAction *m_fullscreenAction = nullptr;      // 顶栏最左“全屏”
     QPixmap m_sourceOrig;
     QPixmap m_resultOrig;
     QString m_resultLabel;

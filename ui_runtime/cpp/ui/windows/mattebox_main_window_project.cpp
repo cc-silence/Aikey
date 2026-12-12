@@ -1,0 +1,288 @@
+// 主窗口工程文件：新建/打开/保存/另存为 + .autosave 自动保存。
+// 存读走桥 saveProject/loadProject（结构校验+原子写+结果存在性
+// 检查在桥 project_io.py），界面只组 JSON 和处理未保存确认。
+
+#include "mattebox_main_window.h"
+
+#include "../controls/app_dialog.h"
+#include "../controls/app_toast.h"
+#include "../nodes/node_workspace.h"
+#include "../pages/mattebox_page_utils.h"
+#include "../../runtime/mattebox_bridge_client.h"
+#include "../../windowing/title_bar.h"
+
+#include <QDir>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QLabel>
+#include <QStandardPaths>
+#include <QTimer>
+
+namespace {
+const QString kProjectFilter =
+    QStringLiteral("MatteBox 工程 (*.mattebox.json);;所有文件 (*)");
+}
+
+QJsonObject MatteBoxMainWindow::projectJson() const
+{
+    return QJsonObject{
+        {QStringLiteral("format"), QStringLiteral("mattebox-project")},
+        {QStringLiteral("version"), 1},
+        {QStringLiteral("graph"), m_workspace->model()->toJson()},
+        {QStringLiteral("timeline"), m_workspace->timelineJson()},
+        {QStringLiteral("viewer"),
+         QJsonObject{{QStringLiteral("node_id"),
+                      m_workspace->viewerNodeId()}}},
+    };
+}
+
+void MatteBoxMainWindow::updateTitle()
+{
+    const QString name = m_projectPath.isEmpty()
+                             ? tr("未命名工程")
+                             : QFileInfo(m_projectPath).fileName();
+    const QString title =
+        QStringLiteral("MatteBox — %1%2").arg(name, m_modified
+                                                       ? QStringLiteral(" *")
+                                                       : QString());
+    setWindowTitle(title);
+    if (auto *caption =
+            titleBar()->findChild<QLabel *>("captionTitle")) {
+        caption->setText(title);
+        caption->show();
+    }
+}
+
+void MatteBoxMainWindow::markModified()
+{
+    if (!m_modified) {
+        m_modified = true;
+        updateTitle();
+    }
+    scheduleAutosave();
+}
+
+QString MatteBoxMainWindow::autosavePath() const
+{
+    if (!m_projectPath.isEmpty())
+        return m_projectPath + QStringLiteral(".autosave");
+    const QString docs =
+        QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+    return QDir(docs.isEmpty() ? QDir::homePath() : docs)
+        .filePath(QStringLiteral(
+            "MatteBox/未命名工程.mattebox.json.autosave"));
+}
+
+void MatteBoxMainWindow::scheduleAutosave()
+{
+    if (m_autosaveTimer)
+        m_autosaveTimer->start();
+}
+
+void MatteBoxMainWindow::writeAutosave()
+{
+    if (!m_modified)
+        return;
+    const QString path = autosavePath();
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    const int id = m_bridge->sendQueryRequest(
+        QStringLiteral("saveProject"),
+        QJsonObject{{QStringLiteral("path"), path},
+                    {QStringLiteral("project"), projectJson()}});
+    if (id != -1)
+        m_projectRequests.insert(id, {QStringLiteral("autosave"), path,
+                                      {}});
+    // 自动保存失败不弹框打扰，状态栏说一句（正式保存还会再报）。
+}
+
+void MatteBoxMainWindow::confirmDiscardIfModified(
+    std::function<void()> proceed)
+{
+    if (!m_modified) {
+        proceed();
+        return;
+    }
+    auto *dialog = AppDialog::choice(
+        this, tr("工程未保存"),
+        tr("当前工程有未保存的改动。先保存再继续，还是不保存直接继续？"),
+        tr("保存并继续"),
+        [this, proceed] {
+            saveProject(false, [proceed](bool ok) {
+                if (ok)
+                    proceed();
+            });
+        },
+        tr("不保存继续"), proceed, true);
+    if (!dialog)
+        AppToast::show(this, tr("确认框没打开，操作已取消。"),
+                       AppToast::Level::Warning);
+}
+
+void MatteBoxMainWindow::newProject()
+{
+    confirmDiscardIfModified([this] {
+        m_projectPath.clear();
+        m_workspace->buildDefaultGraph();
+        m_workspace->setProjectBaseDir(QString());
+        m_modified = false;
+        updateTitle();
+        m_workspace->showStatus(
+            tr("新工程：默认流程已连好，先选中导入节点选素材。"));
+    });
+}
+
+void MatteBoxMainWindow::openProject()
+{
+    confirmDiscardIfModified([this] {
+        const QString path = QFileDialog::getOpenFileName(
+            this, tr("打开工程"), m_projectPath, kProjectFilter);
+        if (path.isEmpty())
+            return;
+        const int id = m_bridge->sendQueryRequest(
+            QStringLiteral("loadProject"),
+            QJsonObject{{QStringLiteral("path"), path}});
+        if (id == -1) {
+            AppToast::show(this,
+                           tr("工程没发出去：桥没起来或正忙，等一下再试。"),
+                           AppToast::Level::Error);
+            return;
+        }
+        m_projectRequests.insert(id,
+                                 {QStringLiteral("load"), path, {}});
+    });
+}
+
+void MatteBoxMainWindow::saveProject(bool saveAs,
+                                     std::function<void(bool)> done)
+{
+    QString path = m_projectPath;
+    if (saveAs || path.isEmpty()) {
+        path = QFileDialog::getSaveFileName(
+            this, saveAs ? tr("另存为") : tr("保存工程"),
+            path.isEmpty()
+                ? QDir(QStandardPaths::writableLocation(
+                           QStandardPaths::DocumentsLocation))
+                      .filePath(QStringLiteral("MatteBox/未命名工程"
+                                               ".mattebox.json"))
+                : path,
+            kProjectFilter);
+        if (path.isEmpty()) {
+            if (done)
+                done(false);
+            return;
+        }
+        if (!path.endsWith(QStringLiteral(".mattebox.json"),
+                           Qt::CaseInsensitive))
+            path += QStringLiteral(".mattebox.json");
+    }
+    const int id = m_bridge->sendQueryRequest(
+        QStringLiteral("saveProject"),
+        QJsonObject{{QStringLiteral("path"), path},
+                    {QStringLiteral("project"), projectJson()}});
+    if (id == -1) {
+        AppToast::show(this,
+                       tr("工程没发出去：桥没起来或正忙，等一下再试。"),
+                       AppToast::Level::Error);
+        if (done)
+            done(false);
+        return;
+    }
+    m_projectRequests.insert(id,
+                             {QStringLiteral("save"), path, done});
+}
+
+void MatteBoxMainWindow::applyLoadedProject(const QString &path,
+                                            const QJsonObject &payload)
+{
+    const QJsonObject project =
+        payload.value(QStringLiteral("project")).toObject();
+    QString error;
+    if (!m_workspace->loadProjectGraph(
+            project.value(QStringLiteral("graph")).toObject(),
+            project.value(QStringLiteral("viewer"))
+                .toObject()
+                .value(QStringLiteral("node_id"))
+                .toString(),
+            project.value(QStringLiteral("timeline")).toObject(),
+            &error)) {
+        AppToast::show(this, tr("工程打开失败：%1").arg(error),
+                       AppToast::Level::Error);
+        return;
+    }
+    m_projectPath = path;
+    m_workspace->setProjectBaseDir(QFileInfo(path).absolutePath());
+    m_modified = false;
+    updateTitle();
+    QString message = tr("工程已打开：%1（%2 个节点）。")
+                          .arg(QFileInfo(path).fileName())
+                          .arg(payload.value(QStringLiteral("node_count"))
+                                   .toInt());
+    const QJsonArray warnings =
+        payload.value(QStringLiteral("warnings")).toArray();
+    for (const QJsonValue &warning : warnings)
+        message += QStringLiteral("\n") + warning.toString();
+    // 自动保存比工程文件新：提示有更新的自动保存可打开，不擅自覆盖。
+    const QString autosave = path + QStringLiteral(".autosave");
+    if (QFileInfo::exists(autosave)
+        && QFileInfo(autosave).lastModified()
+               > QFileInfo(path).lastModified())
+        message += tr("\n同目录有更新的自动保存（%1），"
+                      "那是上次没保存就关掉的版本，需要的话用"
+                      "「打开工程」选它。")
+                       .arg(QFileInfo(autosave).fileName());
+    m_workspace->showStatus(message);
+    if (!warnings.isEmpty())
+        AppToast::show(this, message, AppToast::Level::Warning);
+}
+
+void MatteBoxMainWindow::onProjectRequestFinished(
+    int id, bool ok, const QJsonObject &payload)
+{
+    if (id == m_modelsReqId) {
+        m_modelsReqId = -1;
+        if (ok)
+            m_workspace->refreshModels(
+                payload.value(QStringLiteral("models")).toArray());
+        return;
+    }
+    const auto it = m_projectRequests.find(id);
+    if (it == m_projectRequests.end())
+        return;
+    const ProjectRequest request = it.value();
+    m_projectRequests.erase(it);
+    if (!ok) {
+        const QString message = PageShared::bridgeErrorText(payload);
+        if (request.kind == QStringLiteral("autosave")) {
+            m_workspace->showStatus(
+                tr("自动保存失败：%1（正式保存时还会再报）").arg(message),
+                true);
+        } else {
+            AppToast::show(
+                this,
+                (request.kind == QStringLiteral("load")
+                     ? tr("工程打开失败：%1")
+                     : tr("工程保存失败：%1"))
+                    .arg(message),
+                AppToast::Level::Error);
+        }
+        if (request.done)
+            request.done(false);
+        return;
+    }
+    if (request.kind == QStringLiteral("load")) {
+        applyLoadedProject(request.path, payload);
+    } else if (request.kind == QStringLiteral("save")) {
+        m_projectPath = request.path;
+        m_workspace->setProjectBaseDir(
+            QFileInfo(request.path).absolutePath());
+        m_modified = false;
+        updateTitle();
+        // 正式存好了，旧自动保存删掉，免得下次打开误报有更新版本。
+        QFile::remove(request.path + QStringLiteral(".autosave"));
+        m_workspace->showStatus(
+            tr("工程已保存：%1").arg(request.path));
+    }
+    if (request.done)
+        request.done(true);
+}
