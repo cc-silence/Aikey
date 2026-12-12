@@ -1,0 +1,713 @@
+// 节点画布操作：放置/插入/连线/改接/桥接/复制粘贴/框/对齐/甩动。
+// 全部走 GraphModel 校验；失败弹中文 toast + statusMessage，不静默。
+#include "node_canvas.h"
+
+#include "node_geometry.h"
+
+#include "../controls/app_toast.h"
+
+#include <QElapsedTimer>
+#include <QJsonArray>
+#include <QSettings>
+#include <algorithm>
+
+namespace mattebox::nodes {
+
+void NodeCanvas::notifyEdited()
+{
+    emit graphEdited();
+    update();
+}
+
+void NodeCanvas::showStatus(const QString &text, bool error)
+{
+    emit statusMessage(text);
+    AppToast::show(this, text,
+                   error ? AppToast::Level::Error : AppToast::Level::Normal);
+}
+
+void NodeCanvas::beginPlacement(const QString &typeId)
+{
+    if (!findNodeType(typeId))
+        return;
+    m_placementType = typeId;
+    m_placementConnectionId.clear();
+    setCursor(Qt::CrossCursor);
+    setFocus();
+    update();
+}
+
+void NodeCanvas::cancelPlacement()
+{
+    m_placementType.clear();
+    m_placementConnectionId.clear();
+    unsetCursor();
+    update();
+}
+
+QString NodeCanvas::placeNodeAt(const QString &typeId, const QPointF &scenePos)
+{
+    const NodeTypeDef *type = findNodeType(typeId);
+    if (!type || !m_model)
+        return {};
+    const QSizeF size = geometry::nodeSize(*type);
+    const QPointF topLeft = scenePos
+        - QPointF(size.width() / 2, geometry::kTitleHeight / 2);
+    const bool wasEmpty = m_model->nodes().isEmpty();
+    QString error;
+    const QString nodeId = m_model->addNode(typeId, topLeft, &error);
+    if (nodeId.isEmpty()) {
+        showStatus(error, true);
+        return {};
+    }
+    // 落连线自动插入。
+    if (!m_placementConnectionId.isEmpty()) {
+        QString insertError;
+        if (!m_model->insertNodeOnConnection(m_placementConnectionId, nodeId,
+                                             &insertError))
+            showStatus(insertError, true);
+        m_placementConnectionId.clear();
+    } else if (wasEmpty && typeId != QStringLiteral("export")) {
+        // 空画布自动补输出节点（照 WiKey）：导出接在新节点右边，
+        // 主输出能接前景口就接前景口，否则试 Alpha 口。
+        const QString exportId = m_model->addNode(
+            QStringLiteral("export"),
+            topLeft + QPointF(size.width() + 120, 0));
+        if (!exportId.isEmpty() && !type->outputs.isEmpty()) {
+            QString connectError;
+            if (m_model->connectNodes(nodeId, type->outputs.first().id,
+                                      exportId, QStringLiteral("fg"),
+                                      &connectError)
+                    .isEmpty()
+                && type->outputs.size() > 1) {
+                m_model->connectNodes(nodeId, type->outputs.at(1).id,
+                                      exportId, QStringLiteral("alpha"),
+                                      &connectError);
+            }
+            showStatus(QStringLiteral("已自动补一个导出节点接在后面，"
+                                      "不用可以删掉。"));
+        }
+    }
+    setSelection({nodeId}, nodeId);
+    notifyEdited();
+    return nodeId;
+}
+
+QString NodeCanvas::insertAfterNode(const QString &typeId,
+                                    const QString &afterId)
+{
+    const NodeInstance *after = m_model ? m_model->node(afterId) : nullptr;
+    const NodeTypeDef *type = findNodeType(typeId);
+    if (!after || !type)
+        return {};
+    const QRectF afterRect = geometry::nodeRect(*after);
+    const QPointF pos(afterRect.right() + 96, after->position.y());
+    QString error;
+    const QString nodeId = m_model->addNode(typeId, pos, &error);
+    if (nodeId.isEmpty()) {
+        showStatus(error, true);
+        return {};
+    }
+    // 选中节点加新节点自动插入其后：after 有下游线就插进第一条，
+    // 没有就直接连 after 主输出→新节点主输入。
+    QString outgoingId;
+    if (after->type() && !after->type()->outputs.isEmpty()) {
+        for (const Connection &conn : m_model->connections())
+            if (conn.fromNode == afterId
+                && conn.fromPort == after->type()->outputs.first().id) {
+                outgoingId = conn.id;
+                break;
+            }
+    }
+    QString connectError;
+    bool ok = false;
+    if (!outgoingId.isEmpty()) {
+        ok = m_model->insertNodeOnConnection(outgoingId, nodeId,
+                                             &connectError);
+        // 空间不足：右侧节点右移让位。
+        if (ok) {
+            const QRectF newRect =
+                geometry::nodeRect(*m_model->node(nodeId));
+            for (const NodeInstance &other : m_model->nodes()) {
+                if (other.id == nodeId || other.id == afterId)
+                    continue;
+                const QRectF otherRect = geometry::nodeRect(other);
+                if (otherRect.intersects(newRect.adjusted(0, -8, 24, 8))
+                    && otherRect.left() > afterRect.left())
+                    m_model->moveNode(
+                        other.id,
+                        other.position
+                            + QPointF(newRect.right() + 48
+                                          - otherRect.left(),
+                                      0));
+            }
+        }
+    } else if (after->type() && !after->type()->outputs.isEmpty()
+               && !type->inputs.isEmpty()) {
+        ok = !m_model->connectNodes(afterId,
+                                    after->type()->outputs.first().id,
+                                    nodeId, type->inputs.first().id,
+                                    &connectError)
+                  .isEmpty();
+    }
+    if (!ok && !connectError.isEmpty())
+        showStatus(QStringLiteral("节点已添加，但没自动接上：%1")
+                       .arg(connectError),
+                   true);
+    setSelection({nodeId}, nodeId);
+    notifyEdited();
+    return nodeId;
+}
+
+QString NodeCanvas::insertOnConnectionAt(const QString &typeId,
+                                         const QString &connectionId,
+                                         const QPointF &scenePos)
+{
+    const NodeTypeDef *type = findNodeType(typeId);
+    if (!type || !m_model)
+        return {};
+    const QSizeF size = geometry::nodeSize(*type);
+    QString error;
+    const QString nodeId = m_model->addNode(
+        typeId,
+        scenePos - QPointF(size.width() / 2, geometry::kTitleHeight / 2),
+        &error);
+    if (nodeId.isEmpty()) {
+        showStatus(error, true);
+        return {};
+    }
+    QString insertError;
+    if (!m_model->insertNodeOnConnection(connectionId, nodeId, &insertError))
+        showStatus(insertError, true);
+    setSelection({nodeId}, nodeId);
+    notifyEdited();
+    return nodeId;
+}
+
+bool NodeCanvas::tryConnect(const PortHit &from, const PortHit &to)
+{
+    // from/to 一入一出（拖线时已保证反方向），统一成输出→输入。
+    const PortHit &out = from.input ? to : from;
+    const PortHit &in = from.input ? from : to;
+    QString error;
+    const QString id =
+        m_model->connectNodes(out.nodeId, out.portId, in.nodeId, in.portId,
+                              &error);
+    if (id.isEmpty()) {
+        showStatus(error, true); // 连错中文提示（类型/自连/重复/成环）
+        return false;
+    }
+    m_selectedConnectionId = id;
+    notifyEdited();
+    return true;
+}
+
+bool NodeCanvas::rewireConnection(const QString &connectionId,
+                                  bool moveFromEnd, const PortHit &target)
+{
+    const Connection *conn = m_model->connection(connectionId);
+    if (!conn)
+        return false;
+    const Connection original = *conn;
+    // 改接原子化：先校验新接法（类型/自连/重复/成环），全过才动旧线；
+    // 动了之后若仍失败，把旧线接回去，不丢线。
+    const QString newFromNode = moveFromEnd ? target.nodeId : original.fromNode;
+    const QString newFromPort = moveFromEnd ? target.portId : original.fromPort;
+    const QString newToNode = moveFromEnd ? original.toNode : target.nodeId;
+    const QString newToPort = moveFromEnd ? original.toPort : target.portId;
+    if (newFromNode == original.fromNode && newFromPort == original.fromPort
+        && newToNode == original.toNode && newToPort == original.toPort)
+        return true; // 接回原处，什么都不做
+    const NodeInstance *fromNode = m_model->node(newFromNode);
+    const NodeInstance *toNode = m_model->node(newToNode);
+    const PortDef *outPort = fromNode && fromNode->type()
+        ? fromNode->type()->outputPort(newFromPort)
+        : nullptr;
+    const PortDef *inPort = toNode && toNode->type()
+        ? toNode->type()->inputPort(newToPort)
+        : nullptr;
+    QString error;
+    if (!outPort || !inPort) {
+        showStatus(QStringLiteral("端口不存在，改接取消，旧线保留。"), true);
+        return false;
+    }
+    if (newFromNode == newToNode) {
+        showStatus(QStringLiteral("节点不能连到自己身上，旧线保留。"), true);
+        return false;
+    }
+    if (!portsCompatible(outPort->type, inPort->type, &error)) {
+        showStatus(error + QStringLiteral("旧线保留。"), true);
+        return false;
+    }
+    for (const Connection &other : m_model->connections()) {
+        if (other.id != connectionId && other.fromNode == newFromNode
+            && other.fromPort == newFromPort && other.toNode == newToNode
+            && other.toPort == newToPort) {
+            showStatus(QStringLiteral("这条线已经有了，旧线保留。"), true);
+            return false;
+        }
+    }
+    if (m_model->wouldCreateCycle(newFromNode, newToNode)) {
+        showStatus(QStringLiteral("这样改接会成环，旧线保留。"), true);
+        return false;
+    }
+    m_model->disconnect(connectionId);
+    const QString newId = m_model->connectNodes(newFromNode, newFromPort,
+                                                newToNode, newToPort, &error);
+    if (newId.isEmpty()) {
+        QString restoreError;
+        m_model->connectNodes(original.fromNode, original.fromPort,
+                              original.toNode, original.toPort, &restoreError);
+        showStatus(QStringLiteral("改接失败：%1旧线已恢复。").arg(error),
+                   true);
+        return false;
+    }
+    m_selectedConnectionId = newId;
+    notifyEdited();
+    return true;
+}
+
+void NodeCanvas::bridgeAndDisconnectNode(const QString &nodeId)
+{
+    // 甩节点/Shift 抽出：断开该节点全部线，前后自动桥接（照 WiKey），
+    // 桥接不上的中文警告，不静默丢线。
+    struct Pending { QString fromNode, fromPort, toNode, toPort; };
+    QVector<Pending> pending;
+    QStringList toRemove;
+    for (const Connection &in : m_model->connections()) {
+        if (in.toNode != nodeId)
+            continue;
+        toRemove.append(in.id);
+        for (const Connection &out : m_model->connections())
+            if (out.fromNode == nodeId && out.toNode != nodeId)
+                pending.append({in.fromNode, in.fromPort, out.toNode,
+                                out.toPort});
+    }
+    for (const Connection &out : m_model->connections())
+        if (out.fromNode == nodeId && !toRemove.contains(out.id))
+            toRemove.append(out.id);
+    if (toRemove.isEmpty())
+        return;
+    for (const QString &id : toRemove)
+        m_model->disconnect(id);
+    QStringList warnings;
+    for (const Pending &item : pending) {
+        QString error;
+        if (m_model->connectNodes(item.fromNode, item.fromPort, item.toNode,
+                                  item.toPort, &error)
+                .isEmpty())
+            warnings.append(error);
+    }
+    if (!warnings.isEmpty())
+        showStatus(QStringLiteral("已断开并桥接，但有线没接上：%1")
+                       .arg(warnings.join(QStringLiteral("；"))),
+                   true);
+    else
+        showStatus(QStringLiteral("已断开该节点的全部连线，前后已自动桥接。"));
+    notifyEdited();
+}
+
+void NodeCanvas::finishNodeDragInsert(const QString &nodeId)
+{
+    // 拖已有无连线节点到连线插入（标题栏碰线高亮后松手）。
+    if (m_insertCandidateConnection.isEmpty())
+        return;
+    const QString connectionId = m_insertCandidateConnection;
+    m_insertCandidateConnection.clear();
+    QString error;
+    if (!m_model->insertNodeOnConnection(connectionId, nodeId, &error)) {
+        showStatus(error, true);
+        return;
+    }
+    // 空间不足右侧节点右移让位。
+    const NodeInstance *node = m_model->node(nodeId);
+    if (node) {
+        const QRectF rect = geometry::nodeRect(*node);
+        for (const NodeInstance &other : m_model->nodes()) {
+            if (other.id == nodeId)
+                continue;
+            const QRectF otherRect = geometry::nodeRect(other);
+            if (otherRect.intersects(rect.adjusted(0, -8, 24, 8))
+                && otherRect.left() > rect.left())
+                m_model->moveNode(other.id,
+                                  other.position
+                                      + QPointF(rect.right() + 48
+                                                    - otherRect.left(),
+                                                0));
+        }
+    }
+    showStatus(QStringLiteral("已插入连线中间。"));
+    notifyEdited();
+}
+
+void NodeCanvas::updateFrameMembershipOnDrop(const QStringList &nodeIds)
+{
+    // 拖节点入框：中心落进框里且还没入框的，加入该框（已入框不转移）。
+    for (const QString &nodeId : nodeIds) {
+        const NodeInstance *node = m_model->node(nodeId);
+        if (!node || !m_model->frameOfNode(nodeId).isEmpty())
+            continue;
+        const QPointF center = geometry::nodeRect(*node).center();
+        for (const FrameBox &frame : m_model->frames()) {
+            if (geometry::frameRect(*m_model, frame).contains(center)) {
+                QStringList members = frame.nodeIds;
+                members.append(nodeId);
+                m_model->pushUndoSnapshot();
+                m_model->setFrameMembers(frame.id, members);
+                showStatus(QStringLiteral("已放入框「%1」。").arg(frame.name));
+                notifyEdited();
+                break;
+            }
+        }
+    }
+    m_dropFrameCandidate.clear();
+}
+
+QPointF NodeCanvas::alignedDragPosition(const QString &nodeId,
+                                        const QPointF &proposed,
+                                        QVector<qreal> *guideX,
+                                        QVector<qreal> *guideY) const
+{
+    const NodeInstance *node = m_model->node(nodeId);
+    if (!node)
+        return proposed;
+    const GraphSettings &settings = m_model->settings();
+    QPointF result = proposed;
+    const QSizeF size = geometry::nodeSize(*node->type());
+    if (settings.snapToGrid) {
+        const qreal step = settings.gridStep > 0 ? settings.gridStep : 24;
+        result.setX(qRound(result.x() / step) * step);
+        result.setY(qRound(result.y() / step) * step);
+    }
+    if (!settings.autoAlign && !settings.centerAlign)
+        return result;
+    // 自动对齐：上边/中线吸附 <10；居中对齐：中心吸附 <60。
+    qreal bestDx = 1e9, bestDy = 1e9;
+    qreal snapX = result.x(), snapY = result.y();
+    for (const NodeInstance &other : m_model->nodes()) {
+        if (other.id == nodeId || m_selection.contains(other.id))
+            continue;
+        const QRectF otherRect = geometry::nodeRect(other);
+        if (settings.autoAlign) {
+            const qreal dyTop = otherRect.top() - result.y();
+            if (qAbs(dyTop) < 10 && qAbs(dyTop) < qAbs(bestDy)) {
+                bestDy = dyTop;
+                snapY = otherRect.top();
+            }
+            const qreal dyCenter =
+                otherRect.center().y() - (result.y() + size.height() / 2);
+            if (qAbs(dyCenter) < 10 && qAbs(dyCenter) < qAbs(bestDy)) {
+                bestDy = dyCenter;
+                snapY = result.y() + dyCenter;
+            }
+            const qreal dxLeft = otherRect.left() - result.x();
+            if (qAbs(dxLeft) < 10 && qAbs(dxLeft) < qAbs(bestDx)) {
+                bestDx = dxLeft;
+                snapX = otherRect.left();
+            }
+        }
+        if (settings.centerAlign) {
+            const qreal dxCenter =
+                otherRect.center().x() - (result.x() + size.width() / 2);
+            if (qAbs(dxCenter) < 60 && qAbs(dxCenter) < qAbs(bestDx)) {
+                bestDx = dxCenter;
+                snapX = result.x() + dxCenter;
+            }
+            const qreal dyCenter =
+                otherRect.center().y() - (result.y() + size.height() / 2);
+            if (qAbs(dyCenter) < 60 && qAbs(dyCenter) < qAbs(bestDy)) {
+                bestDy = dyCenter;
+                snapY = result.y() + dyCenter;
+            }
+        }
+    }
+    if (qAbs(bestDx) < 1e8) {
+        result.setX(snapX);
+        if (guideX)
+            guideX->append(result.x() + size.width() / 2);
+    }
+    if (qAbs(bestDy) < 1e8) {
+        result.setY(snapY);
+        if (guideY)
+            guideY->append(result.y());
+    }
+    return result;
+}
+
+void NodeCanvas::shakeCheck(const QPointF &scenePos)
+{
+    // 甩动检测（照 WiKey）：700ms 内水平三段换向、累计行程 150。
+    // 节点在框里→甩出框；不在框里→断全部线并桥接。一次拖动只触发一次。
+    if (m_shakeFired || m_selection.size() != 1)
+        return;
+    const qint64 now = m_clock->elapsed();
+    m_shakeTrail.append({now, scenePos});
+    while (!m_shakeTrail.isEmpty() && now - m_shakeTrail.first().first > 700)
+        m_shakeTrail.removeFirst();
+    if (m_shakeTrail.size() < 4)
+        return;
+    int reversals = 0;
+    qreal travel = 0;
+    int lastDirection = 0;
+    for (int i = 1; i < m_shakeTrail.size(); ++i) {
+        const qreal dx =
+            m_shakeTrail.at(i).second.x() - m_shakeTrail.at(i - 1).second.x();
+        travel += qAbs(dx);
+        const int direction = dx > 2 ? 1 : (dx < -2 ? -1 : 0);
+        if (direction != 0) {
+            if (lastDirection != 0 && direction != lastDirection)
+                ++reversals;
+            lastDirection = direction;
+        }
+    }
+    if (reversals < 3 || travel < 150)
+        return;
+    m_shakeFired = true;
+    const QString nodeId = m_selection.first();
+    const QString frameId = m_model->frameOfNode(nodeId);
+    if (!frameId.isEmpty()) {
+        for (const FrameBox &frame : m_model->frames()) {
+            if (frame.id != frameId)
+                continue;
+            QStringList members = frame.nodeIds;
+            members.removeAll(nodeId);
+            m_model->pushUndoSnapshot();
+            m_model->setFrameMembers(frameId, members); // 空框自动删
+            showStatus(QStringLiteral("已甩出框「%1」。").arg(frame.name));
+            notifyEdited();
+            break;
+        }
+    } else {
+        bridgeAndDisconnectNode(nodeId);
+    }
+}
+
+void NodeCanvas::deleteSelection()
+{
+    if (!m_model)
+        return;
+    if (m_selectedWaypoint.second >= 0
+        && !m_selectedWaypoint.first.isEmpty()) {
+        if (m_model->removeWaypoint(m_selectedWaypoint.first,
+                                    m_selectedWaypoint.second)) {
+            m_selectedWaypoint = {};
+            notifyEdited();
+        }
+        return;
+    }
+    if (!m_selectedConnectionId.isEmpty()) {
+        if (m_model->disconnect(m_selectedConnectionId)) {
+            m_selectedConnectionId.clear();
+            notifyEdited();
+        }
+        return;
+    }
+    if (!m_selectedFrameId.isEmpty() && m_selection.isEmpty()) {
+        // Delete 只删框不删节点。
+        if (m_model->removeFrame(m_selectedFrameId)) {
+            m_selectedFrameId.clear();
+            notifyEdited();
+        }
+        return;
+    }
+    if (!m_selection.isEmpty()) {
+        QStringList warnings;
+        if (m_model->removeNodes(m_selection, true, &warnings)) {
+            setSelection({}, {});
+            if (!warnings.isEmpty())
+                showStatus(warnings.join(QStringLiteral("；")), true);
+            notifyEdited();
+        }
+    }
+}
+
+void NodeCanvas::copySelection()
+{
+    if (!m_model || m_selection.isEmpty())
+        return;
+    const QJsonObject graph = m_model->toJson();
+    QJsonArray nodes;
+    QPointF origin(1e18, 1e18);
+    for (const QJsonValue &value : graph.value(QStringLiteral("nodes"))
+                                      .toArray()) {
+        const QJsonObject obj = value.toObject();
+        if (!m_selection.contains(obj.value(QStringLiteral("id")).toString()))
+            continue;
+        nodes.append(obj);
+        origin.setX(qMin(origin.x(), obj.value(QStringLiteral("x")).toDouble()));
+        origin.setY(qMin(origin.y(), obj.value(QStringLiteral("y")).toDouble()));
+    }
+    QJsonArray connections;
+    for (const QJsonValue &value :
+         graph.value(QStringLiteral("connections")).toArray()) {
+        const QJsonObject obj = value.toObject();
+        if (m_selection.contains(obj.value(QStringLiteral("from_node"))
+                                     .toString())
+            && m_selection.contains(obj.value(QStringLiteral("to_node"))
+                                        .toString()))
+            connections.append(obj); // 只存内部连线，粘贴时恢复
+    }
+    m_clipboard = {{QStringLiteral("nodes"), nodes},
+                   {QStringLiteral("connections"), connections}};
+    m_clipboardOrigin = origin;
+    showStatus(QStringLiteral("已复制 %1 个节点。").arg(nodes.size()));
+}
+
+void NodeCanvas::cutSelection()
+{
+    copySelection();
+    if (!m_selection.isEmpty())
+        deleteSelection();
+}
+
+void NodeCanvas::pasteAtMouse()
+{
+    if (!m_model || m_clipboard.isEmpty())
+        return;
+    const QPointF target = m_mouseInside
+        ? m_mouseScene
+        : widgetToScene(QPointF(width() / 2.0, height() / 2.0));
+    const QPointF offset = target - m_clipboardOrigin;
+    // 合并 JSON 一次 fromJson：整次粘贴只占一步撤销，内部连线恢复，
+    // 副本标脏不带结果（照 duplicateNodes 语义）。
+    QJsonObject graph = m_model->toJson();
+    QJsonArray nodes = graph.value(QStringLiteral("nodes")).toArray();
+    QJsonArray connections =
+        graph.value(QStringLiteral("connections")).toArray();
+    QHash<QString, QString> idMap;
+    QStringList newIds;
+    auto freshId = [this, &idMap](const QString &prefix) {
+        for (int i = 1;; ++i) {
+            const QString id = prefix + QStringLiteral("paste")
+                + QString::number(i) + QStringLiteral("_")
+                + QString::number(m_model->nodes().size()
+                                  + idMap.size());
+            if (!m_model->node(id) && !m_model->connection(id)
+                && !idMap.values().contains(id))
+                return id;
+        }
+    };
+    QStringList existingNames;
+    for (const NodeInstance &node : m_model->nodes())
+        existingNames.append(node.name);
+    for (const QJsonValue &value :
+         m_clipboard.value(QStringLiteral("nodes")).toArray()) {
+        QJsonObject obj = value.toObject();
+        const QString oldId = obj.value(QStringLiteral("id")).toString();
+        const QString newId = freshId(QStringLiteral("n"));
+        idMap.insert(oldId, newId);
+        newIds.append(newId);
+        obj.insert(QStringLiteral("id"), newId);
+        obj.insert(QStringLiteral("x"),
+                   obj.value(QStringLiteral("x")).toDouble() + offset.x());
+        obj.insert(QStringLiteral("y"),
+                   obj.value(QStringLiteral("y")).toDouble() + offset.y());
+        QString name = obj.value(QStringLiteral("name")).toString();
+        if (existingNames.contains(name))
+            name += QStringLiteral(" 副本");
+        obj.insert(QStringLiteral("name"), name);
+        obj.insert(QStringLiteral("state"), QStringLiteral("dirty"));
+        obj.insert(QStringLiteral("outputs"), QJsonObject());
+        nodes.append(obj);
+    }
+    for (const QJsonValue &value :
+         m_clipboard.value(QStringLiteral("connections")).toArray()) {
+        QJsonObject obj = value.toObject();
+        obj.insert(QStringLiteral("id"), freshId(QStringLiteral("c")));
+        obj.insert(QStringLiteral("from_node"),
+                   idMap.value(obj.value(QStringLiteral("from_node"))
+                                   .toString()));
+        obj.insert(QStringLiteral("to_node"),
+                   idMap.value(obj.value(QStringLiteral("to_node"))
+                                   .toString()));
+        QJsonArray waypoints;
+        for (const QJsonValue &point :
+             obj.value(QStringLiteral("waypoints")).toArray()) {
+            const QJsonObject p = point.toObject();
+            waypoints.append(QJsonObject{
+                {QStringLiteral("x"),
+                 p.value(QStringLiteral("x")).toDouble() + offset.x()},
+                {QStringLiteral("y"),
+                 p.value(QStringLiteral("y")).toDouble() + offset.y()}});
+        }
+        obj.insert(QStringLiteral("waypoints"), waypoints);
+        connections.append(obj);
+    }
+    graph.insert(QStringLiteral("nodes"), nodes);
+    graph.insert(QStringLiteral("connections"), connections);
+    m_model->pushUndoSnapshot();
+    QString error;
+    if (!m_model->fromJson(graph, &error)) {
+        showStatus(QStringLiteral("粘贴失败：%1").arg(error), true);
+        return;
+    }
+    setSelection(newIds, newIds.isEmpty() ? QString() : newIds.last());
+    notifyEdited();
+}
+
+void NodeCanvas::lineUpToGrid()
+{
+    if (!m_model)
+        return;
+    const qreal step = m_model->settings().gridStep > 0
+        ? m_model->settings().gridStep
+        : 24;
+    const QStringList targets = m_selection.isEmpty()
+        ? [&] {
+              QStringList all;
+              for (const NodeInstance &node : m_model->nodes())
+                  all.append(node.id);
+              return all;
+          }()
+        : m_selection;
+    if (targets.isEmpty())
+        return;
+    m_model->pushUndoSnapshot();
+    for (const QString &id : targets) {
+        if (const NodeInstance *node = m_model->node(id))
+            m_model->moveNode(id,
+                              {qRound(node->position.x() / step) * step,
+                               qRound(node->position.y() / step) * step});
+    }
+    showStatus(QStringLiteral("已对齐网格。"));
+    notifyEdited();
+}
+
+void NodeCanvas::createFrameFromSelection()
+{
+    if (!m_model)
+        return;
+    if (m_selection.isEmpty()) {
+        showStatus(QStringLiteral("先选中要框起来的节点，再点画框。"), true);
+        return;
+    }
+    QString error;
+    const QString frameId = m_model->addFrame(
+        m_selection,
+        QStringLiteral("框%1").arg(m_model->frames().size() + 1), &error);
+    if (frameId.isEmpty()) {
+        showStatus(error, true);
+        return;
+    }
+    m_selectedFrameId = frameId;
+    showStatus(QStringLiteral("已建框，双击框标题可改名，右键框可改样式。"));
+    notifyEdited();
+}
+
+void NodeCanvas::togglePassThroughSelection()
+{
+    if (!m_model || m_selection.isEmpty())
+        return;
+    // Ctrl+P 禁用/启用（Pass Through）：以 active 节点状态为准统一切换。
+    const NodeInstance *active = m_model->node(m_activeNodeId);
+    const bool target = !(active && active->passThrough);
+    for (const QString &id : m_selection)
+        m_model->setPassThrough(id, target);
+    showStatus(target ? QStringLiteral("已禁用（Pass Through 直通，不算）。")
+                      : QStringLiteral("已启用。"));
+    if (!m_activeNodeId.isEmpty())
+        emit paramsRefreshRequested(m_activeNodeId);
+    notifyEdited();
+}
+
+} // namespace mattebox::nodes

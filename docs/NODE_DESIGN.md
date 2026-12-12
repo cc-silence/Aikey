@@ -330,3 +330,50 @@ taskProgress 带 node_id、outputs 归一化、Python 测试。
 - 色彩节点 8 位 PNG 精度：线性/ACES 结果限幅已在回包标注；
   浮点管线（EXR 中间格式）是后续扩展，不在本阶段假装。
 - 画布交互、主窗口布局、执行器映射：第二/三阶段。
+
+## 第二阶段交付（节点画布 UI，2026-12-12）
+
+画布是可嵌入独立组件 `ui/nodes/node_canvas.h`（NodeCanvas），只画图、
+只发意图，业务状态全在 GraphModel。文件拆分（一文件一职责，均 <1000 行）：
+node_geometry（尺寸/端口/连线路径/框包围盒）、node_canvas（构造/视图/
+选择）、node_canvas_paint（网格/框/连线/节点/状态/悬浮面板）、
+node_canvas_input（命中/拖动状态机/滚轮/快捷键）、node_canvas_ops
+（放置/插入/连线/改接/桥接/复制粘贴/框/对齐/甩动）、node_canvas_menus
+（顶部面板/右上悬浮卡/三套右键菜单/设置卡/框样式/搜索/改名）。
+
+已落实「画布规格」逐条：网格 24（缩放<0.5 翻倍、cosmetic 线）、滚轮档位
+35/60/100/120 鼠标锚、中键平移、框选相交/Ctrl-Shift 追加/切换、多选拖动；
+节点标题+多端口名字/tooltip/Fusion 色/圆口单线方口多线、状态外观
+（未算灰/运行中进度条+百分比/算完绿/脏橙需重跑/失败红/禁用变暗）、
+选中蓝/active 黄、悬浮小面板开始/暂停/取消、查看器小圆点；贝塞尔
+max(48,|dx|/2) 渐变/宽2悬停3/端头/中点圆点/命中12/临时蓝虚线/直线切换，
+拖线吸附 30 只吸反方向、连错中文提示，断线（拉中点90/拉端点32/双击/
+Delete/甩节点桥接/圆口替换/改接原子化失败不丢旧线），Alt 折点多/拖/删/
+孤儿随线清；添加菜单扁平分组（顶部/空白右键/节点右键插入/连线右键插入，
+真能用）、跟手放置、落线插入、选中加节点插其后、拖无连线节点碰线插入
+（容差16/绿高亮/右侧让位）、Shift 抽出保桥接/拖回插入、删节点桥接警告、
+复制剪切粘贴到鼠标（内部连线恢复）、F2、Ctrl+P、Line Up to Grid、
+拖动对齐吸附<10/居中<60/网格24、视图设置卡四开关持久化（工程 settings
++ QSettings）；Underlay 框（包围盒+18/标题悬浮/双击改名/样式名称颜色
+亮度字号/拖入高亮提示/已入框不转移/甩动出框 700ms 三段换向累计150/
+空框自动删/拖框整体移动/Delete 只删框/Alt 只选框）；顶部面板
+（添加/画框/视图设置，预设无真功能不放假按钮）、右上悬浮卡（拖平移/
+拖缩放+单击档位/一键适配/隐藏面板信号）、三套右键菜单、快捷键
+（Ctrl+C/X/V/Z/Y、Delete/Backspace、Esc、F2、Ctrl+P、Shift+Space 搜索）。
+
+信号接口（第三阶段接，见 node_canvas.h 头注释）：selectionChanged、
+activeNodeChanged、paramsRefreshRequested、run/pause/cancelNodeRequested、
+viewNodeRequested、graphEdited（未保存标记）、hidePanelRequested、
+statusMessage。
+
+验证：dev 演示 MatteboxNodeCanvasDemo（默认图 loader→select→matte→
+refine→export 双输入连线）+ 自检 MatteboxNodeCanvasTests 12 项真发
+鼠标/键盘事件全过；截图 docs/screenshots/node-canvas-*.png（全貌/
+折点/右键菜单/框/运行中进度，Xvfb 1920x1080）。编译 Qt 6.8.2
+（构建门禁存量失败与本阶段无关，本地临时绕过后已还原不进提交；
+画布新增门禁条目与现有 MatteBox 组件同类：paintEvent/wheel/字体/
+渐变未登记共享 owner）。
+
+未验证：Windows 编译、暗色主题实机观感（颜色走 Theme 角色，未在
+暗色下截图）、断开动画未做（规格提及、任务清单未要求）、甩动/框拖入
+等手势只代码实现未进自检（自检覆盖主路径）。

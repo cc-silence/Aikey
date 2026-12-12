@@ -1,0 +1,546 @@
+// 节点画布菜单与卡片：顶部操作面板、右上视图悬浮卡、三套右键菜单、
+// 添加节点菜单（扁平分组）、视图设置卡、框样式卡、搜索添加、改名。
+// 控件全用模板的：AppMenu / ActionButton / CheckBox / TextInput /
+// NumberInput / ScaleSlider / Surface，不手写 QSS、不放假按钮
+// （预设保存/选择/管理没有真功能，本阶段不放，见汇报）。
+#include "node_canvas.h"
+
+#include "node_geometry.h"
+
+#include "../controls/action_button.h"
+#include "../controls/app_menu.h"
+#include "../controls/check_box.h"
+#include "../controls/number_input.h"
+#include "../controls/popup_surface.h"
+#include "../controls/scale_slider.h"
+#include "../controls/surface.h"
+#include "../controls/text_input.h"
+#include "../theme/theme.h"
+
+#include <QAction>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QSettings>
+#include <QVBoxLayout>
+
+namespace mattebox::nodes {
+namespace {
+
+ActionButton *makeButton(QWidget *parent, const QString &text,
+                         const QString &icon, const QString &tooltip,
+                         bool iconOnly = false)
+{
+    auto *action = new QAction(text, parent);
+    action->setToolTip(tooltip);
+    auto *button = new ActionButton(action, icon, 0, parent,
+                                    ActionButton::Appearance::Plain,
+                                    ActionButton::Density::Compact);
+    button->setIconOnly(iconOnly);
+    button->setToolTip(tooltip);
+    button->setProperty("canvasAction", QVariant::fromValue(action));
+    return button;
+}
+
+QAction *actionOf(ActionButton *button)
+{
+    return button->property("canvasAction").value<QAction *>();
+}
+
+} // namespace
+
+void NodeCanvas::buildChrome()
+{
+    // 顶部操作面板：添加节点 / 画框 / 视图设置（照 WiKey 顶部面板，
+    // 预设三项没有真功能不放假按钮）。
+    auto *topSurface = new Surface(Surface::Kind::Toolbar, this);
+    m_topBar = topSurface;
+    auto *topRow = new QHBoxLayout;
+    topRow->setContentsMargins(6, 4, 6, 4);
+    topRow->setSpacing(4);
+    auto *addButton = makeButton(
+        m_topBar, QStringLiteral("添加节点"), QStringLiteral("plus"),
+        QStringLiteral("添加节点（选中一个节点时自动插入它后面；"
+                       "Shift+Space 可搜索）"));
+    auto *frameButton = makeButton(
+        m_topBar, QStringLiteral("画框"), QStringLiteral("frames"),
+        QStringLiteral("把选中的节点框成一组（Underlay 框）"));
+    auto *settingsButton = makeButton(
+        m_topBar, QStringLiteral("视图设置"), QStringLiteral("settings"),
+        QStringLiteral("自动对齐 / 居中对齐 / 直线连线 / 吸附网格"));
+    topRow->addWidget(addButton);
+    topRow->addWidget(frameButton);
+    topRow->addWidget(settingsButton);
+    topSurface->ensureContentLayout()->addLayout(topRow);
+    connect(actionOf(addButton),
+            &QAction::triggered, this, [this, addButton] {
+                showAddNodeMenu(addButton->mapToGlobal(
+                    QPoint(0, addButton->height() + 4)));
+            });
+    connect(actionOf(frameButton), &QAction::triggered, this,
+            [this] { createFrameFromSelection(); });
+    connect(actionOf(settingsButton), &QAction::triggered, this,
+            [this] { showViewSettingsCard(); });
+
+    // 右上视图悬浮卡：按住拖平移 / 拖缩放+单击档位菜单 / 一键适配 /
+    // 隐藏节点面板（信号给第三阶段布局）。
+    auto *cardSurface = new Surface(Surface::Kind::Toolbar, this);
+    m_viewCard = cardSurface;
+    auto *cardRow = new QHBoxLayout;
+    cardRow->setContentsMargins(6, 4, 6, 4);
+    cardRow->setSpacing(4);
+    auto *panButton = makeButton(
+        m_viewCard, QString(), QStringLiteral("hand"),
+        QStringLiteral("按住拖动平移画布"), true);
+    panButton->setObjectName(QStringLiteral("panButton"));
+    auto *zoomButton = makeButton(
+        m_viewCard, QStringLiteral("100%"), QStringLiteral("zoom"),
+        QStringLiteral("单击选缩放档位（35/60/100/120），按住上下拖缩放"));
+    zoomButton->setObjectName(QStringLiteral("zoomButton"));
+    m_zoomAction = actionOf(zoomButton);
+    auto *fitButton = makeButton(m_viewCard, QString(),
+                                 QStringLiteral("scan"),
+                                 QStringLiteral("一键适配：全部节点放进画面"),
+                                 true);
+    auto *hideButton = makeButton(
+        m_viewCard, QString(), QStringLiteral("eye-off"),
+        QStringLiteral("隐藏节点面板（视频面板悬浮栏可再打开）"), true);
+    cardRow->addWidget(panButton);
+    cardRow->addWidget(zoomButton);
+    cardRow->addWidget(fitButton);
+    cardRow->addWidget(hideButton);
+    cardSurface->ensureContentLayout()->addLayout(cardRow);
+    panButton->installEventFilter(this);
+    zoomButton->installEventFilter(this);
+    m_cardDragButton = panButton; // eventFilter 按 objectName 区分
+    // 两个按钮都要进 eventFilter：用同一过滤器，靠 objectName 判断，
+    // m_cardDragButton 只作标记，实际比较 watched 的 objectName。
+    connect(actionOf(zoomButton), &QAction::triggered, this,
+            [this, zoomButton] {
+                showZoomMenu(zoomButton->mapToGlobal(
+                    QPoint(0, zoomButton->height() + 4)));
+            });
+    connect(actionOf(fitButton), &QAction::triggered, this,
+            [this] { fitView(); });
+    connect(actionOf(hideButton), &QAction::triggered, this,
+            [this] { emit hidePanelRequested(); });
+    syncChromeGeometry();
+}
+
+void NodeCanvas::fillAddNodeMenu(
+    AppMenu *menu, const std::function<void(const QString &)> &chosen)
+{
+    // 扁平分组：分类标题（禁用项）+ 节点项，注册表分类驱动。
+    // 注意 WiKey 右键添加菜单装配 bug（菜单没挂上）不要照搬：
+    // 这里每项都 connect triggered，菜单真能用。
+    for (const QString &category : nodeCategories()) {
+        QAction *header = menu->addAction(category);
+        header->setEnabled(false);
+        for (const NodeTypeDef &def : nodeTypeRegistry()) {
+            if (def.category != category)
+                continue;
+            QAction *action = menu->addAction(
+                QStringLiteral("    %1").arg(def.name));
+            action->setToolTip(def.description);
+            const QString typeId = def.id;
+            connect(action, &QAction::triggered, this,
+                    [chosen, typeId] { chosen(typeId); });
+        }
+    }
+}
+
+void NodeCanvas::showAddNodeMenu(const QPoint &globalPos)
+{
+    AppMenu menu(this);
+    fillAddNodeMenu(&menu, [this](const QString &typeId) {
+        // 选中单节点时自动插入其后；没选中跟手放置。
+        if (m_selection.size() == 1)
+            insertAfterNode(typeId, m_selection.first());
+        else
+            beginPlacement(typeId);
+    });
+    menu.exec(globalPos);
+}
+
+void NodeCanvas::showZoomMenu(const QPoint &globalPos)
+{
+    AppMenu menu(this);
+    for (int percent : {35, 60, 100, 120}) {
+        QAction *action =
+            menu.addAction(QStringLiteral("%1%").arg(percent));
+        action->setCheckable(true);
+        action->setChecked(qRound(m_zoom * 100) == percent);
+        connect(action, &QAction::triggered, this,
+                [this, percent] { setZoomPercent(percent); });
+    }
+    menu.addSeparator();
+    QAction *fit = menu.addAction(QStringLiteral("一键适配"));
+    connect(fit, &QAction::triggered, this, [this] { fitView(); });
+    menu.exec(globalPos);
+}
+
+void NodeCanvas::showViewSettingsCard()
+{
+    auto *card = new Surface(Surface::Kind::Settings, this);
+    card->setWindowFlags(Qt::Popup);
+    PopupSurface::prepare(card);
+    QVBoxLayout *layout = card->ensureContentLayout();
+    auto *title = new QLabel(QStringLiteral("视图设置"), card);
+    layout->addWidget(title);
+    struct Toggle {
+        QString label;
+        QString key;
+        bool GraphSettings::*member;
+    };
+    const Toggle toggles[] = {
+        {QStringLiteral("自动对齐（拖动吸附上边/中线）"),
+         QStringLiteral("nodeCanvas/autoAlign"), &GraphSettings::autoAlign},
+        {QStringLiteral("居中对齐（中心吸附）"),
+         QStringLiteral("nodeCanvas/centerAlign"),
+         &GraphSettings::centerAlign},
+        {QStringLiteral("直线连线（关=贝塞尔曲线）"),
+         QStringLiteral("nodeCanvas/straightLines"),
+         &GraphSettings::straightLines},
+        {QStringLiteral("吸附网格（24）"),
+         QStringLiteral("nodeCanvas/snapToGrid"), &GraphSettings::snapToGrid},
+    };
+    for (const Toggle &toggle : toggles) {
+        auto *check = new CheckBox(toggle.label, card);
+        check->setChecked(m_model->settings().*(toggle.member));
+        layout->addWidget(check);
+        connect(check, &QCheckBox::toggled, this,
+                [this, toggle](bool checked) {
+                    GraphSettings settings = m_model->settings();
+                    settings.*(toggle.member) = checked;
+                    m_model->setSettings(settings);
+                    QSettings().setValue(toggle.key, checked);
+                    update();
+                });
+    }
+    card->resize(card->sizeHint());
+    card->move(mapToGlobal(QPoint(10, 56)));
+    card->show();
+}
+
+void NodeCanvas::showContextMenu(const QPoint &globalPos,
+                                 const QPointF &scenePos)
+{
+    const Hit hit = hitTest(scenePos);
+    AppMenu menu(this);
+    auto add = [this, &menu](const QString &text,
+                             const std::function<void()> &fn,
+                             bool enabled = true) {
+        QAction *action = menu.addAction(text);
+        action->setEnabled(enabled);
+        connect(action, &QAction::triggered, this, fn);
+        return action;
+    };
+    if (hit.kind == Hit::Node) {
+        const QString nodeId = hit.nodeId;
+        const NodeInstance *node = m_model->node(nodeId);
+        AppMenu *insertMenu = menu.addSubMenu(QStringLiteral("在此节点后插入"));
+        fillAddNodeMenu(insertMenu, [this, nodeId](const QString &typeId) {
+            insertAfterNode(typeId, nodeId);
+        });
+        menu.addSeparator();
+        add(QStringLiteral("查看结果"), [this, nodeId] {
+            m_viewerNodeId = nodeId;
+            emit viewNodeRequested(nodeId);
+            update();
+        });
+        add(QStringLiteral("开始算这个节点"), [this, nodeId] {
+            emit runNodeRequested(nodeId);
+        }, node && node->state != NodeState::Running && !node->passThrough);
+        menu.addSeparator();
+        add(QStringLiteral("复制\tCtrl+C"), [this] { copySelection(); });
+        add(QStringLiteral("剪切\tCtrl+X"), [this] { cutSelection(); });
+        add(QStringLiteral("粘贴到这里\tCtrl+V"), [this] { pasteAtMouse(); },
+            !m_clipboard.isEmpty());
+        add(QStringLiteral("删除（自动桥接）\tDelete"),
+            [this] { deleteSelection(); });
+        menu.addSeparator();
+        add(QStringLiteral("重命名\tF2"),
+            [this, nodeId] { renameNodeInteractive(nodeId); });
+        add(QStringLiteral("建框（选中节点）"),
+            [this] { createFrameFromSelection(); });
+        add(node && node->passThrough ? QStringLiteral("启用\tCtrl+P")
+                                      : QStringLiteral("禁用（直通）\tCtrl+P"),
+            [this] { togglePassThroughSelection(); });
+        add(QStringLiteral("对齐网格"), [this] { lineUpToGrid(); });
+    } else if (hit.kind == Hit::Connection) {
+        const QString connectionId = hit.connectionId;
+        AppMenu *insertMenu = menu.addSubMenu(QStringLiteral("在此插入节点"));
+        fillAddNodeMenu(insertMenu,
+                        [this, connectionId, scenePos](
+                            const QString &typeId) {
+                            insertOnConnectionAt(typeId, connectionId,
+                                                 scenePos);
+                        });
+        menu.addSeparator();
+        add(QStringLiteral("删除连线"), [this, connectionId] {
+            if (m_model->disconnect(connectionId)) {
+                m_selectedConnectionId.clear();
+                notifyEdited();
+            }
+        });
+        add(QStringLiteral("加折点（Alt+点击连线也可）"),
+            [this, connectionId, scenePos] {
+                const Connection *conn = m_model->connection(connectionId);
+                if (conn && m_model->addWaypoint(
+                                connectionId, conn->waypoints.size(),
+                                scenePos))
+                    notifyEdited();
+            });
+    } else if (hit.kind == Hit::Frame || hit.kind == Hit::FrameTitle) {
+        const QString frameId = hit.frameId;
+        add(QStringLiteral("重命名框"),
+            [this, frameId] { beginInlineRename(QString(), frameId); });
+        add(QStringLiteral("框样式（颜色/亮度/字号）"),
+            [this, frameId] { showFrameStyleCard(frameId); });
+        add(QStringLiteral("删除框（不删节点）"), [this, frameId] {
+            if (m_model->removeFrame(frameId)) {
+                m_selectedFrameId.clear();
+                notifyEdited();
+            }
+        });
+    } else {
+        AppMenu *addMenu = menu.addSubMenu(QStringLiteral("添加节点"));
+        fillAddNodeMenu(addMenu, [this](const QString &typeId) {
+            beginPlacement(typeId);
+        });
+        add(QStringLiteral("搜索添加节点\tShift+Space"),
+            [this] { showSearchAddNode(); });
+        menu.addSeparator();
+        add(QStringLiteral("粘贴到这里\tCtrl+V"), [this] { pasteAtMouse(); },
+            !m_clipboard.isEmpty());
+        add(QStringLiteral("对齐网格"), [this] { lineUpToGrid(); });
+        add(QStringLiteral("画框（选中节点）"),
+            [this] { createFrameFromSelection(); },
+            !m_selection.isEmpty());
+        menu.addSeparator();
+        AppMenu *viewMenu = menu.addSubMenu(QStringLiteral("视图选项"));
+        for (int percent : {35, 60, 100, 120}) {
+            QAction *action =
+                viewMenu->addAction(QStringLiteral("缩放 %1%").arg(percent));
+            connect(action, &QAction::triggered, this,
+                    [this, percent] { setZoomPercent(percent); });
+        }
+        QAction *fit = viewMenu->addAction(QStringLiteral("一键适配"));
+        connect(fit, &QAction::triggered, this, [this] { fitView(); });
+        QAction *settings =
+            viewMenu->addAction(QStringLiteral("视图设置…"));
+        connect(settings, &QAction::triggered, this,
+                [this] { showViewSettingsCard(); });
+    }
+    menu.exec(globalPos);
+}
+
+void NodeCanvas::showFrameStyleCard(const QString &frameId)
+{
+    const FrameBox *frame = nullptr;
+    for (const FrameBox &candidate : m_model->frames())
+        if (candidate.id == frameId)
+            frame = &candidate;
+    if (!frame)
+        return;
+    auto *card = new Surface(Surface::Kind::Settings, this);
+    card->setWindowFlags(Qt::Popup);
+    PopupSurface::prepare(card);
+    QVBoxLayout *layout = card->ensureContentLayout();
+    layout->addWidget(new QLabel(QStringLiteral("框样式"), card));
+    auto *nameInput = new TextInput(card);
+    nameInput->setText(frame->name);
+    nameInput->setPlaceholderText(QStringLiteral("框名称"));
+    layout->addWidget(nameInput);
+    connect(nameInput, &QLineEdit::editingFinished, this,
+            [this, frameId, nameInput] {
+                if (m_model->renameFrame(frameId, nameInput->text()))
+                    notifyEdited();
+            });
+    // 颜色：预设色板（模板 ActionButton 色样）。
+    auto *colorRow = new QHBoxLayout;
+    const QColor colors[] = {QColor(0x3a, 0x6e, 0xa5), QColor(0x2e, 0x7d, 0x5b),
+                             QColor(0x6a, 0x4c, 0x93), QColor(0xa5, 0x3a, 0x3a),
+                             QColor(0xb0, 0x6a, 0x1e), QColor(0x1e, 0x7a, 0x8c),
+                             QColor(0x5a, 0x5a, 0x5a)};
+    for (const QColor &color : colors) {
+        auto *action = new QAction(card);
+        auto *swatch = new ActionButton(action, QString(), 28, card,
+                                        ActionButton::Appearance::Plain,
+                                        ActionButton::Density::Compact);
+        swatch->setColorSwatch(color);
+        swatch->setIconOnly(true);
+        colorRow->addWidget(swatch);
+        connect(action, &QAction::triggered, this, [this, frameId, color] {
+            for (const FrameBox &candidate : m_model->frames())
+                if (candidate.id == frameId
+                    && m_model->setFrameStyle(frameId, color,
+                                              candidate.brightness,
+                                              candidate.fontSize))
+                    notifyEdited();
+        });
+    }
+    layout->addLayout(colorRow);
+    layout->addWidget(new QLabel(QStringLiteral("底色亮度"), card));
+    auto *brightness = new ScaleSlider(card);
+    brightness->setRange(20, 250);
+    brightness->setValue(qRound(frame->brightness * 100));
+    layout->addWidget(brightness);
+    connect(brightness, &QSlider::sliderReleased, this,
+            [this, frameId, brightness] {
+                for (const FrameBox &candidate : m_model->frames())
+                    if (candidate.id == frameId
+                        && m_model->setFrameStyle(
+                               frameId, candidate.color,
+                               brightness->value() / 100.0,
+                               candidate.fontSize))
+                        notifyEdited();
+            });
+    layout->addWidget(new QLabel(QStringLiteral("标题字号"), card));
+    auto *fontSize = new NumberInput(card);
+    fontSize->setRange(10, 36);
+    fontSize->setValue(frame->fontSize);
+    layout->addWidget(fontSize);
+    connect(fontSize, &QSpinBox::editingFinished, this,
+            [this, frameId, fontSize] {
+                for (const FrameBox &candidate : m_model->frames())
+                    if (candidate.id == frameId
+                        && m_model->setFrameStyle(frameId, candidate.color,
+                                                  candidate.brightness,
+                                                  fontSize->value()))
+                        notifyEdited();
+            });
+    card->resize(card->sizeHint());
+    card->move(mapToGlobal(QPoint(10, 56)));
+    card->show();
+}
+
+void NodeCanvas::renameNodeInteractive(const QString &nodeId)
+{
+    beginInlineRename(nodeId, QString());
+}
+
+void NodeCanvas::beginInlineRename(const QString &nodeId,
+                                   const QString &frameId)
+{
+    if (m_renameEditor) {
+        m_renameEditor->deleteLater();
+        m_renameEditor = nullptr;
+    }
+    QRectF sceneRect;
+    QString current;
+    if (!nodeId.isEmpty()) {
+        const NodeInstance *node = m_model->node(nodeId);
+        if (!node)
+            return;
+        sceneRect = geometry::titleRect(*node);
+        current = node->name;
+    } else {
+        for (const FrameBox &frame : m_model->frames())
+            if (frame.id == frameId) {
+                sceneRect = geometry::frameTitleRect(*m_model, frame);
+                current = frame.name;
+            }
+        if (current.isEmpty())
+            return;
+    }
+    m_renameNodeId = nodeId;
+    m_renameFrameId = frameId;
+    m_renameEditor = new TextInput(this);
+    m_renameEditor->setText(current);
+    const QPoint topLeft = sceneToWidget(sceneRect.topLeft()).toPoint();
+    const QSize size(qMax(160, qRound(sceneRect.width() * m_zoom)),
+                     qMax(28, qRound(sceneRect.height() * m_zoom)));
+    m_renameEditor->setGeometry(QRect(topLeft, size));
+    m_renameEditor->show();
+    m_renameEditor->setFocus();
+    m_renameEditor->selectAll();
+    auto finish = [this](bool commit) {
+        if (!m_renameEditor)
+            return;
+        const QString text = m_renameEditor->text().trimmed();
+        const QString nodeId = m_renameNodeId;
+        const QString frameId = m_renameFrameId;
+        m_renameEditor->deleteLater();
+        m_renameEditor = nullptr;
+        m_renameNodeId.clear();
+        m_renameFrameId.clear();
+        if (!commit || text.isEmpty())
+            return;
+        if (!nodeId.isEmpty()) {
+            if (m_model->renameNode(nodeId, text)) {
+                emit paramsRefreshRequested(nodeId);
+                notifyEdited();
+            }
+        } else if (m_model->renameFrame(frameId, text)) {
+            notifyEdited();
+        }
+        setFocus();
+    };
+    connect(m_renameEditor, &QLineEdit::returnPressed, this,
+            [finish] { finish(true); });
+    connect(m_renameEditor, &QLineEdit::editingFinished, this,
+            [finish] { finish(true); });
+}
+
+void NodeCanvas::showSearchAddNode()
+{
+    auto *card = new Surface(Surface::Kind::Settings, this);
+    card->setWindowFlags(Qt::Popup);
+    PopupSurface::prepare(card);
+    QVBoxLayout *layout = card->ensureContentLayout();
+    auto *input = new TextInput(card);
+    input->setPlaceholderText(QStringLiteral("搜节点名，回车添加第一个"));
+    layout->addWidget(input);
+    auto *listLayout = new QVBoxLayout;
+    layout->addLayout(listLayout);
+    auto rebuild = [this, card, listLayout, input](const QString &filter) {
+        while (QLayoutItem *item = listLayout->takeAt(0)) {
+            if (item->widget())
+                item->widget()->deleteLater();
+            delete item;
+        }
+        for (const NodeTypeDef &def : nodeTypeRegistry()) {
+            if (!filter.isEmpty() && !def.name.contains(filter)
+                && !def.id.contains(filter, Qt::CaseInsensitive)
+                && !def.category.contains(filter))
+                continue;
+            auto *button = makeButton(
+                card,
+                QStringLiteral("%1（%2）").arg(def.name, def.category),
+                QStringLiteral("plus"), def.description);
+            listLayout->addWidget(button);
+            const QString typeId = def.id;
+            connect(actionOf(button), &QAction::triggered, this,
+                    [this, card, typeId] {
+                        card->close();
+                        if (m_selection.size() == 1)
+                            insertAfterNode(typeId, m_selection.first());
+                        else
+                            beginPlacement(typeId);
+                    });
+        }
+        card->resize(card->sizeHint());
+    };
+    rebuild(QString());
+    connect(input, &QLineEdit::textChanged, card, rebuild);
+    connect(input, &QLineEdit::returnPressed, card, [this, card, input] {
+        const QString filter = input->text();
+        for (const NodeTypeDef &def : nodeTypeRegistry()) {
+            if (filter.isEmpty() || def.name.contains(filter)
+                || def.id.contains(filter, Qt::CaseInsensitive)) {
+                card->close();
+                if (m_selection.size() == 1)
+                    insertAfterNode(def.id, m_selection.first());
+                else
+                    beginPlacement(def.id);
+                return;
+            }
+        }
+    });
+    card->resize(card->sizeHint());
+    card->move(mapToGlobal(QPoint(width() / 2 - card->width() / 2, 64)));
+    card->show();
+    input->setFocus();
+}
+
+} // namespace mattebox::nodes

@@ -384,6 +384,10 @@ add_library(frame_ui STATIC
   ui/pages/mattebox_page_shell.h ui/pages/mattebox_page_shell.cpp
   ui/nodes/node_types.h
   ui/nodes/graph_model.h ui/nodes/graph_model.cpp
+  ui/nodes/node_geometry.h ui/nodes/node_geometry.cpp
+  ui/nodes/node_canvas.h ui/nodes/node_canvas.cpp
+  ui/nodes/node_canvas_paint.cpp ui/nodes/node_canvas_input.cpp
+  ui/nodes/node_canvas_ops.cpp ui/nodes/node_canvas_menus.cpp
   runtime/mattebox_bridge_client.h runtime/mattebox_bridge_client.cpp
   runtime/mattebox_error_log.h runtime/mattebox_error_log.cpp
   ui/windows/child_window_host.h ui/windows/child_window_host.cpp
@@ -565,6 +569,13 @@ if(BUILD_TESTING)
   target_link_libraries(MatteboxNodeGraphTests PRIVATE frame_ui Qt6::Test)
   set_target_properties(MatteboxNodeGraphTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
   add_test(NAME mattebox_node_graph_contract COMMAND MatteboxNodeGraphTests -o "${PROJECT_BINARY_DIR}/mattebox-node-graph-contract.txt,txt")
+  qt_add_executable(MatteboxNodeCanvasTests ${PROJECT_SOURCE_DIR}/dev/tests/mattebox_node_canvas_test.cpp)
+  target_link_libraries(MatteboxNodeCanvasTests PRIVATE frame_ui Qt6::Test)
+  set_target_properties(MatteboxNodeCanvasTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+  add_test(NAME mattebox_node_canvas_contract COMMAND MatteboxNodeCanvasTests -o "${PROJECT_BINARY_DIR}/mattebox-node-canvas-contract.txt,txt")
+  qt_add_executable(MatteboxNodeCanvasDemo ${PROJECT_SOURCE_DIR}/dev/tests/mattebox_node_canvas_demo.cpp)
+  target_link_libraries(MatteboxNodeCanvasDemo PRIVATE frame_ui)
+  set_target_properties(MatteboxNodeCanvasDemo PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR} WIN32_EXECUTABLE FALSE)
   qt_add_executable(MatteboxViewerResourceTests ${PROJECT_SOURCE_DIR}/dev/tests/mattebox_viewer_resource_test.cpp)
   target_link_libraries(MatteboxViewerResourceTests PRIVATE frame_ui Qt6::Test)
   set_target_properties(MatteboxViewerResourceTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
