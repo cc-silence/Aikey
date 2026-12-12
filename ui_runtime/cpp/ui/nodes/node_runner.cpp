@@ -74,6 +74,41 @@ QJsonObject sequenceEntry(const QStringList &files)
 // 才算完整。桥说成功但缺帧时返回中文原因，调用方标脏不标 Done。
 // fg/alpha 两路都在时帧数还得一致（精修单帧 alpha 除外：它只有
 // 1 帧、fg 是整段，那是正常形状，靠 stage 判断不在这里拦）。
+// 序列帧号连续性真查：文件名尾部数字应严格逐帧 +1
+// （自然序首尾对得上）。缺号/重号/乱序返回中文原因。
+QString sequenceGapProblem(const QStringList &files)
+{
+    QVector<qint64> numbers;
+    for (const QString &file : files) {
+        const QString stem = QFileInfo(file).completeBaseName();
+        int start = stem.size();
+        while (start > 0 && stem.at(start - 1).isDigit())
+            --start;
+        if (start == stem.size())
+            return QString(); // 没帧号的命名不判缺帧
+        bool ok = false;
+        const qint64 number = stem.mid(start).toLongLong(&ok);
+        if (!ok)
+            return QString();
+        numbers.append(number);
+    }
+    for (int i = 1; i < numbers.size(); ++i) {
+        if (numbers.at(i) == numbers.at(i - 1))
+            return QStringLiteral("第 %1 帧号重复了（%2）")
+                .arg(i).arg(numbers.at(i));
+        if (numbers.at(i) < numbers.at(i - 1))
+            return QStringLiteral(
+                       "帧号顺序乱了：第 %1 个是 %2，前一个是 %3")
+                .arg(i).arg(numbers.at(i)).arg(numbers.at(i - 1));
+        if (numbers.at(i) > numbers.at(i - 1) + 1)
+            return QStringLiteral("缺帧：%1 后面直接跳到 %2，"
+                                  "中间缺 %3 帧")
+                .arg(numbers.at(i - 1)).arg(numbers.at(i))
+                .arg(numbers.at(i) - numbers.at(i - 1) - 1);
+    }
+    return QString();
+}
+
 QString outputsProblem(const QJsonObject &outputs)
 {
     QHash<QString, int> routeCounts;
@@ -102,6 +137,9 @@ QString outputsProblem(const QJsonObject &outputs)
                     .arg(it.key())
                     .arg(i)
                     .arg(files.at(i));
+        const QString gap = sequenceGapProblem(files);
+        if (!gap.isEmpty())
+            return QStringLiteral("「%1」这一路%2").arg(it.key(), gap);
         routeCounts.insert(it.key(), files.size());
     }
     const int fg = routeCounts.value(QStringLiteral("fg"), -1);
@@ -191,6 +229,60 @@ NodeRunner::Upstream NodeRunner::upstreamFor(const NodeInstance &node,
     return up;
 }
 
+void NodeRunner::setTimelineRange(int inFrame, int outFrame,
+                                  bool hasRange)
+{
+    m_timelineIn = qMax(0, inFrame);
+    m_timelineOut = outFrame;
+    m_timelineHasRange = hasRange;
+}
+
+NodeRunner::Upstream NodeRunner::resolveUpstream(
+    const NodeInstance &node, const QString &portId,
+    QStringList *visited) const
+{
+    Upstream up = upstreamFor(node, portId);
+    if (!up.connected)
+        return up;
+    const NodeInstance *from = m_model->node(up.nodeId);
+    if (!from || !from->passThrough || !from->type())
+        return up;
+    // 真直通：被直通节点的输出口对应哪个输入口，按端口
+    // 语义打分挑（主图→主图、蒙版→蒙版），递归解析到
+    // 真正算出结果的那个上游。防环：访问过的直通节点
+    // 不再进。
+    if (visited->contains(from->id))
+        return up;
+    visited->append(from->id);
+    const PortDef *outPort = from->type()->outputPort(up.fromPort);
+    const NodeInstance *target = &node;
+    const PortDef *downIn = target->type()
+        ? target->type()->inputPort(portId) : nullptr;
+    if (!outPort || !downIn)
+        return up;
+    QString bestInput;
+    int bestScore = -1000;
+    for (const Connection &conn : m_model->connections()) {
+        if (conn.toNode != from->id)
+            continue;
+        const NodeInstance *src = m_model->node(conn.fromNode);
+        const PortDef *srcOut = src && src->type()
+            ? src->type()->outputPort(conn.fromPort) : nullptr;
+        const PortDef *delIn = from->type()->inputPort(conn.toPort);
+        if (!srcOut || !delIn)
+            continue;
+        const int score =
+            bridgePairScore(*srcOut, *delIn, *outPort, *downIn);
+        if (score > bestScore) {
+            bestScore = score;
+            bestInput = conn.toPort;
+        }
+    }
+    if (bestInput.isEmpty() || bestScore <= -1000)
+        return up; // 直通但没接输入：validateInputs 会报清
+    return resolveUpstream(*from, bestInput, visited);
+}
+
 QString NodeRunner::validateInputs(
     const NodeInstance &node, QHash<QString, Upstream> *inputs)
 {
@@ -198,7 +290,8 @@ QString NodeRunner::validateInputs(
     if (!type)
         return QStringLiteral("不认识这个节点类型：%1。").arg(node.typeId);
     for (const PortDef &port : type->inputs) {
-        const Upstream up = upstreamFor(node, port.id);
+        QStringList visited;
+        const Upstream up = resolveUpstream(node, port.id, &visited);
         inputs->insert(port.id, up);
         if (!up.connected) {
             if (!port.optional)
@@ -215,8 +308,10 @@ QString NodeRunner::validateInputs(
                 .arg(node.name, port.name);
         if (from->passThrough)
             return QStringLiteral(
-                       "上游「%1」被禁用了（Pass Through）：选中它按 "
-                       "Ctrl+P 启用并跑完，再跑「%2」。")
+                       "上游「%1」是直通（Pass Through），但它对应"
+                       "的输入口没接上游结果，直通不过来。给「%1」"
+                       "接好输入，或选中它按直通快捷键恢复计算"
+                       "并跑完，再跑「%2」。")
                 .arg(from->name, node.name);
         if (from->state != NodeState::Done || up.files.isEmpty())
             return QStringLiteral(
@@ -239,6 +334,8 @@ QString NodeRunner::validateInputs(
         else if (!QFileInfo::exists(up.files.last()))
             missing = QStringLiteral("尾帧文件不在了：%1")
                           .arg(up.files.last());
+        else
+            missing = sequenceGapProblem(up.files);
         if (!missing.isEmpty()) {
             m_model->markDirtyFrom(from->id);
             return QStringLiteral(
@@ -347,9 +444,26 @@ bool NodeRunner::buildParams(const NodeInstance &node,
         p[QStringLiteral("video")] = QString();
         p[QStringLiteral("frame_dir")] =
             QFileInfo(image.files.first()).absolutePath();
-        p[QStringLiteral("mask")] = mask.files.first();
-        p[QStringLiteral("start_frame")] = 0;
-        p[QStringLiteral("end_frame")] = image.files.size() - 1;
+        // 时间线入/出点生效于抠像：只算范围内那段，mask
+        // 用入点那帧的（段首帧 mask）。
+        int startFrame = 0;
+        int endFrame = image.files.size() - 1;
+        if (m_timelineHasRange) {
+            startFrame = qBound(0, m_timelineIn, endFrame);
+            endFrame = qBound(startFrame, m_timelineOut, endFrame);
+            if (m_timelineIn > image.files.size() - 1) {
+                *error = QStringLiteral(
+                             "时间线入点 %1 超出素材范围：上游共 "
+                             "%2 帧。把入点往前挪再跑抠像。")
+                             .arg(m_timelineIn)
+                             .arg(image.files.size());
+                return false;
+            }
+        }
+        p[QStringLiteral("mask")] = mask.files.at(
+            qBound(0, startFrame, int(mask.files.size()) - 1));
+        p[QStringLiteral("start_frame")] = startFrame;
+        p[QStringLiteral("end_frame")] = endFrame;
         if (!p.contains(QStringLiteral("fps")))
             p[QStringLiteral("fps")] = 25.0;
     } else if (node.typeId == QStringLiteral("refine")) {
@@ -405,6 +519,13 @@ bool NodeRunner::buildParams(const NodeInstance &node,
         p.remove(QStringLiteral("frame"));
         p.remove(QStringLiteral("apply_to_sequence"));
     } else if (node.typeId == QStringLiteral("export")) {
+        // 时间线入/出点生效于导出（和导出节点 in/out 参数
+        // 同步，见工作区 rangeChanged；这里再注入一遍兜底，
+        // 两边永远一致）。
+        if (m_timelineHasRange) {
+            p[QStringLiteral("in_frame")] = m_timelineIn;
+            p[QStringLiteral("out_frame")] = m_timelineOut;
+        }
         p[QStringLiteral("fg_pattern")] = input("fg").pattern;
         p[QStringLiteral("alpha_pattern")] = input("alpha").pattern;
         // 导出目录：参数里填了就用填的，没填用节点自己的输出目录，
@@ -476,10 +597,11 @@ void NodeRunner::runNode(const QString &nodeId)
     }
     if (node->passThrough) {
         emit statusMessage(
-            QStringLiteral("「%1」被禁用了（Pass Through）：选中它按 "
-                           "Ctrl+P 启用，再点开始。")
+            QStringLiteral("「%1」是直通（Pass Through），不用跑："
+                           "下游直接用它的上游结果。想让它真算，"
+                           "选中它按直通快捷键恢复计算。")
                 .arg(node->name),
-            true);
+            false);
         return;
     }
     QHash<QString, Upstream> inputs;

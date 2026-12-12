@@ -33,6 +33,18 @@ public:
     // 渲染范围（in/out）：默认整段；播放在范围内循环（开了循环时），
     // 跳到开头/结尾跳的是范围两端；抠像/预览用这个范围。
     void setRange(int inFrame, int outFrame);
+    // 单独改一端：入点钳到出点为止、出点钳到入点为止，
+    // 不顶走另一端（打字/拖数字/拖标尺都走这里）。
+    void setInFrame(int inFrame);
+    void setOutFrame(int outFrame);
+    // 运行中锁定入/出点和标尺（播放/逐帧保留）。
+    void setRangeLocked(bool locked);
+    bool rangeLocked() const { return m_rangeLocked; }
+    // 有效入/出（钳到当前总帧数内，显示/播放用）；inFrame/
+    // outFrame 是用户定的原始值，切到帧数少的节点不被钳写掉，
+    // 保存工程也存原始值。
+    int effectiveInFrame() const;
+    int effectiveOutFrame() const;
     // 范围复位成整段（新建工程用；setFrames 不再自己重置范围）。
     void resetRange();
     int inFrame() const { return m_in; }
@@ -126,7 +138,8 @@ private:
     int m_total = 0;
     int m_in = 0;
     int m_out = 0;
-    bool m_hasRange = false;  // 用户/工程定过范围后 setFrames 只钳不重置
+    bool m_hasRange = false;  // 用户/工程定过范围后 setFrames 不重置
+    bool m_rangeLocked = false; // 任务运行中锁入/出点+标尺
     double m_fps = 25.0;
     bool m_playing = false;
     int m_direction = 1;  // 1 正放，-1 倒放

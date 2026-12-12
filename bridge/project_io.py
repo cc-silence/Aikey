@@ -124,7 +124,8 @@ def validate_project(project):
         node_ids.add(node_id)
         node_type = node.get("type")
         node_types[node_id] = node_type
-        if node_type not in KNOWN_NODE_TYPES:
+        if not isinstance(node_type, str) \
+                or node_type not in KNOWN_NODE_TYPES:
             _fail("节点「%s」的类型不认识：%r。这个工程可能是新版本"
                   "MatteBox 存的（有新节点类型），升级后再打开。"
                   % (node.get("name") or node_id, node_type))
@@ -149,7 +150,7 @@ def validate_project(project):
                       % (node.get("name") or node_id, total_files,
                          MAX_OUTPUT_FILES))
         state = node.get("state", "idle")
-        if state not in NODE_STATES:
+        if not isinstance(state, str) or state not in NODE_STATES:
             _fail("节点「%s」的状态不认识：%r。"
                   % (node.get("name") or node_id, state))
     connections = graph.get("connections", [])
@@ -163,7 +164,8 @@ def validate_project(project):
         if not isinstance(conn, dict):
             _fail("第 %d 条连线不是对象，工程文件损坏。" % (index + 1))
         for side in ("from_node", "to_node"):
-            if conn.get(side) not in node_ids:
+            if not isinstance(conn.get(side), str) \
+                    or conn.get(side) not in node_ids:
                 _fail("第 %d 条连线连到了不存在的节点：%r。"
                       "工程文件损坏。" % (index + 1, conn.get(side)))
         for side in ("from_port", "to_port"):
@@ -193,7 +195,7 @@ def validate_project(project):
             _fail("框「%s」的 node_ids 必须是列表。"
                   % (frame.get("name") or frame.get("id")))
         for member in node_ids_in_frame:
-            if member not in node_ids:
+            if not isinstance(member, str) or member not in node_ids:
                 _fail("框「%s」里有不存在的节点：%r。"
                       % (frame.get("name") or frame.get("id"), member))
     return project
@@ -273,10 +275,25 @@ def _result_warnings(project):
     标回 dirty 并警告，不让界面拿着空槽当有结果。"""
     warnings = []
     for node in project["graph"]["nodes"]:
+        if node.get("state") in ("running", "paused"):
+            # 保存时正在跑/暂停的节点，打开后没有任务在跑：
+            # 不能假装还在跑，标 dirty 让用户重跑。
+            node["state"] = "dirty"
+            warnings.append(
+                "节点「%s」保存时是运行/暂停状态，打开后没有任务"
+                "在跑，已标为需要重跑。"
+                % (node.get("name") or node["id"]))
+            continue
         if node.get("state") != "done":
             continue
         outputs = node.get("outputs")
-        if not isinstance(outputs, dict) or not outputs:
+        # outputs 里混着 node_id/out_dir/frame_count 等元数据字段
+        # （build_outputs 的真实形状），只有 dict 且带 files 的
+        # 才是结果路由；元数据当路由查会把已完成节点误标脏。
+        routes = {route: entry for route, entry in outputs.items()
+                  if isinstance(entry, dict) and "files" in entry} \
+            if isinstance(outputs, dict) else {}
+        if not routes:
             # done 却没记任何结果：以前直接放行，界面拿空槽当有结果。
             node["state"] = "dirty"
             warnings.append(
@@ -284,10 +301,7 @@ def _result_warnings(project):
                 "已标为需要重跑。" % (node.get("name") or node["id"]))
             continue
         missing = []
-        for route, entry in outputs.items():
-            if not isinstance(entry, dict):
-                missing.append(route)
-                continue
+        for route, entry in routes.items():
             files = entry.get("files") or []
             if not isinstance(files, list) or not all(
                     isinstance(f, str) for f in files):
@@ -334,6 +348,16 @@ def do_save_project(params):
             "PROJECT_INVALID",
             "工程里有非有限数字（NaN/无穷大）或嵌套太深，存出来"
             "会是坏工程，已取消保存。把参数改成正常数字再保存。")
+    if len(text.encode("utf-8")) > MAX_PROJECT_BYTES:
+        # 保存上限和打开上限同一个：以前 65MB 能存、打开被拒，
+        # 等于存了个打不开的工程。保存前就拦，旧工程不动。
+        raise BridgeError(
+            "PROJECT_INVALID",
+            "工程太大了（%.0f MB），超过上限 %d MB，存出来也打不开，"
+            "已取消保存。检查是不是把大量结果文件清单/参数塞进了"
+            "工程，精简后再保存。"
+            % (len(text.encode("utf-8")) / 1048576,
+               MAX_PROJECT_BYTES // 1048576))
     # 原子写：先写同目录临时文件，fsync 后改名覆盖。写一半断电/
     # 被杀，原工程还在。
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".mattebox-",

@@ -157,9 +157,11 @@ QString wrapModelName(const QString &name) {
 
 QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
     auto *body = new QWidget;
-    // Esc 关闭弹窗（下载在桥里跑，关窗不停下载）。快捷键挂在
-    // body 上、窗口上下文：焦点在弹窗里任何控件都生效。
+    // Esc 关闭弹窗（下载在桥里跑，关窗不停下载）。只在焦点
+    // 落在弹窗内时生效：窗口上下文会让弹窗关掉后还吞全窗口
+    // 的 Esc（数字拖拽 Esc 取消就被它吃掉）。
     auto *escShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), body);
+    escShortcut->setContext(Qt::WidgetWithChildrenShortcut);
     QObject::connect(escShortcut, &QShortcut::activated, body, [body] {
         if (QWidget *window = body->window(); window && window != body)
             window->close();

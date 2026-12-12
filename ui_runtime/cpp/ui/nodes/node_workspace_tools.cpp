@@ -21,6 +21,7 @@
 #include <QLineEdit>
 #include <QShortcut>
 #include <QUrl>
+#include <algorithm>
 
 namespace mattebox::nodes {
 namespace {
@@ -277,7 +278,7 @@ void NodeWorkspace::onToolActivated(const QString &id)
                        true);
             return;
         }
-        const QStringList files = QDir(path).entryList(
+        QStringList files = QDir(path).entryList(
             {QStringLiteral("*.png"), QStringLiteral("*.jpg"),
              QStringLiteral("*.jpeg"), QStringLiteral("*.exr")},
             QDir::Files, QDir::Name);
@@ -287,9 +288,74 @@ void NodeWorkspace::onToolActivated(const QString &id)
                        true);
             return;
         }
-        showStatus(QStringLiteral("序列识别：%1 帧，首帧 %2，尾帧 %3。")
-                       .arg(files.size())
-                       .arg(files.first(), files.last()));
+        // 真查缺帧：解析文件名尾部帧号，按自然序（前缀+帧号）
+        // 排，查连续性/重号/混前缀，不只数文件个数。
+        struct FrameFile { QString name; QString prefix; qint64 number; };
+        QVector<FrameFile> frames;
+        bool allNumbered = true;
+        for (const QString &file : files) {
+            const QString stem = QFileInfo(file).completeBaseName();
+            int start = stem.size();
+            while (start > 0 && stem.at(start - 1).isDigit())
+                --start;
+            bool ok = false;
+            const qint64 number =
+                start < stem.size()
+                    ? stem.mid(start).toLongLong(&ok) : -1;
+            if (!ok)
+                allNumbered = false;
+            frames.append({file, stem.left(start), number});
+        }
+        std::sort(frames.begin(), frames.end(),
+                  [](const FrameFile &a, const FrameFile &b) {
+                      return a.prefix != b.prefix
+                          ? a.prefix < b.prefix
+                          : a.number < b.number;
+                  });
+        QString problem;
+        if (!allNumbered) {
+            problem = QStringLiteral(
+                "有些文件名没有帧号，没法查缺帧，导入时按"
+                "文件名排序，顺序可能不对。");
+        } else {
+            QStringList prefixes;
+            for (const FrameFile &frame : frames)
+                if (!prefixes.contains(frame.prefix))
+                    prefixes.append(frame.prefix);
+            if (prefixes.size() > 1)
+                problem = QStringLiteral(
+                              "文件夹里混了 %1 种前缀（%2），"
+                              "可能是两段序列混在一起。")
+                              .arg(prefixes.size())
+                              .arg(prefixes.join(
+                                  QStringLiteral("、")));
+            QStringList missing;
+            for (int i = 1; i < frames.size() && missing.size() < 8;
+                 ++i) {
+                if (frames.at(i).prefix != frames.at(i - 1).prefix)
+                    continue;
+                if (frames.at(i).number == frames.at(i - 1).number)
+                    missing.append(QStringLiteral("帧号 %1 重复")
+                                       .arg(frames.at(i).number));
+                for (qint64 n = frames.at(i - 1).number + 1;
+                     n < frames.at(i).number && missing.size() < 8;
+                     ++n)
+                    missing.append(QString::number(n));
+            }
+            if (!missing.isEmpty())
+                problem = (problem.isEmpty() ? QString()
+                                             : problem + QStringLiteral(" "))
+                    + QStringLiteral("缺帧/重号：%1。")
+                          .arg(missing.join(QStringLiteral("、")));
+        }
+        showStatus(
+            QStringLiteral("序列识别：%1 帧，首帧 %2，尾帧 %3。%4")
+                .arg(files.size())
+                .arg(frames.first().name, frames.last().name,
+                     problem.isEmpty()
+                         ? QStringLiteral("帧号连续，没有缺帧。")
+                         : problem),
+            !problem.isEmpty());
     } else if (id == QStringLiteral("open-folder")) {
         QString dir;
         if (node->typeId == QStringLiteral("export")) {
@@ -385,15 +451,30 @@ void NodeWorkspace::onToolActivated(const QString &id)
                         QStringLiteral("alpha_%04d.png"), frame)));
         const bool deleted =
             QFileInfo::exists(out) && QFile::remove(out);
-        QFile::remove(out + QStringLiteral(".bak"));
+        const bool deletedBak =
+            QFile::remove(out + QStringLiteral(".bak"));
         const NodeTypeDef *type = node->type();
+        bool paramsChanged = false;
+        m_model.beginUndoGroup();
         for (const ParamDef &def : type->params)
             if (def.key != QStringLiteral("model")
                 && def.key != QStringLiteral("frame"))
-                m_model.setParam(m_selectedNodeId, def.key,
-                                 def.defaultValue);
-        m_paramPanel->showNode(QString());
-        m_paramPanel->showNode(m_selectedNodeId);
+                paramsChanged = m_model.setParam(
+                                    m_selectedNodeId, def.key,
+                                    def.defaultValue)
+                    || paramsChanged;
+        m_model.endUndoGroup();
+        if (!deleted && !deletedBak && !paramsChanged) {
+            // 本来就是默认值、这帧也没精修过：不标脏、不报
+            // 假重置（以前无条件标脏+未保存）。
+            showStatus(QStringLiteral(
+                "这帧本来就是默认参数，也没有精修结果，"
+                "不用重置。"));
+            return;
+        }
+        if (deleted || deletedBak)
+            m_model.markDirtyFrom(m_selectedNodeId);
+        m_paramPanel->refresh();
         emit graphEdited();
         showStatus(deleted ? QStringLiteral("已重置为默认值，并删除了"
                                             "这帧的精修结果。")
@@ -420,23 +501,37 @@ void NodeWorkspace::onPointClicked(const QPoint &pos, bool foreground)
         node->params.value(QStringLiteral("points")).toArray();
     QJsonArray labels =
         node->params.value(QStringLiteral("labels")).toArray();
+    const int oldFrame =
+        node->params.value(QStringLiteral("frame_idx")).toInt(0);
+    const bool crossFrame =
+        !points.isEmpty() && oldFrame != m_timeline->frame();
     points.append(QJsonArray{pos.x(), pos.y()});
     labels.append(foreground ? 1 : 0);
+    m_model.beginUndoGroup();
     m_model.setParam(m_selectedNodeId, QStringLiteral("points"), points);
     m_model.setParam(m_selectedNodeId, QStringLiteral("labels"), labels);
     m_model.setParam(m_selectedNodeId, QStringLiteral("frame_idx"),
                      m_timeline->frame());
-    m_paramPanel->showNode(QString());
-    m_paramPanel->showNode(m_selectedNodeId);
+    m_model.endUndoGroup();
+    m_paramPanel->refresh();
     emit graphEdited();
     refreshViewer();
     showStatus(QStringLiteral("已打%1点 (%2, %3)，共 %4 个点。"
-                              "点节点上的开始跟踪。")
+                              "点节点上的开始跟踪。%5")
                    .arg(foreground ? QStringLiteral("前景")
                                    : QStringLiteral("背景"))
                    .arg(pos.x())
                    .arg(pos.y())
-                   .arg(points.size()));
+                   .arg(points.size())
+                   .arg(crossFrame
+                            ? QStringLiteral(
+                                  "注意：之前的点在第 %1 帧，"
+                                  "打点帧已改到第 %2 帧，旧点"
+                                  "按新帧算。")
+                                  .arg(oldFrame)
+                                  .arg(m_timeline->frame())
+                            : QString()),
+               crossFrame);
 }
 
 bool NodeWorkspace::onMarqueeSelected(const QRect &rectIn)
@@ -454,13 +549,14 @@ bool NodeWorkspace::onMarqueeSelected(const QRect &rectIn)
                    true);
         return false;
     }
+    m_model.beginUndoGroup();
     m_model.setParam(m_selectedNodeId, QStringLiteral("box"),
                      QJsonArray{rect.left(), rect.top(), rect.right(),
                                 rect.bottom()});
     m_model.setParam(m_selectedNodeId, QStringLiteral("frame_idx"),
                      m_timeline->frame());
-    m_paramPanel->showNode(QString());
-    m_paramPanel->showNode(m_selectedNodeId);
+    m_model.endUndoGroup();
+    m_paramPanel->refresh();
     emit graphEdited();
     showStatus(QStringLiteral("框选已存：(%1, %2) 到 (%3, %4)。"
                               "点节点上的开始跟踪。")
@@ -501,6 +597,12 @@ void NodeWorkspace::onTrimapChanged()
         showStatus(QStringLiteral("画笔遮罩存不下来：%1").arg(path), true);
         return;
     }
+    // 画笔帧就是精修关键帧（切帧本身不写参，画的时候写）。
+    if (trimapNode == m_selectedNodeId
+        || m_model.node(trimapNode)->typeId
+               == QStringLiteral("refine"))
+        m_model.setParam(trimapNode, QStringLiteral("frame"),
+                         m_timeline->frame());
     // 笔画变了：精修和下游结果过期，标脏别还显已算完。
     m_model.markDirtyFrom(trimapNode);
     emit graphEdited();
@@ -588,11 +690,8 @@ void NodeWorkspace::installShortcuts()
     // 节点画布自己的键（Ctrl+C/X/V/Z/Y、Delete、Shift+Space 等）
     // 在画布聚焦时由画布处理，这里不重复注册，免得 ambiguous。
     auto add = [this](const char *id, bool alt, auto slot) {
-        const QKeySequence seq =
-            MatteboxShortcuts::sequence(QString::fromLatin1(id), alt);
-        if (seq.isEmpty())
-            return;
-        auto *shortcut = new QShortcut(seq, this);
+        auto *shortcut = MatteboxShortcuts::makeShortcut(
+            this, QString::fromLatin1(id), alt);
         connect(shortcut, &QShortcut::activated, this, [slot] {
             if (!typingInInput())
                 slot();

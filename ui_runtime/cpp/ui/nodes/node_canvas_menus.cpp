@@ -17,6 +17,7 @@
 #include "../controls/surface.h"
 #include "../controls/text_input.h"
 #include "../theme/theme.h"
+#include "../windows/mattebox_shortcuts.h"
 
 #include <QAction>
 #include <QGuiApplication>
@@ -45,6 +46,17 @@ ActionButton *makeButton(QWidget *parent, const QString &text,
     button->setToolTip(tooltip);
     button->setProperty("canvasAction", QVariant::fromValue(action));
     return button;
+}
+
+// 菜单项快捷键后缀从登记表读，改键后菜单跟着变。
+QString withKey(const QString &label, const char *id)
+{
+    const QKeySequence seq =
+        MatteboxShortcuts::sequence(QString::fromLatin1(id));
+    return seq.isEmpty()
+        ? label
+        : label + QLatin1Char('\t')
+              + seq.toString(QKeySequence::NativeText);
 }
 
 QAction *actionOf(ActionButton *button)
@@ -113,7 +125,7 @@ void NodeCanvas::buildChrome()
     auto *addButton = makeButton(
         m_topBar, QStringLiteral("添加节点"), QStringLiteral("plus"),
         QStringLiteral("添加节点（选中一个节点时自动插入它后面；"
-                       "Shift+Space 可搜索）"));
+                       "搜索添加快捷键见设置）"));
     auto *frameButton = makeButton(
         m_topBar, QStringLiteral("画框"), QStringLiteral("frames"),
         QStringLiteral("把选中的节点框成一组（Underlay 框）"));
@@ -339,22 +351,25 @@ void NodeCanvas::showContextMenu(const QPoint &globalPos,
             emit runNodeRequested(nodeId);
         }, node && node->state != NodeState::Running && !node->passThrough);
         menu.addSeparator();
-        add(QStringLiteral("复制\tCtrl+C"), [this] { copySelection(); });
-        add(QStringLiteral("剪切\tCtrl+X"), [this] { cutSelection(); });
-        add(QStringLiteral("粘贴到这里\tCtrl+V"), [this] { pasteAtMouse(); },
+        add(withKey(QStringLiteral("复制"), "canvas_copy"), [this] { copySelection(); });
+        add(withKey(QStringLiteral("剪切"), "canvas_cut"), [this] { cutSelection(); });
+        add(withKey(QStringLiteral("粘贴到这里"), "canvas_paste"), [this] { pasteAtMouse(); },
             !m_clipboard.isEmpty());
-        add(m_selection.size() > 1
-                ? QStringLiteral("删除选中 %1 个节点（自动桥接）\tDelete")
-                      .arg(m_selection.size())
-                : QStringLiteral("删除（自动桥接）\tDelete"),
+        add(withKey(m_selection.size() > 1
+                        ? QStringLiteral("删除选中 %1 个节点（自动桥接）")
+                              .arg(m_selection.size())
+                        : QStringLiteral("删除（自动桥接）"),
+                    "canvas_delete"),
             [this] { deleteSelection(); });
         menu.addSeparator();
-        add(QStringLiteral("重命名\tF2"),
+        add(withKey(QStringLiteral("重命名"), "canvas_rename"),
             [this, nodeId] { renameNodeInteractive(nodeId); });
         add(QStringLiteral("建框（选中节点）"),
             [this] { createFrameFromSelection(); });
-        add(node && node->passThrough ? QStringLiteral("启用\tCtrl+P")
-                                      : QStringLiteral("禁用（直通）\tCtrl+P"),
+        add(withKey(node && node->passThrough
+                        ? QStringLiteral("启用（恢复计算）")
+                        : QStringLiteral("直通（不算，下游用上游）"),
+                    "canvas_pass_through"),
             [this] { togglePassThroughSelection(); });
         add(QStringLiteral("对齐网格"), [this] { lineUpToGrid(); });
     } else if (hit.kind == Hit::Connection) {
@@ -414,7 +429,7 @@ void NodeCanvas::showContextMenu(const QPoint &globalPos,
         add(QStringLiteral("开始算这个节点"), [this, nodeId] {
             emit runNodeRequested(nodeId);
         }, node && node->state != NodeState::Running && !node->passThrough);
-        add(QStringLiteral("重命名\tF2"),
+        add(withKey(QStringLiteral("重命名"), "canvas_rename"),
             [this, nodeId] { renameNodeInteractive(nodeId); });
     } else if (hit.kind == Hit::Frame || hit.kind == Hit::FrameTitle) {
         const QString frameId = hit.frameId;
@@ -433,10 +448,10 @@ void NodeCanvas::showContextMenu(const QPoint &globalPos,
         fillAddNodeMenu(addMenu, [this](const QString &typeId) {
             beginPlacement(typeId);
         });
-        add(QStringLiteral("搜索添加节点\tShift+Space"),
+        add(withKey(QStringLiteral("搜索添加节点"), "add_tool"),
             [this] { showSearchAddNode(); });
         menu.addSeparator();
-        add(QStringLiteral("粘贴到这里\tCtrl+V"), [this] { pasteAtMouse(); },
+        add(withKey(QStringLiteral("粘贴到这里"), "canvas_paste"), [this] { pasteAtMouse(); },
             !m_clipboard.isEmpty());
         add(QStringLiteral("对齐网格"), [this] { lineUpToGrid(); });
         add(QStringLiteral("画框（选中节点）"),
@@ -482,8 +497,17 @@ void NodeCanvas::showFrameStyleCard(const QString &frameId)
             [this, frameId, nameInput] {
                 if (guardEditingLocked())
                     return;
-                if (m_model->renameFrame(frameId, nameInput->text()))
+                if (m_model->renameFrame(frameId, nameInput->text())) {
                     notifyEdited();
+                } else {
+                    showStatus(QStringLiteral(
+                                   "框名没改成：和别的框重名了，"
+                                   "或名字是空的。换一个。"),
+                               true);
+                    for (const FrameBox &frame : m_model->frames())
+                        if (frame.id == frameId)
+                            nameInput->setText(frame.name);
+                }
             });
     // 颜色：预设色板（模板 ActionButton 色样）。
     auto *colorRow = new QHBoxLayout;
@@ -511,14 +535,21 @@ void NodeCanvas::showFrameStyleCard(const QString &frameId)
         });
     }
     layout->addLayout(colorRow);
-    layout->addWidget(new QLabel(QStringLiteral("底色亮度"), card));
+    auto *brightnessLabel =
+        new QLabel(QStringLiteral("底色亮度"), card);
+    layout->addWidget(brightnessLabel);
     // Palette 细滑条（默认 UiScale 是界面缩放专用，带刻度数字，
     // 用在这里会画一排无关的数）；气泡在下面接真实百分比。
     auto *brightness = new ScaleSlider(card, ScaleSlider::Purpose::Palette);
     brightness->setRange(20, 250);
     brightness->setValue(qRound(frame->brightness * 100));
+    brightnessLabel->setText(
+        QStringLiteral("底色亮度 %1%")
+            .arg(qRound(frame->brightness * 100)));
     connect(brightness, &QSlider::valueChanged, brightness,
-            [brightness](int value) {
+            [brightness, brightnessLabel](int value) {
+                brightnessLabel->setText(
+                    QStringLiteral("底色亮度 %1%").arg(value));
                 // Palette 气泡默认按 value/10 显示（调色板约定），
                 // 这里 value 本身就是百分比，盖回真实值。
                 brightness->setToolTip(QStringLiteral("底色亮度 %1%")
@@ -528,17 +559,25 @@ void NodeCanvas::showFrameStyleCard(const QString &frameId)
                                      QStringLiteral("%1%").arg(value));
             });
     layout->addWidget(brightness);
+    auto commitBrightness = [this, frameId, brightness] {
+        if (guardEditingLocked())
+            return;
+        for (const FrameBox &candidate : m_model->frames())
+            if (candidate.id == frameId
+                && m_model->setFrameStyle(
+                       frameId, candidate.color,
+                       brightness->value() / 100.0,
+                       candidate.fontSize))
+                notifyEdited();
+    };
     connect(brightness, &QSlider::sliderReleased, this,
-            [this, frameId, brightness] {
-                if (guardEditingLocked())
-                    return;
-                for (const FrameBox &candidate : m_model->frames())
-                    if (candidate.id == frameId
-                        && m_model->setFrameStyle(
-                               frameId, candidate.color,
-                               brightness->value() / 100.0,
-                               candidate.fontSize))
-                        notifyEdited();
+            commitBrightness);
+    // 键盘方向键调亮度没有 sliderReleased：非拖动的值变化
+    // （键盘/滚轮）直接提交，不然调了不生效。
+    connect(brightness, &QSlider::valueChanged, this,
+            [brightness, commitBrightness](int) {
+                if (!brightness->isSliderDown())
+                    commitBrightness();
             });
     layout->addWidget(new QLabel(QStringLiteral("标题字号"), card));
     auto *fontSize = new NumberInput(card);
@@ -629,9 +668,21 @@ void NodeCanvas::beginInlineRename(const QString &nodeId,
             if (m_model->renameNode(nodeId, text)) {
                 emit paramsRefreshRequested(nodeId);
                 notifyEdited();
+            } else {
+                showStatus(QStringLiteral(
+                               "名字没改成：已经有节点叫「%1」了，"
+                               "换一个名字。")
+                               .arg(text),
+                           true);
             }
         } else if (m_model->renameFrame(frameId, text)) {
             notifyEdited();
+        } else {
+            showStatus(QStringLiteral(
+                           "框名没改成：已经有框叫「%1」了，"
+                           "换一个名字。")
+                           .arg(text),
+                       true);
         }
         setFocus();
     };
@@ -704,11 +755,13 @@ void NodeCanvas::showSearchAddNode()
                 item->widget()->deleteLater();
             delete item;
         }
+        int matched = 0;
         for (const NodeTypeDef &def : nodeTypeRegistry()) {
             if (!filter.isEmpty() && !def.name.contains(filter)
                 && !def.id.contains(filter, Qt::CaseInsensitive)
                 && !def.category.contains(filter))
                 continue;
+            ++matched;
             auto *button = makeButton(
                 listWidget,
                 QStringLiteral("%1（%2）").arg(def.name, def.category),
@@ -725,6 +778,16 @@ void NodeCanvas::showSearchAddNode()
                         else
                             beginPlacement(typeId);
                     });
+        }
+        if (matched == 0) {
+            auto *hint = new QLabel(
+                QStringLiteral("没有匹配的节点，换个关键词试试"
+                               "（如：导入、抠像、导出、调色）。"),
+                listWidget);
+            hint->setWordWrap(true);
+            hint->setProperty("themeTextRole",
+                              QStringLiteral("secondary"));
+            listLayout->addWidget(hint);
         }
         fitCard();
     };
@@ -744,6 +807,10 @@ void NodeCanvas::showSearchAddNode()
                 return;
             }
         }
+        showStatus(QStringLiteral(
+                       "没有匹配「%1」的节点，换个关键词试试。")
+                       .arg(filter),
+                   true);
     });
     fitCard();
     card->show();

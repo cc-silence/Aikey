@@ -55,7 +55,12 @@ void styleHintLabel(QLabel *label);
 QLayout *makeSliderRow(const QString &label, int min, int max, int step,
                        int value, const QString &unit, const QString &tooltip,
                        ScaleSlider **out, QLabel **valueOut = nullptr,
-                       const std::function<QString(int)> &format = {});
+                       const std::function<QString(int)> &format = {},
+                       int dragBaseStep = 0,
+                       const std::function<bool(const QString &, int *)>
+                           &parseValue = {},
+                       const std::function<void(const QString &)>
+                           &invalidInput = {});
 // 下拉框占整行宽（标签在上面、框在下面），别和标签挤一行——
 // 以前“预设”那行框只有 150 像素，长名字被截断。
 // 原来是抠像页里的局部 lambda（mattebox_page_matte.cpp:185-197），

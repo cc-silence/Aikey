@@ -260,6 +260,50 @@ inline QString bestOutputPortId(const NodeTypeDef &source, PortType toType)
     return bestScore <= -1000 ? QString() : bestId;
 }
 
+// 删节点/抽出节点自动桥接的配对打分：上游输出经被删节点的
+// 输入口→输出口，接到下游输入口。按语义配对（主图→主图、
+// 蒙版/Alpha→蒙版/Alpha），参考口和效果蒙版口不参与桥接
+// （它们是辅助输入，桥过去会把参考图当主图喂下游）。
+// 分数越高越对；-1000 = 不许接。调用方对每个下游口只取
+// 分数最高的一条，不交叉全接。
+inline int bridgePairScore(const PortDef &upstreamOut,
+                           const PortDef &deletedIn,
+                           const PortDef &deletedOut,
+                           const PortDef &downstreamIn)
+{
+    if (deletedIn.role == QStringLiteral("reference")
+        || deletedIn.role == QStringLiteral("effectMask")
+        || downstreamIn.role == QStringLiteral("reference")
+        || downstreamIn.role == QStringLiteral("effectMask"))
+        return -1000;
+    if (!portsCompatible(upstreamOut.type, downstreamIn.type))
+        return -1000;
+    const auto isMask = [](PortType type) {
+        return type == PortType::Mask || type == PortType::Alpha;
+    };
+    int score = 0;
+    // 被删节点内部的对应关系是主判据：主图进→主图出、
+    // 蒙版进→蒙版出。单输入多输出（如导入只有主图进、
+    // 前景+Alpha 出）时主图也能喂 Alpha 口，只是分低些，
+    // 有真蒙版上游时会被真蒙版抢走那个下游口。
+    score += isMask(deletedIn.type) == isMask(deletedOut.type) ? 50 : -20;
+    if (upstreamOut.type == downstreamIn.type)
+        score += 30;
+    else if (isMask(upstreamOut.type) == isMask(downstreamIn.type))
+        score += 15;
+    // 合成类节点两个主图输入（背景+前景）桥接时优先背景：
+    // 删掉合成后下游看到的应该是背景那一路。
+    if (deletedIn.role == QStringLiteral("background"))
+        score += 6;
+    else if (deletedIn.role == QStringLiteral("foreground"))
+        score += 3;
+    if (downstreamIn.role == QStringLiteral("background"))
+        score += 6;
+    else if (downstreamIn.role == QStringLiteral("foreground"))
+        score += 3;
+    return score;
+}
+
 namespace detail {
 
 inline PortDef inPort(const char *id, const char *name, PortType type,
@@ -436,7 +480,9 @@ inline QVector<ParamDef> matteParams()
               {opt("1080p_fast", "1080p 快速"),
                opt("1080p_quality", "1080p 画质（默认）"),
                opt("4k_proxy", "4K 代理"), opt("archive", "存档")},
-              "一键套参数，套完每项还能再单改，不藏起来。"),
+              "一键套参数（和桥 PRESETS 一致）：快速/画质/4K 代理改这里的"
+                "处理尺寸+预热，并把导出格式套到下游导出节点；存档只改导出节点"
+                "（EXR 16f + PIZ），不改抠像参数。套完每项还能再单改。"),
         pString("model", "抠像模型", "模型", "matanyone2",
                 "MatAnyone2 时间抠像模型。"),
         pInt("warmup", "预热帧数", "抠像", 10, 0, 60,

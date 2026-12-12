@@ -44,9 +44,10 @@ class TestNodeOutDir(unittest.TestCase):
         result = color_nodes.do_color_corrector(
             {"input_pattern": src + "/frame_%04d.png", "out_dir": out})
         self.assertEqual(result["frame_count"], 3)
+        # 旧尾巴清掉；多一个节点输出标记文件（B3 防误删）。
         self.assertEqual(sorted(os.listdir(out)),
-                         ["frame_0000.png", "frame_0001.png",
-                          "frame_0002.png"])
+                         [".mattebox-node-output", "frame_0000.png",
+                          "frame_0001.png", "frame_0002.png"])
 
     def test_merge_clears_stale_tail(self):
         bg, fg, out = self.tmp + "/bg", self.tmp + "/fg", self.tmp + "/out"
@@ -58,7 +59,8 @@ class TestNodeOutDir(unittest.TestCase):
              "foreground_pattern": fg + "/frame_%04d.png",
              "out_dir": out})
         self.assertEqual(sorted(os.listdir(out)),
-                         ["frame_0000.png", "frame_0001.png"])
+                         [".mattebox-node-output", "frame_0000.png",
+                          "frame_0001.png"])
 
     def test_loader_out_equals_source_dir_rejected_and_source_kept(self):
         src = self.tmp + "/src"

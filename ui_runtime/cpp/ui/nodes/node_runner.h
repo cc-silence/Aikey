@@ -35,6 +35,9 @@ public:
     // 某节点的独立输出目录（不创建，桥/执行时建）。
     QString nodeOutDir(const QString &nodeId) const;
 
+    // 时间线入/出点（工作区同步进来）：抠像 start/end 和
+    // 导出 in/out 都按这个范围，不再整段跑。
+    void setTimelineRange(int inFrame, int outFrame, bool hasRange);
     bool isRunning() const { return !m_runningNodeId.isEmpty(); }
     QString runningNodeId() const { return m_runningNodeId; }
     bool isPaused() const { return m_paused; }
@@ -64,6 +67,11 @@ private:
 
     Upstream upstreamFor(const NodeInstance &node,
                          const QString &portId) const;
+    // 直通解析：上游是直通节点时，按端口语义找到它对应的
+    // 输入上游，递归解析（防环），下游直接用那份结果。
+    Upstream resolveUpstream(const NodeInstance &node,
+                             const QString &portId,
+                             QStringList *visited) const;
     // 校验必填输入口：没连/上游没跑/脏/失败/结果缺路/缺帧 → 中文
     // 原因；查出上游缺帧时把上游标脏（非 const 就是为这个）。
     QString validateInputs(const NodeInstance &node,
@@ -91,6 +99,9 @@ private:
     bool m_cancelRequested = false;
     // 精修第二步要用的上下文（第一步发请求时记下）。
     QJsonObject m_refineContext;
+    int m_timelineIn = 0;
+    int m_timelineOut = -1;
+    bool m_timelineHasRange = false;
 };
 
 } // namespace mattebox::nodes

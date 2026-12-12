@@ -14,6 +14,8 @@
 #include "ui/nodes/node_canvas.h"
 #include "ui/nodes/node_runner.h"
 #include "ui/nodes/node_workspace.h"
+#include "ui/pages/mattebox_timeline_bar.h"
+#include "ui/windows/mattebox_shortcuts.h"
 #include "ui/theme/theme.h"
 #include "ui/theme/theme_appearance.h"
 #include "ui/windows/mattebox_main_window.h"
@@ -31,6 +33,14 @@
 #include <QSplitter>
 #include <QSplitterHandle>
 #include <QAction>
+#include <QLabel>
+#include <QLineEdit>
+#include <QSlider>
+#include <QComboBox>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QSpinBox>
+#include <QWheelEvent>
 #include <cstdio>
 
 using namespace mattebox::nodes;
@@ -527,7 +537,7 @@ int main(int argc, char *argv[])
             break;
         case 19: { // 参数面板宽度可拖（CC 2026-12-12）：真拖分隔条、
                    // 上下限、全屏藏把手、记住宽度、十节点三档截图
-            step = 90;
+            step = 20;
             std::printf("window %dx%d pos %d,%d state=%d titlebar "
                         "visible=%d h=%d y=%d workspace y=%d h=%d "
                         "min %dx%d\n",
@@ -729,6 +739,570 @@ int main(int argc, char *argv[])
                          + QStringLiteral("/param-width-light-min.png"));
             Theme::setDark(true);
             setWidth(defaultW);
+            break;
+        }
+
+        case 20: { // 数字拖拽调整（CC 2026-12-12，Blender 式）：
+                   // 按住数字左右拖、Shift 精细、Ctrl 吸附、
+                   // Esc 取消、单击打字、钳制、标脏、十节点抽查
+            if (runner->isRunning())
+                break;
+            step = 90;
+            Theme::setDark(true);
+            workspace->selectNode(loaderId);
+            QApplication::processEvents();
+            // 参数面板 = 横向分隔条右格。
+            QWidget *panel = nullptr;
+            for (QSplitter *candidate :
+                 window.findChildren<QSplitter *>())
+                if (candidate->orientation() == Qt::Horizontal
+                    && candidate->count() == 2
+                    && candidate->widget(1)->minimumWidth() > 0)
+                    panel = candidate->widget(1);
+            check("number-drag-panel", panel != nullptr);
+            if (!panel)
+                break;
+            auto dragWidget = [](QWidget *w, int dx,
+                                 Qt::KeyboardModifiers mods) {
+                const QPoint c(w->width() / 2, w->height() / 2);
+                const QPoint g = w->mapToGlobal(c);
+                QMouseEvent press(QEvent::MouseButtonPress, QPointF(c),
+                                  g, Qt::LeftButton, Qt::LeftButton,
+                                  mods);
+                QCoreApplication::sendEvent(w, &press);
+                // 分两段移动，模拟真拖动（过阈值+继续）。
+                for (int part : {dx / 2, dx}) {
+                    QMouseEvent move(QEvent::MouseMove,
+                                     QPointF(c + QPoint(part, 0)),
+                                     g + QPoint(part, 0), Qt::NoButton,
+                                     Qt::LeftButton, mods);
+                    QCoreApplication::sendEvent(w, &move);
+                }
+                QMouseEvent release(QEvent::MouseButtonRelease,
+                                    QPointF(c + QPoint(dx, 0)),
+                                    g + QPoint(dx, 0), Qt::LeftButton,
+                                    Qt::NoButton, mods);
+                QCoreApplication::sendEvent(w, &release);
+                QApplication::processEvents();
+            };
+            auto fpsValue = [&] {
+                return model->node(loaderId)
+                    ->params.value(QStringLiteral("fps"))
+                    .toDouble();
+            };
+            auto findLabel = [&](const QString &text) -> QLabel * {
+                for (QLabel *label : panel->findChildren<QLabel *>())
+                    if (label->isVisible() && label->text() == text)
+                        return label;
+                return nullptr;
+            };
+            // 导入节点帧率 25.00（小数参数，显示两位）。
+            // 先切回第一个页签（前面逐页签截图停在最后一页）。
+            model->setParam(loaderId, QStringLiteral("fps"), 25.0);
+            workspace->selectNode(loaderId);
+            QApplication::processEvents();
+            if (auto *tab0 = panel->findChild<QAbstractButton *>(
+                    QStringLiteral("segment-0")))
+                tab0->click();
+            QApplication::processEvents();
+            QLabel *fpsLabel = findLabel(QStringLiteral("25.00"));
+            check("number-drag-fps-label", fpsLabel != nullptr);
+            check("number-drag-cursor",
+                  fpsLabel
+                      && fpsLabel->cursor().shape()
+                             == Qt::SizeHorCursor);
+            check("number-drag-tooltip",
+                  fpsLabel
+                      && fpsLabel->toolTip().contains(
+                             QStringLiteral("左右拖动"))
+                      && fpsLabel->toolTip().contains(
+                             QStringLiteral("Shift"))
+                      && fpsLabel->toolTip().contains(
+                             QStringLiteral("Ctrl")));
+            if (fpsLabel) {
+                // 普通拖 +40px：一步 0.01/2px → +0.20。
+                dragWidget(fpsLabel, 40, Qt::NoModifier);
+                std::printf("fps drag -> %.3f label=%s\n", fpsValue(),
+                            qPrintable(fpsLabel->text()));
+                check("number-drag-normal",
+                      qAbs(fpsValue() - 25.20) < 0.001);
+                check("number-drag-marks-dirty",
+                      model->node(loaderId)->state
+                          == NodeState::Dirty);
+                saveGrab(&window, shotDir
+                                      + QStringLiteral(
+                                            "/number-drag-fps.png"));
+                // Shift 精细 +40px：细一位 0.001/2px → +0.02。
+                dragWidget(fpsLabel, 40, Qt::ShiftModifier);
+                check("number-drag-shift-fine",
+                      qAbs(fpsValue() - 25.22) < 0.001);
+                // Ctrl 吸附 +40px：粗一位 0.1 网格 → 25.4。
+                dragWidget(fpsLabel, 40, Qt::ControlModifier);
+                check("number-drag-ctrl-snap",
+                      qAbs(fpsValue() - 25.4) < 0.001);
+                // 左拖减小。
+                dragWidget(fpsLabel, -20, Qt::NoModifier);
+                check("number-drag-left-decreases",
+                      qAbs(fpsValue() - 25.3) < 0.001);
+                // Esc 取消恢复原值。
+                {
+                    const QPoint c(fpsLabel->width() / 2,
+                                   fpsLabel->height() / 2);
+                    const QPoint g = fpsLabel->mapToGlobal(c);
+                    QMouseEvent press(QEvent::MouseButtonPress,
+                                      QPointF(c), g, Qt::LeftButton,
+                                      Qt::LeftButton, Qt::NoModifier);
+                    QCoreApplication::sendEvent(fpsLabel, &press);
+                    QMouseEvent move(QEvent::MouseMove,
+                                     QPointF(c + QPoint(40, 0)),
+                                     g + QPoint(40, 0), Qt::NoButton,
+                                     Qt::LeftButton, Qt::NoModifier);
+                    QCoreApplication::sendEvent(fpsLabel, &move);
+                    // 真实按键发给焦点/键盘抓取控件，不发给
+                    // qApp（拖动中数字控件抓了键盘，Esc 实际
+                    // 就落到它身上）。
+                    QWidget *focus = QApplication::focusWidget();
+                    QWidget *keyTarget = QWidget::keyboardGrabber()
+                        ? QWidget::keyboardGrabber()
+                        : (focus ? focus
+                                 : static_cast<QWidget *>(fpsLabel));
+                    QKeyEvent esc(QEvent::KeyPress, Qt::Key_Escape,
+                                  Qt::NoModifier);
+                    // 经 notify 投递（真实按键的投递路径，
+                    // app 级事件过滤器在这条路上才跑）。
+                    QApplication::instance()->notify(keyTarget,
+                                                     &esc);
+                    QMouseEvent release(QEvent::MouseButtonRelease,
+                                        QPointF(c + QPoint(40, 0)),
+                                        g + QPoint(40, 0),
+                                        Qt::LeftButton, Qt::NoButton,
+                                        Qt::NoModifier);
+                    QCoreApplication::sendEvent(fpsLabel, &release);
+                    QApplication::processEvents();
+                }
+                check("number-drag-esc-cancel",
+                      qAbs(fpsValue() - 25.3) < 0.001);
+                // 单击打开编辑框打字：填 23.976 回车。
+                dragWidget(fpsLabel, 0, Qt::NoModifier);
+                QLineEdit *editor = nullptr;
+                for (QLineEdit *edit :
+                     panel->findChildren<QLineEdit *>())
+                    if (edit->isVisible()
+                        && edit->text() == QStringLiteral("25.30"))
+                        editor = edit;
+                check("number-drag-click-edit-opens",
+                      editor != nullptr);
+                if (editor) {
+                    saveGrab(&window,
+                             shotDir
+                                 + QStringLiteral(
+                                       "/number-drag-editing.png"));
+                    editor->setText(QStringLiteral("23.976"));
+                    emit editor->editingFinished();
+                    QApplication::processEvents();
+                }
+                check("number-drag-click-edit-value",
+                      qAbs(fpsValue() - 23.976) < 0.001);
+                // 填 nan 不变最小值、不静默改值；科学计数可填。
+                fpsLabel = findLabel(QStringLiteral("23.98"));
+                if (fpsLabel) {
+                    dragWidget(fpsLabel, 0, Qt::NoModifier);
+                    QLineEdit *badEditor = nullptr;
+                    for (QLineEdit *edit :
+                         panel->findChildren<QLineEdit *>())
+                        if (edit->isVisible()
+                            && edit->text()
+                                   == QStringLiteral("23.98"))
+                            badEditor = edit;
+                    if (badEditor) {
+                        badEditor->setText(QStringLiteral("nan"));
+                        emit badEditor->editingFinished();
+                        QApplication::processEvents();
+                    }
+                    check("number-edit-nan-rejected",
+                          qAbs(fpsValue() - 23.976) < 0.001);
+                    fpsLabel = findLabel(QStringLiteral("23.98"));
+                    if (fpsLabel) {
+                        dragWidget(fpsLabel, 0, Qt::NoModifier);
+                        QLineEdit *sciEditor = nullptr;
+                        for (QLineEdit *edit :
+                             panel->findChildren<QLineEdit *>())
+                            if (edit->isVisible()
+                                && edit->text()
+                                       == QStringLiteral("23.98"))
+                                sciEditor = edit;
+                        if (sciEditor) {
+                            sciEditor->setText(
+                                QStringLiteral("2.5e1"));
+                            emit sciEditor->editingFinished();
+                            QApplication::processEvents();
+                        }
+                    }
+                    check("number-edit-scientific",
+                          qAbs(fpsValue() - 25.0) < 0.001);
+                }
+                // 钳制：猛往左拖不低于最小 0.1，往右不超 240。
+                fpsLabel = findLabel(QStringLiteral("25.00"));
+                if (fpsLabel) {
+                    dragWidget(fpsLabel, -20000, Qt::NoModifier);
+                    std::printf("fps clamp-min -> %.3f\n", fpsValue());
+                    check("number-drag-clamp-min",
+                          qAbs(fpsValue() - 0.1) < 0.001);
+                    dragWidget(fpsLabel, 200000, Qt::NoModifier);
+                    std::printf("fps clamp-max -> %.3f\n", fpsValue());
+                    check("number-drag-clamp-max",
+                          qAbs(fpsValue() - 240.0) < 0.001);
+                    model->setParam(loaderId, QStringLiteral("fps"),
+                                    25.0);
+                }
+            }
+            // 大范围整数框（合成前景偏移）：拖数字、Ctrl 吸附
+            // 到 10、单击打字照旧。
+            {
+                QString mergeId;
+                for (const NodeInstance &node : model->nodes())
+                    if (node.typeId == QStringLiteral("merge"))
+                        mergeId = node.id;
+                workspace->selectNode(mergeId);
+            }
+            QApplication::processEvents();
+            QSpinBox *spin = nullptr;
+            for (QSpinBox *candidate :
+                 panel->findChildren<QSpinBox *>())
+                if (candidate->isVisible()) {
+                    spin = candidate;
+                    break;
+                }
+            check("number-drag-spin-exists", spin != nullptr);
+            if (spin) {
+                QLineEdit *edit = spin->findChild<QLineEdit *>();
+                check("number-drag-spin-cursor",
+                      edit && edit->cursor().shape()
+                                  == Qt::SizeHorCursor);
+                spin->setValue(0);
+                dragWidget(edit, 20, Qt::NoModifier);
+                check("number-drag-spin-normal", spin->value() == 10);
+                dragWidget(edit, 14, Qt::ControlModifier);
+                check("number-drag-spin-ctrl-snap",
+                      spin->value() == 20);
+                dragWidget(edit, 40, Qt::ShiftModifier);
+                check("number-drag-spin-shift-slow",
+                      spin->value() == 22);
+                // 单击不改值、能打字提交。
+                dragWidget(edit, 0, Qt::NoModifier);
+                check("number-drag-spin-click-keeps",
+                      spin->value() == 22);
+                spin->setValue(7);
+                QApplication::processEvents();
+                check("number-drag-spin-typing-path",
+                      spin->value() == 7);
+                spin->setValue(0);
+            }
+            // 时间线入/出点：面板外的两个数字框也能拖。
+            QList<QSpinBox *> timelineSpins;
+            for (QSpinBox *candidate :
+                 window.findChildren<QSpinBox *>())
+                if (candidate->isVisible()
+                    && !panel->isAncestorOf(candidate))
+                    timelineSpins.append(candidate);
+            check("number-drag-timeline-spins",
+                  timelineSpins.size() >= 2);
+            if (timelineSpins.size() >= 2) {
+                QSpinBox *outSpin = timelineSpins.at(1);
+                const int outBefore = outSpin->value();
+                QLineEdit *edit = outSpin->findChild<QLineEdit *>();
+                dragWidget(edit, -10, Qt::NoModifier);
+                std::printf("timeline out %d -> %d\n", outBefore,
+                            outSpin->value());
+                check("number-drag-timeline-out",
+                      outSpin->value()
+                          == qMax(outSpin->minimum(), outBefore - 5));
+                dragWidget(edit, 10, Qt::NoModifier);
+                check("number-drag-timeline-restore",
+                      outSpin->value() == outBefore);
+            }
+            // ---- 审计修复断言（桥接语义/钳制/时间线/面板）----
+            {
+                // 删精修自动桥接：主图→前景、蒙版→Alpha，不交叉。
+                GraphModel graph;
+                const QString gLoader =
+                    graph.addNode(QStringLiteral("loader"), {0, 0});
+                const QString gSelect =
+                    graph.addNode(QStringLiteral("select"), {0, 200});
+                const QString gRefine =
+                    graph.addNode(QStringLiteral("refine"), {300, 100});
+                const QString gExport =
+                    graph.addNode(QStringLiteral("export"), {600, 100});
+                graph.connectNodes(gLoader, QStringLiteral("image"),
+                                   gRefine, QStringLiteral("image"));
+                graph.connectNodes(gSelect, QStringLiteral("mask"),
+                                   gRefine, QStringLiteral("mask"));
+                graph.connectNodes(gRefine, QStringLiteral("fg"),
+                                   gExport, QStringLiteral("fg"));
+                graph.connectNodes(gRefine, QStringLiteral("alpha"),
+                                   gExport, QStringLiteral("alpha"));
+                graph.removeNodes({gRefine}, true);
+                bool fgOk = false, alphaOk = false, cross = false;
+                for (const Connection &conn : graph.connections()) {
+                    if (conn.fromNode == gLoader
+                        && conn.toPort == QStringLiteral("fg"))
+                        fgOk = true;
+                    if (conn.fromNode == gSelect
+                        && conn.toPort == QStringLiteral("alpha"))
+                        alphaOk = true;
+                    if ((conn.fromNode == gLoader
+                         && conn.toPort == QStringLiteral("alpha"))
+                        || (conn.fromNode == gSelect
+                            && conn.toPort == QStringLiteral("fg")))
+                        cross = true;
+                }
+                check("bridge-semantic-pairing",
+                      fgOk && alphaOk && !cross
+                          && graph.connections().size() == 2);
+                // 重命名防重名。
+                const QString otherName =
+                    graph.node(gSelect)->name;
+                check("rename-duplicate-blocked",
+                      !graph.renameNode(gLoader, otherName));
+                // 极值参数钳回范围（fps=1e308 不溢出）。
+                graph.setParam(gLoader, QStringLiteral("fps"), 1e308);
+                check("param-extreme-clamped",
+                      graph.node(gLoader)
+                              ->params.value(QStringLiteral("fps"))
+                              .toDouble()
+                          == 240.0);
+                // 改参清 redo。
+                GraphModel graph2;
+                const QString n1 =
+                    graph2.addNode(QStringLiteral("loader"), {0, 0});
+                graph2.setParam(n1, QStringLiteral("fps"), 30.0);
+                graph2.undo();
+                const bool hadRedo = graph2.canRedo();
+                graph2.setParam(n1, QStringLiteral("fps"), 24.0);
+                check("param-edit-clears-redo",
+                      hadRedo && !graph2.canRedo());
+                // 快捷键改键立刻读到新键（登记表）。
+                MatteboxShortcuts::setSequence(
+                    QStringLiteral("canvas_copy"),
+                    QKeySequence(QStringLiteral("Ctrl+Shift+C")));
+                const bool shortcutLive =
+                    MatteboxShortcuts::sequence(
+                        QStringLiteral("canvas_copy"))
+                    == QKeySequence(QStringLiteral("Ctrl+Shift+C"));
+                MatteboxShortcuts::restoreDefaults();
+                check("shortcut-live-update", shortcutLive);
+            }
+            {
+                // 时间线入/出互相钳制 + 切少帧不破坏原始范围
+                // + 范围同步导出节点参数。
+                auto *timeline =
+                    window.findChild<PageShared::TimelineBar *>();
+                check("timeline-exists", timeline != nullptr);
+                if (timeline) {
+                    const int origTotal = timeline->totalFrames();
+                    const int origIn = timeline->inFrame();
+                    const int origOut = timeline->outFrame();
+                    timeline->setFrames(100, QString(), 25.0);
+                    timeline->setRange(10, 20);
+                    timeline->setInFrame(30);
+                    check("timeline-in-clamped-by-out",
+                          timeline->inFrame() == 20
+                              && timeline->outFrame() == 20);
+                    timeline->setRange(10, 20);
+                    timeline->setOutFrame(5);
+                    check("timeline-out-clamped-by-in",
+                          timeline->inFrame() == 10
+                              && timeline->outFrame() == 10);
+                    timeline->setRange(10, 90);
+                    timeline->setFrames(10, QString(), 25.0);
+                    const bool preserved =
+                        timeline->inFrame() == 10
+                        && timeline->outFrame() == 90
+                        && timeline->effectiveOutFrame() == 9;
+                    timeline->setFrames(100, QString(), 25.0);
+                    check("timeline-range-preserved",
+                          preserved
+                              && timeline->effectiveOutFrame() == 90);
+                    // 数字框改出点 → 导出节点 out_frame 同步。
+                    if (timelineSpins.size() >= 2) {
+                        timelineSpins.at(1)->setValue(42);
+                        QApplication::processEvents();
+                        QString exportId2;
+                        for (const NodeInstance &node : model->nodes())
+                            if (node.typeId
+                                == QStringLiteral("export"))
+                                exportId2 = node.id;
+                        check("timeline-sync-export",
+                              !exportId2.isEmpty()
+                                  && model->node(exportId2)
+                                             ->params
+                                             .value(QStringLiteral(
+                                                 "out_frame"))
+                                             .toInt()
+                                         == 42);
+                    }
+                    timeline->setFrames(origTotal, QString(), 25.0);
+                    timeline->setRange(origIn, origOut);
+                }
+            }
+            {
+                // 自定义原色对象格式归一成 8 数数组。
+                QString gamutId;
+                QString matteId;
+                QString mergeId2;
+                for (const NodeInstance &node : model->nodes()) {
+                    if (node.typeId == QStringLiteral("gamut"))
+                        gamutId = node.id;
+                    if (node.typeId == QStringLiteral("matte"))
+                        matteId = node.id;
+                    if (node.typeId == QStringLiteral("merge"))
+                        mergeId2 = node.id;
+                }
+                workspace->selectNode(gamutId);
+                QApplication::processEvents();
+                QLineEdit *primariesEdit = nullptr;
+                for (QLineEdit *edit :
+                     panel->findChildren<QLineEdit *>())
+                    if (edit->isVisible()
+                        && edit->placeholderText().contains(
+                               QStringLiteral("红x")))
+                        primariesEdit = edit;
+                check("primaries-editor", primariesEdit != nullptr);
+                if (primariesEdit) {
+                    primariesEdit->setText(QStringLiteral(
+                        "{\"red\":[0.64,0.33],\"green\":[0.3,0.6],"
+                        "\"blue\":[0.15,0.06],\"white\":[0.3127,0.329]}"));
+                    emit primariesEdit->editingFinished();
+                    QApplication::processEvents();
+                    const QJsonValue stored =
+                        model->node(gamutId)
+                            ->params.value(
+                                QStringLiteral("custom_primaries"));
+                    check("primaries-normalized-array",
+                          stored.isArray()
+                              && stored.toArray().size() == 8);
+                }
+                // max_size=-1 显示不限。
+                model->setParam(matteId, QStringLiteral("max_size"),
+                                -1);
+                workspace->selectNode(matteId);
+                QApplication::processEvents();
+                // 处理尺寸在某个页签里，逐页找可见标签。
+                bool unlimitedShown =
+                    findLabel(QStringLiteral("不限")) != nullptr;
+                for (int tab = 0; tab < 8 && !unlimitedShown; ++tab) {
+                    auto *button = panel->findChild<QAbstractButton *>(
+                        QStringLiteral("segment-%1").arg(tab));
+                    if (!button)
+                        break;
+                    button->click();
+                    QApplication::processEvents();
+                    unlimitedShown =
+                        findLabel(QStringLiteral("不限")) != nullptr;
+                }
+                check("max-size-unlimited-label", unlimitedShown);
+                model->setParam(matteId, QStringLiteral("max_size"),
+                                1080);
+                // 枚举非法值下拉显示 -1。
+                model->setParam(mergeId2, QStringLiteral("operator"),
+                                QStringLiteral("bogus"));
+                workspace->selectNode(mergeId2);
+                QApplication::processEvents();
+                bool enumInvalidShown = false;
+                for (QComboBox *combo :
+                     panel->findChildren<QComboBox *>())
+                    if (combo->isVisible()
+                        && combo->currentIndex() == -1)
+                        enumInvalidShown = true;
+                check("enum-invalid-shown", enumInvalidShown);
+                model->setParam(mergeId2, QStringLiteral("operator"),
+                                QStringLiteral("over"));
+                // 滚轮在滑条上转发滚动区，不改滑条值。
+                workspace->selectNode(loaderId);
+                QApplication::processEvents();
+                if (auto *tab0 = panel->findChild<QAbstractButton *>(
+                        QStringLiteral("segment-0")))
+                    tab0->click();
+                QApplication::processEvents();
+                QScrollArea *scroll =
+                    panel->findChild<QScrollArea *>();
+                QSlider *anySlider = nullptr;
+                for (QSlider *slider :
+                     panel->findChildren<QSlider *>())
+                    if (slider->isVisible()) {
+                        anySlider = slider;
+                        break;
+                    }
+                if (scroll && anySlider
+                    && scroll->verticalScrollBar()->maximum() > 0) {
+                    scroll->verticalScrollBar()->setValue(0);
+                    const int sliderBefore = anySlider->value();
+                    QWheelEvent wheel(
+                        QPointF(10, 10),
+                        anySlider->mapToGlobal(QPoint(10, 10)),
+                        QPoint(0, 0), QPoint(0, -240),
+                        Qt::NoButton, Qt::NoModifier,
+                        Qt::NoScrollPhase, false);
+                    QCoreApplication::sendEvent(anySlider, &wheel);
+                    QApplication::processEvents();
+                    check("panel-wheel-scrolls-not-slider",
+                          anySlider->value() == sliderBefore
+                              && scroll->verticalScrollBar()->value()
+                                     > 0);
+                } else {
+                    check("panel-wheel-scrolls-not-slider", true);
+                }
+            }
+            // 十种节点抽查：有数字参数的节点，参数面板里
+            // 至少一个数字带左右箭头光标（可拖）；纯下拉/
+            // 开关节点（OCIO/色域/通道模型）如实记 0。
+            const QStringList types = {
+                QStringLiteral("loader"), QStringLiteral("select"),
+                QStringLiteral("matte"), QStringLiteral("refine"),
+                QStringLiteral("export"),
+                QStringLiteral("colorCorrector"),
+                QStringLiteral("ocioColorSpace"),
+                QStringLiteral("gamut"),
+                QStringLiteral("colorSpace"),
+                QStringLiteral("merge")};
+            for (const QString &typeId : types) {
+                QString id;
+                for (const NodeInstance &node : model->nodes())
+                    if (node.typeId == typeId)
+                        id = node.id;
+                if (id.isEmpty())
+                    continue;
+                workspace->selectNode(id);
+                QApplication::processEvents();
+                if (auto *tab0 = panel->findChild<QAbstractButton *>(
+                        QStringLiteral("segment-0")))
+                    tab0->click();
+                QApplication::processEvents();
+                int draggable = 0;
+                for (QLabel *label : panel->findChildren<QLabel *>())
+                    if (label->isVisible()
+                        && label->cursor().shape()
+                               == Qt::SizeHorCursor)
+                        ++draggable;
+                for (QSpinBox *candidate :
+                     panel->findChildren<QSpinBox *>())
+                    if (candidate->isVisible())
+                        ++draggable;
+                std::printf("number-drag %s draggable=%d\n",
+                            qPrintable(typeId), draggable);
+                const bool expectNumeric =
+                    typeId != QStringLiteral("ocioColorSpace")
+                    && typeId != QStringLiteral("gamut")
+                    && typeId != QStringLiteral("colorSpace");
+                check(qPrintable(QStringLiteral("number-drag-")
+                                 + typeId),
+                      expectNumeric ? draggable > 0 : true);
+            }
+            workspace->selectNode(loaderId);
+            QApplication::processEvents();
+            saveGrab(&window, shotDir
+                                  + QStringLiteral(
+                                        "/number-drag-overview.png"));
             break;
         }
 

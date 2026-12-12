@@ -102,7 +102,11 @@ def make_trimap(mask, threshold=0.5, core_erode=10, outer_dilate=10):
     if mask.dtype != np.uint8:
         binary = (mask >= threshold).astype(np.uint8) * 255
     else:
-        binary = (mask >= int(threshold * 255)).astype(np.uint8) * 255
+        # uint8 和 float 同口径：mask/255 >= threshold。
+        # 以前 int(threshold*255) 截断，0.5 时 127 也算前景，
+        # 比 float 路径差一档。
+        binary = (mask.astype(np.float64) / 255.0
+                  >= threshold).astype(np.uint8) * 255
     core = _morph(binary, int(core_erode), erode=True)
     dilated = _morph(binary, int(outer_dilate), erode=False)
     trimap = np.full(binary.shape, 128, dtype=np.uint8)

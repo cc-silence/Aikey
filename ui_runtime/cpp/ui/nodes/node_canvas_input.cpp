@@ -8,6 +8,7 @@
 
 #include "node_geometry.h"
 #include "../controls/text_input.h"
+#include "../windows/mattebox_shortcuts.h"
 
 #include <QHelpEvent>
 #include <QKeyEvent>
@@ -184,6 +185,12 @@ void NodeCanvas::mousePressEvent(QMouseEvent *event)
         return;
     // 跟手放置：左键落位，右键取消。
     if (!m_placementType.isEmpty()) {
+        if (m_editingLocked) {
+            // 跟手放置中任务启动：取消放置，不落位。
+            cancelPlacement();
+            guardEditingLocked();
+            return;
+        }
         if (event->button() == Qt::LeftButton) {
             const QString typeId = m_placementType;
             m_placementType.clear();
@@ -415,8 +422,28 @@ void NodeCanvas::mouseMoveEvent(QMouseEvent *event)
     if (!m_model)
         return;
     if (!m_placementType.isEmpty()) {
+        if (m_editingLocked) {
+            cancelPlacement();
+            return;
+        }
         // 落连线自动插入候选高亮。
         m_placementConnectionId = connectionAt(m_mouseScene);
+        update();
+        return;
+    }
+    if (m_editingLocked && m_drag != DragMode::None
+        && m_drag != DragMode::Pan
+        && m_drag != DragMode::RubberBand) {
+        // 拖动中任务启动：取消这次拖动，节点位置还原到
+        // 拖动开始处，不把半截拖动写进图里。
+        for (auto it = m_dragNodeStarts.begin();
+             it != m_dragNodeStarts.end(); ++it)
+            m_model->moveNode(it.key(), it.value());
+        m_drag = DragMode::None;
+        m_insertCandidateConnection.clear();
+        m_dropFrameCandidate.clear();
+        m_wireSnap = {};
+        guardEditingLocked();
         update();
         return;
     }
@@ -590,6 +617,19 @@ void NodeCanvas::mouseReleaseEvent(QMouseEvent *event)
     const DragMode drag = m_drag;
     m_drag = DragMode::None;
     unsetCursor();
+    if (m_editingLocked && drag != DragMode::None
+        && drag != DragMode::Pan && drag != DragMode::RubberBand) {
+        // 松手时任务已启动：不插入/不连线/不断线，位置还原。
+        for (auto it = m_dragNodeStarts.begin();
+             it != m_dragNodeStarts.end(); ++it)
+            m_model->moveNode(it.key(), it.value());
+        m_insertCandidateConnection.clear();
+        m_dropFrameCandidate.clear();
+        m_wireSnap = {};
+        m_rewireConnectionId.clear();
+        update();
+        return;
+    }
     m_guideX.clear();
     m_guideY.clear();
     switch (drag) {
@@ -738,24 +778,26 @@ void NodeCanvas::keyPressEvent(QKeyEvent *event)
         QWidget::keyPressEvent(event);
         return;
     }
-    const bool ctrl = event->modifiers() & Qt::ControlModifier;
-    const bool shift = event->modifiers() & Qt::ShiftModifier;
-    if (m_editingLocked
-        && (event->key() == Qt::Key_Delete
-            || event->key() == Qt::Key_Backspace
-            || event->key() == Qt::Key_F2
-            || (ctrl && (event->key() == Qt::Key_X
-                         || event->key() == Qt::Key_V
-                         || event->key() == Qt::Key_Z
-                         || event->key() == Qt::Key_Y
-                         || event->key() == Qt::Key_P))
-            || (shift && event->key() == Qt::Key_Space))) {
+    // 画布键走快捷键登记表（设置里改了立刻生效），不写死。
+    const QKeySequence pressed(event->keyCombination());
+    const auto matches = [&pressed](const char *id, bool alt = false) {
+        const QKeySequence seq = MatteboxShortcuts::sequence(
+            QString::fromLatin1(id), alt);
+        return !seq.isEmpty() && seq == pressed;
+    };
+    const bool editingKey =
+        matches("canvas_delete") || matches("canvas_delete", true)
+        || matches("canvas_rename") || matches("canvas_cut")
+        || matches("canvas_paste") || matches("undo")
+        || matches("redo") || matches("redo", true)
+        || matches("canvas_pass_through")
+        || matches("add_tool");
+    if (m_editingLocked && editingKey) {
         showStatus(QStringLiteral("任务运行中：先暂停/取消或等它跑完，"
                                   "再改节点图。"));
         return;
     }
-    switch (event->key()) {
-    case Qt::Key_Escape:
+    if (event->key() == Qt::Key_Escape) {
         if (!m_placementType.isEmpty())
             cancelPlacement();
         else {
@@ -766,68 +808,45 @@ void NodeCanvas::keyPressEvent(QKeyEvent *event)
             update();
         }
         return;
-    case Qt::Key_Delete:
-    case Qt::Key_Backspace:
+    }
+    if (matches("canvas_delete") || matches("canvas_delete", true)) {
         deleteSelection();
         return;
-    case Qt::Key_F2:
+    }
+    if (matches("canvas_rename")) {
         if (!m_activeNodeId.isEmpty())
             renameNodeInteractive(m_activeNodeId);
         return;
-    case Qt::Key_A:
-        if (ctrl) {
-            // Ctrl+A 全选节点（Fusion 习惯）；运行中也允许选，
-            // 只是不能改图，锁定检查上面没拦它。
-            QStringList all;
-            for (const NodeInstance &node : m_model->nodes())
-                all.append(node.id);
-            setSelection(all, all.isEmpty() ? QString() : all.first());
-            return;
-        }
-        break;
-    case Qt::Key_C:
-        if (ctrl) { copySelection(); return; }
-        break;
-    case Qt::Key_X:
-        if (ctrl) { cutSelection(); return; }
-        break;
-    case Qt::Key_V:
-        if (ctrl) { pasteAtMouse(); return; }
-        break;
-    case Qt::Key_Z:
-        if (ctrl && shift) {
-            if (m_model->redo()) {
-                setSelection({}, {});
-                notifyEdited();
-            }
-            return;
-        }
-        if (ctrl) {
-            if (m_model->undo()) {
-                setSelection({}, {});
-                notifyEdited();
-            }
-            return;
-        }
-        break;
-    case Qt::Key_Y:
-        if (ctrl) {
-            if (m_model->redo()) {
-                setSelection({}, {});
-                notifyEdited();
-            }
-            return;
-        }
-        break;
-    case Qt::Key_P:
-        if (ctrl) { togglePassThroughSelection(); return; }
-        break;
-    case Qt::Key_Space:
-        if (shift) { showSearchAddNode(); return; }
-        break;
-    default:
-        break;
     }
+    if (matches("canvas_select_all")) {
+        QStringList all;
+        for (const NodeInstance &node : m_model->nodes())
+            all.append(node.id);
+        setSelection(all, all.isEmpty() ? QString() : all.first());
+        return;
+    }
+    if (matches("canvas_copy")) { copySelection(); return; }
+    if (matches("canvas_cut")) { cutSelection(); return; }
+    if (matches("canvas_paste")) { pasteAtMouse(); return; }
+    if (matches("undo")) {
+        if (m_model->undo()) {
+            setSelection({}, {});
+            notifyEdited();
+        }
+        return;
+    }
+    if (matches("redo") || matches("redo", true)) {
+        if (m_model->redo()) {
+            setSelection({}, {});
+            notifyEdited();
+        }
+        return;
+    }
+    if (matches("canvas_pass_through")) {
+        togglePassThroughSelection();
+        return;
+    }
+    if (matches("add_tool")) { showSearchAddNode(); return; }
     QWidget::keyPressEvent(event);
 }
 

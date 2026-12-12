@@ -34,6 +34,9 @@ public:
     void setModels(const QJsonArray &models);
     // 运行中锁定参数（防结果和参数对不上）。
     void setLocked(bool locked);
+    // 原地重建当前节点参数（保留滚动位置）：外部改了参数
+    // （时间线同步导出入/出点、任务结束）时刷新显示。
+    void refresh();
 
 signals:
     void paramEdited(const QString &nodeId); // 改参：主窗口标未保存
@@ -42,11 +45,17 @@ signals:
     // 暂停/取消只在节点悬浮小面板，状态看节点本身的绿/橙/红标。
     void statusMessage(const QString &text, bool error);
 
+protected:
+    // 面板内滑条/下拉/数值框的滚轮转发给滚动区，不劫持改值。
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
 private:
     void rebuild();
     QWidget *buildParamControl(const NodeInstance &node,
                                const ParamDef &def, QVBoxLayout *card);
     void applyParam(const QString &key, const QJsonValue &value);
+    void applyParamTo(const QString &nodeId, const QString &key,
+                      const QJsonValue &value);
 
     GraphModel *m_model = nullptr;
     QString m_nodeId;
@@ -61,6 +70,7 @@ private:
     QWidget *m_content = nullptr;
     bool m_locked = false;
     bool m_building = false; // 建控件时设初值不触发改参
+    QString m_lastBuiltNodeId; // 上次重建的节点（滚动保留判断）
 };
 
 } // namespace mattebox::nodes

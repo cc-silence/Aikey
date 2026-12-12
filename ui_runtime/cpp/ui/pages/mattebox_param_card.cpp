@@ -2,6 +2,7 @@
 
 #include "mattebox_param_card.h"
 
+#include "mattebox_number_drag.h"
 #include "mattebox_page_switch.h"
 #include "../controls/action_button.h"
 #include "../controls/app_tool_tip.h"
@@ -9,6 +10,7 @@
 #include "../controls/surface.h"
 #include "../theme/theme.h"
 #include <QAction>
+#include <QEvent>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QScrollArea>
@@ -29,6 +31,31 @@ QWidget *scrollContentFor(QWidget *card) {
     }
     return card;
 }
+
+// 滑条置灰时数值标签同步置灰+tooltip 去拖拽说明。
+class EnabledSyncFilter final : public QObject {
+public:
+    EnabledSyncFilter(QWidget *slider, QLabel *label, QString tooltip,
+                      QObject *parent)
+        : QObject(parent), m_slider(slider), m_label(label),
+          m_tooltip(std::move(tooltip)) {}
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (watched == m_slider
+            && event->type() == QEvent::EnabledChange) {
+            const bool enabled = m_slider->isEnabled();
+            m_label->setEnabled(enabled);
+            m_label->setToolTip(enabled ? m_tooltip + numberDragHint()
+                                        : m_tooltip);
+        }
+        return QObject::eventFilter(watched, event);
+    }
+
+private:
+    QWidget *m_slider;
+    QLabel *m_label;
+    QString m_tooltip;
+};
 
 }  // namespace
 
@@ -123,7 +150,12 @@ QLabel *makeHintLabel(const QString &text, QWidget *parent) {
 QLayout *makeSliderRow(const QString &label, int min, int max, int step,
                        int value, const QString &unit, const QString &tooltip,
                        ScaleSlider **out, QLabel **valueOut,
-                       const std::function<QString(int)> &format) {
+                       const std::function<QString(int)> &format,
+                       int dragBaseStep,
+                       const std::function<bool(const QString &, int *)>
+                           &parseValue,
+                       const std::function<void(const QString &)>
+                           &invalidInput) {
     // 第 4 轮：滑条是模板 ScaleSlider（Purpose::Palette：细滑条，
     // 不画 UiScale 那种 24 格刻度 + 底部数字，高度也只有 32dp），
     // 不是原生 QSlider + 手写 QSS。Palette 有个小毛病：它按调色板
@@ -160,6 +192,8 @@ QLayout *makeSliderRow(const QString &label, int min, int max, int step,
     QObject::connect(slider, &QSlider::valueChanged, valueLabel, refresh);
     QObject::connect(slider, &QSlider::valueChanged, slider,
                      [slider, tooltip, unit, format](int v) {
+                         // 滑条本身不能拖数字，tooltip 不带拖拽说明
+                         // （拖的是上面数值标签，它的提示里有）。
                          slider->setToolTip(tooltip);
                          if (slider->isSliderDown()) {
                              AppToolTip::show(
@@ -171,6 +205,32 @@ QLayout *makeSliderRow(const QString &label, int min, int max, int step,
                          }
                      });
     column->addWidget(slider);
+    // 数值标签 Blender 式拖拽（CC 2026-12-12）：按住数字左右
+    // 拖调整，Shift 精细、Ctrl 吸附、Esc 取消，单击打字。
+    // 走滑条 setValue，valueChanged 照常发，参数标脏/下游脏
+    // 和拖滑条完全一致；滑条置灰（没接通的参数）时不许拖。
+    NumberDragSpec drag;
+    drag.value = [slider] { return slider->value(); };
+    drag.setValue = [slider](int v) { slider->setValue(v); };
+    drag.minimum = min;
+    drag.maximum = max;
+    drag.baseStep = dragBaseStep > 0 ? dragBaseStep : qMax(1, step);
+    drag.enabled = [slider] { return slider->isEnabled(); };
+    drag.clickToEdit = true;
+    drag.editText = [format](int v) {
+        return format ? format(v) : QString::number(v);
+    };
+    drag.parseText = parseValue;
+    drag.invalidInput = invalidInput;
+    installNumberDrag(valueLabel, drag);
+    slider->setToolTip(tooltip);
+    // 置灰同步：滑条置灰（没接通/运行锁定）时数值标签一起
+    // 置灰，tooltip 去掉拖拽说明，免得看着能拖其实不能。
+    valueLabel->setEnabled(slider->isEnabled());
+    if (!slider->isEnabled())
+        valueLabel->setToolTip(tooltip);
+    slider->installEventFilter(
+        new EnabledSyncFilter(slider, valueLabel, tooltip, slider));
     if (out) {
         *out = slider;
     }

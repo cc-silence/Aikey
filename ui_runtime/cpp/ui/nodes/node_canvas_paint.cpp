@@ -42,7 +42,7 @@ QColor stateColor(NodeState state)
 QString stateText(const NodeInstance &node)
 {
     if (node.passThrough)
-        return QStringLiteral("已禁用 · 直通");
+        return QStringLiteral("直通中 · 不算");
     switch (node.state) {
     case NodeState::Done: return QStringLiteral("已算完");
     case NodeState::Dirty: return QStringLiteral("需重跑");
@@ -252,7 +252,7 @@ void NodeCanvas::paintNode(QPainter &painter, const NodeInstance &node) const
     const bool hovered = node.id == m_hoverNodeId;
     painter.save();
     if (node.passThrough)
-        painter.setOpacity(0.55); // 禁用变暗（Pass Through）
+        painter.setOpacity(0.55); // 直通变暗（Pass Through，不算）
     // active 黄外圈（Fusion），选中蓝边。
     if (active) {
         painter.setPen(QPen(QColor(0xf2, 0xc0, 0x14), 3));

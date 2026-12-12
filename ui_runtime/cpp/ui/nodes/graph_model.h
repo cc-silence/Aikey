@@ -148,6 +148,9 @@ public:
     bool moveWaypoint(const QString &connectionId, int index,
                       const QPointF &point);
     bool removeWaypoint(const QString &connectionId, int index);
+    // 改接后把旧线的折点原样搬到新线（不记快照，调用方在撤销组里）。
+    bool setConnectionWaypoints(const QString &connectionId,
+                                const QVector<QPointF> &waypoints);
 
     // ---- 框 ----
     QString addFrame(const QStringList &nodeIds, const QString &name,
@@ -215,6 +218,11 @@ private:
     QVector<QJsonObject> m_redoStack;
     int m_idCounter = 0;
     int m_suppressUndo = 0; // 复合操作内部调用时 >0，不重复记快照
+    // 改参撤销合并：同一节点同一参数连续改（拖滑条逐 tick）
+    // 只记一步，停手超过 1 秒或换参数才记新步。
+    QString m_lastParamNodeId;
+    QString m_lastParamKey;
+    qint64 m_lastParamEditMs = 0;
 };
 
 } // namespace mattebox::nodes

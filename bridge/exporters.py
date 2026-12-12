@@ -251,15 +251,44 @@ def _check_one_side_frames(files, label):
                 "先检查抠像输出，别硬转。" % (label, path, cur, size))
 
 
-def _load_pair(fg_path, al_path):
-    """读一对前景/alpha 图。尺寸不一致直接报错，不写半截文件。"""
+def _read_rgb8(path):
+    """读前景 → uint8 HxWx3。16 位灰度按 /257 缩放
+    （convert("RGB") 会把 >255 截成纯白，半灰变全白）。"""
     from PIL import Image
     import numpy as np
+    with Image.open(path) as img:
+        img.load()
+        if img.mode.startswith("I;16") or img.mode == "I":
+            grey = np.clip(np.round(
+                np.asarray(img, dtype=np.float64) / 257.0),
+                0, 255).astype(np.uint8)
+            return np.dstack([grey, grey, grey])
+        return np.asarray(img.convert("RGB"))
+
+
+def _read_alpha8(path):
+    """读 alpha → uint8 HxW。RGBA/LA 优先用 alpha 通道；
+    纯灰度/RGB 三通道相同没有 alpha 时用亮度（老灰度 alpha
+    序列口径不变）；16 位按 /257 缩放不截白。"""
+    from PIL import Image
+    import numpy as np
+    with Image.open(path) as img:
+        img.load()
+        if img.mode.startswith("I;16") or img.mode == "I":
+            return np.clip(np.round(
+                np.asarray(img, dtype=np.float64) / 257.0),
+                0, 255).astype(np.uint8)
+        if img.mode in ("RGBA", "LA", "PA") or (
+                img.mode == "P" and "transparency" in img.info):
+            return np.asarray(img.convert("RGBA"))[..., 3]
+        return np.asarray(img.convert("L"))
+
+
+def _load_pair(fg_path, al_path):
+    """读一对前景/alpha 图。尺寸不一致直接报错，不写半截文件。"""
     try:
-        with Image.open(fg_path) as _fg_img:
-            fg = np.asarray(_fg_img.convert("RGB"))
-        with Image.open(al_path) as _al_img:
-            al = np.asarray(_al_img.convert("L"))
+        fg = _read_rgb8(fg_path)
+        al = _read_alpha8(al_path)
     except Exception:
         raise ValueError(
             "有一帧读不出来，文件可能坏了：%s / %s\n"
@@ -332,16 +361,14 @@ def write_png_sequence(fg_files, alpha_files, out_dir, prefix, start=0,
             _Image.fromarray(al).save(al_out)
         elif which == "fg":
             try:
-                with _Image.open(fg_path) as _img:
-                    fg = _np.asarray(_img.convert("RGB"))
+                fg = _read_rgb8(fg_path)
             except Exception:
                 raise ValueError("有一帧读不出来，文件可能坏了：%s" % fg_path)
             fg_out = os.path.join(out_dir, "%s_fg_%04d.png" % (prefix, idx))
             _Image.fromarray(fg).save(fg_out)
         else:  # alpha
             try:
-                with _Image.open(al_path) as _img:
-                    al = _np.asarray(_img.convert("L"))
+                al = _read_alpha8(al_path)
             except Exception:
                 raise ValueError("有一帧读不出来，文件可能坏了：%s" % al_path)
             al_out = os.path.join(out_dir, "%s_alpha_%04d.png" % (prefix, idx))
@@ -498,10 +525,31 @@ def _pattern_frame_numbers(pattern, files):
     return numbers
 
 
+def _segment_files(files, in_frame, out_frame):
+    """导出段内的文件（段内帧号切片，out_frame=-1 到段尾）。"""
+    if in_frame >= len(files):
+        return []
+    end = len(files) if out_frame < 0 else min(out_frame + 1, len(files))
+    return files[in_frame:end]
+
+
+def _check_segment_pair_sizes(fg_files, alpha_files, label):
+    """ffmpeg 前先用 PIL 对尺寸（B18）：fg/alpha 尺寸不一致
+    以前直接喂 ffmpeg，报英文错还看不懂哪路错。"""
+    try:
+        _check_pair_sizes(fg_files, alpha_files)
+    except ValueError as e:
+        raise RuntimeError("%s失败：%s" % (label, e))
+
+
 def _check_export_sequences(fg_pattern, fg_files, alpha_pattern,
-                            alpha_files, label):
+                            alpha_files, label,
+                            in_frame=0, out_frame=-1):
     """两路帧号必须连续且一致：中间缺一帧 ffmpeg 会在缺口处停，
-    成品悄悄少帧；两路起始帧号不同则整体错位。先拦下说清缺哪帧。"""
+    成品悄悄少帧；两路起始帧号不同则整体错位。先拦下说清缺哪帧。
+    只查导出段内：段外缺帧不该拦这次导出。"""
+    fg_files = _segment_files(fg_files, in_frame, out_frame)
+    alpha_files = _segment_files(alpha_files, in_frame, out_frame)
     all_numbers = []
     for name, pattern, files in (("前景", fg_pattern, fg_files),
                                  ("alpha", alpha_pattern, alpha_files)):
@@ -572,23 +620,33 @@ def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25,
     alpha_files = _pattern_files(alpha_pattern)
     if not alpha_files:
         raise RuntimeError("MP4 预览失败：没找到 alpha 序列文件：%s" % alpha_pattern)
-    if len(first_files) != len(alpha_files):
+    fg_segment = _segment_files(first_files, in_frame, out_frame)
+    al_segment = _segment_files(alpha_files, in_frame, out_frame)
+    if not fg_segment or len(fg_segment) != len(al_segment):
         raise RuntimeError(
-            "MP4 预览失败：前景和 alpha 帧数不一样：前景 %d 帧，alpha %d 帧，"
-            "先检查抠像输出。" % (len(first_files), len(alpha_files)))
+            "MP4 预览失败：导出段内前景和 alpha 帧数不一样："
+            "前景 %d 帧，alpha %d 帧，先检查抠像输出和导出范围。"
+            % (len(fg_segment), len(al_segment)))
     fps = _check_fps(fps, "MP4 预览")
     _check_export_sequences(fg_pattern, first_files, alpha_pattern,
-                            alpha_files, "MP4 预览")
+                            alpha_files, "MP4 预览",
+                            in_frame=in_frame, out_frame=out_frame)
+    _check_segment_pair_sizes(fg_segment, al_segment, "MP4 预览")
     try:
-        with Image.open(first_files[0]) as _first:
+        with Image.open(fg_segment[0]) as _first:
             w, h = _first.size
     except Exception as e:
         raise RuntimeError("MP4 预览失败：读不出第一帧前景的尺寸：%s" % e)
-    start = _first_frame_number(fg_pattern, first_files) + in_frame
+    _fg_nums = _pattern_frame_numbers(fg_pattern, fg_segment)
+    _al_nums = _pattern_frame_numbers(alpha_pattern, al_segment)
+    start = _fg_nums[0] if _fg_nums and _fg_nums[0] is not None else \
+        _first_frame_number(fg_pattern, first_files) + in_frame
+    alpha_start = _al_nums[0] if _al_nums and _al_nums[0] is not None \
+        else _first_frame_number(alpha_pattern, alpha_files) + in_frame
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
            "-start_number", str(start),
            "-framerate", _fps_str(fps), "-i", fg_pattern,
-           "-start_number", str(_first_frame_number(alpha_pattern, alpha_files) + in_frame),
+           "-start_number", str(alpha_start),
            "-framerate", _fps_str(fps), "-i", alpha_pattern,
             "-filter_complex",
             # color 源默认 25fps：不写 r= 时 overlay 按 25fps 时间基
@@ -601,9 +659,7 @@ def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25,
             "pad=ceil(iw/2)*2:ceil(ih/2)*2[out]"
             % (w, h, _fps_str(fps)),
             "-map", "[out]"]
-    expected = (out_frame - in_frame + 1
-                if out_frame >= 0 and out_frame >= in_frame
-                else len(first_files) - in_frame)
+    expected = len(fg_segment)
     if expected <= 0:
         raise RuntimeError(
             "MP4 预览失败：入点第 %d 帧超出序列（共 %d 帧）。"
@@ -654,31 +710,43 @@ def export_prores4444(fg_pattern, alpha_pattern, out_path, fps=25,
             raise RuntimeError("ProRes 导出失败：没找到%s序列文件：%s" % (name, pattern))
         seq_files[name] = files
     fps = _check_fps(fps, "ProRes 导出")
-    if len(seq_files["前景"]) != len(seq_files["alpha"]):
+    fg_segment = _segment_files(seq_files["前景"], in_frame, out_frame)
+    al_segment = _segment_files(seq_files["alpha"], in_frame, out_frame)
+    if not fg_segment or len(fg_segment) != len(al_segment):
         raise RuntimeError(
-            "ProRes 导出失败：前景和 alpha 帧数不一样：前景 %d 帧，"
-            "alpha %d 帧，先检查抠像输出。"
-            % (len(seq_files["前景"]), len(seq_files["alpha"])))
+            "ProRes 导出失败：导出段内前景和 alpha 帧数不一样："
+            "前景 %d 帧，alpha %d 帧，先检查抠像输出和导出范围。"
+            % (len(fg_segment), len(al_segment)))
     _check_export_sequences(fg_pattern, seq_files["前景"], alpha_pattern,
-                            seq_files["alpha"], "ProRes 导出")
+                            seq_files["alpha"], "ProRes 导出",
+                            in_frame=in_frame, out_frame=out_frame)
+    _check_segment_pair_sizes(fg_segment, al_segment, "ProRes 导出")
+    _fg_nums = _pattern_frame_numbers(fg_pattern, fg_segment)
+    _al_nums = _pattern_frame_numbers(alpha_pattern, al_segment)
+    fg_start = _fg_nums[0] if _fg_nums and _fg_nums[0] is not None else \
+        _first_frame_number(fg_pattern, seq_files["前景"]) + in_frame
+    al_start = _al_nums[0] if _al_nums and _al_nums[0] is not None else \
+        _first_frame_number(alpha_pattern, seq_files["alpha"]) + in_frame
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-start_number", str(_first_frame_number(fg_pattern, seq_files["前景"]) + in_frame),
+        "-start_number", str(fg_start),
         "-framerate", _fps_str(fps), "-i", fg_pattern,
-        "-start_number", str(_first_frame_number(alpha_pattern, seq_files["alpha"]) + in_frame),
+        "-start_number", str(al_start),
         "-framerate", _fps_str(fps), "-i", alpha_pattern,
             "-filter_complex", "[0:v][1:v]alphamerge[out]",
             "-map", "[out]"]
-    expected = (out_frame - in_frame + 1
-                if out_frame >= 0 and out_frame >= in_frame
-                else len(seq_files["前景"]) - in_frame)
+    expected = len(fg_segment)
     if expected <= 0:
         raise RuntimeError(
             "ProRes 导出失败：入点第 %d 帧超出序列（共 %d 帧）。"
             % (in_frame, len(seq_files["前景"])))
     cmd += ["-frames:v", str(expected), "-r", _fps_str(fps)]
+    # 色彩标记写死 bt709：不写的话 Resolve/Nuke 按未标记猜，
+    # 颜色会偏。输入是 sRGB/Rec.709 口径的 PNG 序列。
     cmd += ["-c:v", "prores_ks", "-profile:v", "4444",
             "-pix_fmt", "yuva444p10le",
+            "-color_primaries", "bt709", "-color_trc", "bt709",
+            "-colorspace", "bt709",
             out_path,
     ]
     try:

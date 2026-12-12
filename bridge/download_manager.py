@@ -668,6 +668,9 @@ class DownloadManager:
                 # 必须重新排队/启动，否则永远卡在 downloading。
                 task._pause.clear()
                 task._stop.clear()
+                # 先改状态再排队/启动：paused 还算占名额，
+                # _maybe_start 把自己也数进去会永远排队。
+                task.status = "queued"
                 self._maybe_start(task)
                 return task
             dest_dir = os.path.join(self.models_dir, model["module"])
@@ -689,7 +692,12 @@ class DownloadManager:
         """有空位就启动，没空位就排队。调用时必须已持有 _lock。
         注意：启动前先把状态同步改成 downloading 再起线程，否则
         连续点几个下载时 _running_count 还没看到新线程，会多启动。"""
-        if self._running_count() < self.max_parallel:
+        # 计数排除自身：恢复一个暂停任务时它自己还挂着
+        # paused/downloading 状态，数进去就把自己挡在门外。
+        running = sum(1 for t in self._tasks.values()
+                      if t is not task
+                      and t.status in ("downloading", "paused"))
+        if running < self.max_parallel:
             task.status = "downloading"
             task.start()
         elif task.model["id"] not in self._queue:

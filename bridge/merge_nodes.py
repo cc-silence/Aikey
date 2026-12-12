@@ -90,9 +90,11 @@ def composite(bg_rgb, bg_alpha, fg_rgb, fg_alpha, operator, gain):
         out_pre = 1.0 - (1.0 - fg_pre) * (1.0 - bg_pre)
     elif operator == "multiply":
         out_a = fg_a + bg_a * (1.0 - fg_a)
-        blended = bg_rgb * fg_rgb
-        out_pre = blended * fg_a[..., None] \
-            + bg_pre * (1.0 - fg_a[..., None])
+        # 预乘口径：透明背景的直通色是垃圾值，不能参与相乘泄漏
+        # 进结果。bg 不透明时与旧公式等价，bg 透明时结果=前景。
+        out_pre = (fg_pre * (1.0 - bg_a[..., None])
+                   + fg_pre * bg_pre
+                   + bg_pre * (1.0 - fg_a[..., None]))
     else:
         raise BridgeError("PARAM_INVALID",
                           "合成方式不认识：%s。可选：%s"
@@ -211,6 +213,7 @@ def do_merge(params):
 def _merge_frames(params, bg_files, fg_files, mask_files, out_dir,
                   node_id, size, written, operator, gain, offset_x,
                   offset_y, invert_mask):
+    clipped_total = 0.0
     for index in range(len(bg_files)):
         _check_stop("合成")
         bg_rgb, bg_alpha = _read_frame(bg_files[index])
@@ -227,7 +230,7 @@ def _merge_frames(params, bg_files, fg_files, mask_files, out_dir,
         out_rgb, out_alpha = composite(bg_rgb, bg_alpha, placed_rgb,
                                        placed_alpha, operator, gain)
         if mask_files is not None:
-            mask_rgb, _ = _read_frame(mask_files[index])
+            mask_rgb, mask_alpha = _read_frame(mask_files[index])
             if mask_rgb.shape[:2] != size:
                 raise BridgeError(
                     "SEQUENCE_FRAME_MISMATCH",
@@ -235,7 +238,9 @@ def _merge_frames(params, bg_files, fg_files, mask_files, out_dir,
                     "背景是 %dx%d，没法逐帧限制合成区域。"
                     % (index, mask_rgb.shape[1], mask_rgb.shape[0],
                        size[1], size[0]))
-            weight = (mask_rgb @ np.array([0.2126, 0.7152, 0.0722]))
+            # RGBA 蒙版用 alpha，纯灰度才用亮度（同色彩节点）。
+            weight = mask_alpha if mask_alpha is not None else \
+                (mask_rgb @ np.array([0.2126, 0.7152, 0.0722]))
             if invert_mask:
                 weight = 1.0 - weight
             weight = np.clip(weight, 0.0, 1.0)[..., None]
@@ -244,16 +249,24 @@ def _merge_frames(params, bg_files, fg_files, mask_files, out_dir,
             out_rgb = bg_rgb + (out_rgb - bg_rgb) * weight
             out_alpha = base_alpha + (out_alpha - base_alpha) * weight[..., 0]
         dest = os.path.join(out_dir, "frame_%04d.png" % index)
-        _write_frame(dest, out_rgb, out_alpha)
+        clipped_total += _write_frame(dest, out_rgb, out_alpha)
         written.append(dest)
         _set_partial(out_dir=out_dir, node_id=node_id,
                      written=len(written), total=len(bg_files))
         emit_progress("合成", index + 1, len(bg_files), node_id)
-    return {
+    result = {
         "node_id": node_id, "out_dir": out_dir,
         "frame_count": len(written), "frames": len(written),
         "first_frame": written[0] if written else "",
         "width": size[1] if size else 0, "height": size[0] if size else 0,
         "operator": operator,
+        "clipped_ratio": round(
+            clipped_total / max(len(written), 1), 6),
         "outputs": build_outputs(node_id, out_dir, {"image": written}),
     }
+    if result["clipped_ratio"] > 0:
+        # plus 相加最容易溢出：限幅了必须明说，不能静默截断。
+        result["warning"] = (
+            "合成结果有像素超过 1 被限幅（plus 相加溢出最常见），"
+            "8 位 PNG 存不下超出的部分；降低 gain 或换合成方式。")
+    return result

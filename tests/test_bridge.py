@@ -445,11 +445,22 @@ class TestBridgeHelpers(unittest.TestCase):
                      "-i", "color=c=red:s=64x48:d=0.1", "-frames:v", "1",
                      os.path.join(frames_dir, "frame_%04d.png" % i)],
                     check=True)
-            # 临时视频在帧文件夹的父目录，名字是 <视频名>_matte_input.mp4：
-            tmp = os.path.join(d, "clip_matte_input.mp4")
+            # 临时视频在帧文件夹的父目录，名字带唯一哈希后缀
+            # （B20：不能覆盖用户同名的 clip_matte_input.mp4）：
+            user_tmp = os.path.join(d, "clip_matte_input.mp4")
+            with open(user_tmp, "wb") as f:
+                f.write(b"garbage-partial-video")
+            got = b._synth_matte_input_video(
+                frames_dir, os.path.join(d, "clip.mp4"), 25)
+            tmp = got
+            self.assertNotEqual(got, user_tmp)
+            self.assertIn("_matte_input_", os.path.basename(got))
+            with open(user_tmp, "rb") as f:
+                self.assertEqual(f.read(), b"garbage-partial-video")
+            # 半截临时视频（哈希名）mtime 比帧新也不能复用：
             with open(tmp, "wb") as f:
                 f.write(b"garbage-partial-video")
-            os.utime(tmp, None)  # mtime 比帧新，旧逻辑会直接复用
+            os.utime(tmp, None)
             got = b._synth_matte_input_video(
                 frames_dir, os.path.join(d, "clip.mp4"), 25)
             self.assertEqual(got, tmp)

@@ -7,6 +7,7 @@
 #include "../controls/app_toast.h"
 
 #include <QElapsedTimer>
+#include <algorithm>
 #include <QJsonArray>
 #include <algorithm>
 
@@ -141,6 +142,8 @@ void NodeCanvas::cancelPlacement()
 
 QString NodeCanvas::placeNodeAt(const QString &typeId, const QPointF &scenePos)
 {
+    if (guardEditingLocked())
+        return {};
     const NodeTypeDef *type = findNodeType(typeId);
     if (!type || !m_model)
         return {};
@@ -196,6 +199,8 @@ QString NodeCanvas::placeNodeAt(const QString &typeId, const QPointF &scenePos)
 QString NodeCanvas::insertAfterNode(const QString &typeId,
                                     const QString &afterId)
 {
+    if (guardEditingLocked())
+        return {};
     const NodeInstance *after = m_model ? m_model->node(afterId) : nullptr;
     const NodeTypeDef *type = findNodeType(typeId);
     if (!after || !type || !after->type())
@@ -271,6 +276,8 @@ QString NodeCanvas::insertOnConnectionAt(const QString &typeId,
                                          const QString &connectionId,
                                          const QPointF &scenePos)
 {
+    if (guardEditingLocked())
+        return {};
     const NodeTypeDef *type = findNodeType(typeId);
     if (!type || !m_model)
         return {};
@@ -296,6 +303,8 @@ QString NodeCanvas::insertOnConnectionAt(const QString &typeId,
 
 bool NodeCanvas::tryConnect(const PortHit &from, const PortHit &to)
 {
+    if (guardEditingLocked())
+        return false;
     // from/to 一入一出（拖线时已保证反方向），统一成输出→输入。
     const PortHit &out = from.input ? to : from;
     const PortHit &in = from.input ? from : to;
@@ -315,6 +324,8 @@ bool NodeCanvas::tryConnect(const PortHit &from, const PortHit &to)
 bool NodeCanvas::rewireConnection(const QString &connectionId,
                                   bool moveFromEnd, const PortHit &target)
 {
+    if (guardEditingLocked())
+        return false;
     const Connection *conn = m_model->connection(connectionId);
     if (!conn)
         return false;
@@ -365,10 +376,17 @@ bool NodeCanvas::rewireConnection(const QString &connectionId,
     m_model->disconnect(connectionId);
     const QString newId = m_model->connectNodes(newFromNode, newFromPort,
                                                 newToNode, newToPort, &error);
+    if (!newId.isEmpty())
+        // 改接保留折点：走线是用户摆的，换个端口不该全丢。
+        m_model->setConnectionWaypoints(newId, original.waypoints);
     if (newId.isEmpty()) {
         QString restoreError;
-        m_model->connectNodes(original.fromNode, original.fromPort,
-                              original.toNode, original.toPort, &restoreError);
+        const QString restoredId = m_model->connectNodes(
+            original.fromNode, original.fromPort,
+            original.toNode, original.toPort, &restoreError);
+        if (!restoredId.isEmpty())
+            m_model->setConnectionWaypoints(restoredId,
+                                            original.waypoints);
         showStatus(QStringLiteral("改接失败：%1旧线已恢复。").arg(error),
                    true);
         return false;
@@ -380,25 +398,66 @@ bool NodeCanvas::rewireConnection(const QString &connectionId,
 
 void NodeCanvas::bridgeAndDisconnectNode(const QString &nodeId)
 {
-    // 甩节点/Shift 抽出：断开该节点全部线，前后自动桥接（照 WiKey），
-    // 桥接不上的中文警告，不静默丢线。
+    if (guardEditingLocked())
+        return;
+    // 甩节点/Shift 抽出：断开该节点全部线，前后按端口语义
+    // 自动桥接（主图→主图、蒙版→蒙版，参考/效果蒙版不参与，
+    // 每下游口只接一条最佳），桥接不上的中文警告。
+    const NodeInstance *deleted = m_model->node(nodeId);
+    if (!deleted || !deleted->type())
+        return;
     struct Pending { QString fromNode, fromPort, toNode, toPort; };
-    QVector<Pending> pending;
+    struct Candidate { Pending pending; int score; };
+    QVector<Candidate> candidates;
     QStringList toRemove;
     for (const Connection &in : m_model->connections()) {
         if (in.toNode != nodeId)
             continue;
         toRemove.append(in.id);
-        for (const Connection &out : m_model->connections())
-            if (out.fromNode == nodeId && out.toNode != nodeId)
-                pending.append({in.fromNode, in.fromPort, out.toNode,
-                                out.toPort});
+        const NodeInstance *upstream = m_model->node(in.fromNode);
+        const PortDef *upOut = upstream && upstream->type()
+            ? upstream->type()->outputPort(in.fromPort) : nullptr;
+        const PortDef *delIn =
+            deleted->type()->inputPort(in.toPort);
+        if (!upOut || !delIn)
+            continue;
+        for (const Connection &out : m_model->connections()) {
+            if (out.fromNode != nodeId || out.toNode == nodeId)
+                continue;
+            const NodeInstance *downstream = m_model->node(out.toNode);
+            const PortDef *delOut =
+                deleted->type()->outputPort(out.fromPort);
+            const PortDef *downIn = downstream && downstream->type()
+                ? downstream->type()->inputPort(out.toPort) : nullptr;
+            if (!delOut || !downIn)
+                continue;
+            const int score =
+                bridgePairScore(*upOut, *delIn, *delOut, *downIn);
+            if (score > -1000)
+                candidates.append(
+                    {{in.fromNode, in.fromPort, out.toNode, out.toPort},
+                     score});
+        }
     }
     for (const Connection &out : m_model->connections())
         if (out.fromNode == nodeId && !toRemove.contains(out.id))
             toRemove.append(out.id);
     if (toRemove.isEmpty())
         return;
+    std::sort(candidates.begin(), candidates.end(),
+              [](const Candidate &a, const Candidate &b) {
+                  return a.score > b.score;
+              });
+    QVector<Pending> pending;
+    QStringList claimed;
+    for (const Candidate &candidate : candidates) {
+        const QString portKey = candidate.pending.toNode
+            + QLatin1Char('/') + candidate.pending.toPort;
+        if (claimed.contains(portKey))
+            continue;
+        claimed.append(portKey);
+        pending.append(candidate.pending);
+    }
     UndoGroup group(m_model);
     for (const QString &id : toRemove)
         m_model->disconnect(id);
@@ -852,14 +911,16 @@ void NodeCanvas::togglePassThroughSelection()
 {
     if (!m_model || m_selection.isEmpty() || guardEditingLocked())
         return;
-    // Ctrl+P 禁用/启用（Pass Through）：以 active 节点状态为准统一切换。
+    // Ctrl+P 直通/启用（Pass Through）：以 active 节点状态为准统一切换。
     const NodeInstance *active = m_model->node(m_activeNodeId);
     const bool target = !(active && active->passThrough);
     UndoGroup group(m_model);
     for (const QString &id : m_selection)
         m_model->setPassThrough(id, target);
-    showStatus(target ? QStringLiteral("已禁用（Pass Through 直通，不算）。")
-                      : QStringLiteral("已启用。"));
+    showStatus(target ? QStringLiteral(
+                            "已直通（Pass Through）：这个节点不算，"
+                            "下游直接用它的上游结果。")
+                      : QStringLiteral("已启用（恢复正常计算）。"));
     if (!m_activeNodeId.isEmpty())
         emit paramsRefreshRequested(m_activeNodeId);
     notifyEdited();

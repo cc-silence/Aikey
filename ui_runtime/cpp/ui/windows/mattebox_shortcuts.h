@@ -24,7 +24,8 @@
 // 那些动作在表里标“未接通”，快捷键栏留空、改不了，不做点了没反应的
 // 假快捷键。已接通的动作才能改键，改完存在 QSettings 里
 // （mattebox/shortcuts/<动作>），恢复默认一键回 Fusion 9.0.2。
-// 改完的键要切一次页才生效（页面建的时候才读一遍设置）。
+// 改完的键立刻生效：所有 QShortcut 经 makeShortcut 登记，
+// setSequence 时统一更新已注册的（画布写死键也走登记表）。
 
 #pragma once
 
@@ -32,6 +33,7 @@
 #include <QList>
 #include <QString>
 
+class QShortcut;
 class QWidget;
 
 namespace MatteboxShortcuts {
@@ -59,9 +61,14 @@ QKeySequence sequence(const QString &id, bool alt = false);
 void setSequence(const QString &id, const QKeySequence &seq, bool alt = false);
 void restoreDefaults();
 
+// 建一个登记过的快捷键：改键/恢复默认时自动更新它的键位，
+// 不用重启、不用切页。调用方只 connect activated。
+QShortcut *makeShortcut(QWidget *parent, const QString &id,
+                        bool alt = false);
+
 // 设置窗口的 body（ChildWindowHost 的 layout factory 直接用它）：
 // 表格（动作 | 快捷键 | 状态）+ 恢复默认按钮。改键即存，
-// 状态栏写“已保存，切一次页生效”。
+// 状态栏写“已保存，立刻生效”。
 QWidget *buildSettingsBody(QWidget *parent);
 
 }  // namespace MatteboxShortcuts

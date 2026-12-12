@@ -368,6 +368,7 @@ add_library(frame_ui STATIC
   ui/windows/mattebox_shortcuts.h ui/windows/mattebox_shortcuts.cpp
   ui/pages/mattebox_page_utils.h ui/pages/mattebox_page_utils.cpp
   ui/pages/mattebox_param_card.h ui/pages/mattebox_param_card.cpp
+  ui/pages/mattebox_number_drag.h ui/pages/mattebox_number_drag.cpp
   ui/pages/mattebox_model_select.h ui/pages/mattebox_model_select.cpp
   ui/pages/mattebox_preview_label.h ui/pages/mattebox_preview_label.cpp
   ui/pages/mattebox_compare_viewer.h ui/pages/mattebox_compare_viewer.cpp

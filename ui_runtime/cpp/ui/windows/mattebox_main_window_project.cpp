@@ -150,7 +150,12 @@ void MatteBoxMainWindow::confirmDiscardIfModified(
         m_confirmDialogOpen = false;
         AppToast::show(this, tr("确认框没打开，操作已取消。"),
                        AppToast::Level::Warning);
+        return;
     }
+    // 点取消/关框走不到上面两个回调：对话框销毁时复位，
+    // 不然 m_confirmDialogOpen 永远 true，新建/打开永久失效。
+    connect(dialog, &QObject::destroyed, this,
+            [this] { m_confirmDialogOpen = false; });
 }
 
 void MatteBoxMainWindow::newProject()
@@ -320,6 +325,18 @@ void MatteBoxMainWindow::onProjectRequestFinished(
         return;
     }
     if (request.kind == QStringLiteral("load")) {
+        // 等待回包期间又编辑过：打开会覆盖这些改动，取消
+        // 打开并提示，不静默丢改动。
+        if (request.generation != m_editGeneration) {
+            AppToast::show(
+                this,
+                tr("打开已取消：等待期间工程又被改过，打开会"
+                   "覆盖这些改动。先保存，或再打开一次。"),
+                AppToast::Level::Warning);
+            if (request.done)
+                request.done(false);
+            return;
+        }
         applyLoadedProject(request.path, payload);
     } else if (request.kind == QStringLiteral("autosave")) {
         // 自动保存发出后正式保存已完成：这份 autosave 是旧的，
@@ -344,6 +361,17 @@ void MatteBoxMainWindow::onProjectRequestFinished(
         m_workspace->showStatus(
             tr("工程已保存：%1").arg(request.path));
     }
-    if (request.done)
-        request.done(true);
+    if (request.done) {
+        // 保存并继续：保存发出后又改过，继续会丢新改动，
+        // 取消继续（保存本身已落盘旧快照，未保存标记还在）。
+        const bool stale = request.kind == QStringLiteral("save")
+            && m_editGeneration != request.generation;
+        if (stale)
+            AppToast::show(
+                this,
+                tr("已保存，但保存期间又改过工程，为防丢改动"
+                   "取消了继续操作。确认无误后再操作一次。"),
+                AppToast::Level::Warning);
+        request.done(!stale);
+    }
 }

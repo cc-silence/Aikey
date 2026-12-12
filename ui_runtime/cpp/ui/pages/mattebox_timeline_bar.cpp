@@ -4,6 +4,7 @@
 
 #include "../controls/action_button.h"
 #include "../controls/number_input.h"
+#include "mattebox_number_drag.h"
 #include "../theme/pixel_paint.h"
 #include "../theme/theme.h"
 #include "../windows/mattebox_shortcuts.h"
@@ -47,6 +48,7 @@ public:
     }
     std::function<void(int)> onSeek;
     std::function<void(int, int)> onRange;
+    bool locked = false; // 运行中标尺锁定（播放按钮不在标尺上）
 
 protected:
     void paintEvent(QPaintEvent *) override {
@@ -117,7 +119,7 @@ protected:
                          Theme::divider, 1);
     }
     void mousePressEvent(QMouseEvent *event) override {
-        if (m_total <= 1 || event->button() != Qt::LeftButton) {
+        if (locked || m_total <= 1 || event->button() != Qt::LeftButton) {
             return;
         }
         const int w = width();
@@ -143,6 +145,7 @@ protected:
         }
     }
     void mouseMoveEvent(QMouseEvent *event) override {
+        if (locked) { m_drag = 0; return; } // 拖标尺中任务启动：停
         if (m_total <= 1 || m_drag == 0) {
             return;
         }
@@ -232,11 +235,29 @@ TimelineBar::TimelineBar(QWidget *parent) : QWidget(parent) {
     m_inSpin->installEventFilter(this);
     if (m_inSpin->focusProxy())
         m_inSpin->focusProxy()->installEventFilter(this);
+    // 入/出点 Blender 式拖拽：按住数字左右拖改帧号，
+    // Shift 慢调、Ctrl 吸附到 10 帧、Esc 取消；单击照常
+    // 打字。范围随总帧数变，拖动时现取 spin 的范围。
+    {
+        NumberDragSpec drag;
+        drag.value = [this] { return m_inSpin->value(); };
+        drag.setValue = [this](int v) { m_inSpin->setValue(v); };
+        // 入点拖拽上限是出点（互相钳制，不顶走出点）。
+        drag.bounds = [this] {
+            return qMakePair(0, effectiveOutFrame());
+        };
+        drag.baseStep = 1;
+        installNumberDrag(m_inSpin, drag);
+    }
     connect(m_inSpin, QOverload<int>::of(&QSpinBox::valueChanged), this,
             [this](int value) {
-                if (value != m_in) {
+                if (value != effectiveInFrame()) {
                     const int before = m_frame;
-                    setRange(value, m_out);
+                    setInFrame(value);
+                    // 打字超过出点被钳住：框里立刻显示钳后的值，
+                    // 不留一个和实际范围对不上的数字。
+                    { const QSignalBlocker block(m_inSpin);
+                      m_inSpin->setValue(effectiveInFrame()); }
                     if (m_frame != before) {
                         emit frameChanged(m_frame);
                     }
@@ -255,11 +276,25 @@ TimelineBar::TimelineBar(QWidget *parent) : QWidget(parent) {
     m_outSpin->installEventFilter(this);
     if (m_outSpin->focusProxy())
         m_outSpin->focusProxy()->installEventFilter(this);
+    {
+        NumberDragSpec drag;
+        drag.value = [this] { return m_outSpin->value(); };
+        drag.setValue = [this](int v) { m_outSpin->setValue(v); };
+        // 出点拖拽下限是入点（互相钳制，不顶走入点）。
+        drag.bounds = [this] {
+            return qMakePair(effectiveInFrame(),
+                             qMax(effectiveInFrame(), m_total - 1));
+        };
+        drag.baseStep = 1;
+        installNumberDrag(m_outSpin, drag);
+    }
     connect(m_outSpin, QOverload<int>::of(&QSpinBox::valueChanged), this,
             [this](int value) {
-                if (value != m_out) {
+                if (value != effectiveOutFrame()) {
                     const int before = m_frame;
-                    setRange(m_in, value);
+                    setOutFrame(value);
+                    { const QSignalBlocker block(m_outSpin);
+                      m_outSpin->setValue(effectiveOutFrame()); }
                     if (m_frame != before) {
                         emit frameChanged(m_frame);
                     }
@@ -353,11 +388,8 @@ TimelineBar::TimelineBar(QWidget *parent) : QWidget(parent) {
     // 注册，别的页按空格/[ ] 没反应，tooltip 和快捷键表却写着已接通。
     {
         auto addShortcut = [this](const QString &id, bool alt, auto slot) {
-            const QKeySequence seq = MatteboxShortcuts::sequence(id, alt);
-            if (seq.isEmpty()) {
-                return;
-            }
-            auto *sc = new QShortcut(seq, this);
+            // 登记过的快捷键：设置里改键立刻生效。
+            auto *sc = MatteboxShortcuts::makeShortcut(this, id, alt);
             connect(sc, &QShortcut::activated, this, [slot] {
                 // 正在参数框里打字时，空格/字母是输入不是播放快捷键。
                 QWidget *focus = QApplication::focusWidget();
@@ -410,7 +442,8 @@ bool TimelineBar::eventFilter(QObject *watched, QEvent *event) {
 
 void TimelineBar::updateLabels() {
     if (auto *ruler = static_cast<TimelineRuler *>(m_ruler)) {
-        ruler->setValues(m_total, m_frame, m_in, m_out);
+        ruler->setValues(m_total, m_frame, effectiveInFrame(),
+                         effectiveOutFrame());
     }
     if (m_frameLabel) {
         m_frameLabel->setText(
@@ -430,11 +463,11 @@ void TimelineBar::updateLabels() {
         // 失焦/回车提交后 valueChanged 会再走 setRange 同步。
         if (!m_inSpin->hasFocus()
             && !(m_inSpin->focusProxy() && m_inSpin->focusProxy()->hasFocus()))
-            m_inSpin->setValue(m_in);
+            m_inSpin->setValue(effectiveInFrame());
         if (!m_outSpin->hasFocus()
             && !(m_outSpin->focusProxy()
                  && m_outSpin->focusProxy()->hasFocus()))
-            m_outSpin->setValue(m_out);
+            m_outSpin->setValue(effectiveOutFrame());
     }
 }
 
@@ -521,26 +554,53 @@ void TimelineBar::setLoop(bool on) {
     }
 }
 
+int TimelineBar::effectiveInFrame() const {
+    if (m_total <= 0)
+        return m_in;
+    return qBound(0, m_in, m_total - 1);
+}
+
+int TimelineBar::effectiveOutFrame() const {
+    if (m_total <= 0)
+        return m_out;
+    return qBound(effectiveInFrame(), m_out, m_total - 1);
+}
+
+void TimelineBar::setRangeLocked(bool locked) {
+    m_rangeLocked = locked;
+    if (m_inSpin)
+        m_inSpin->setEnabled(!locked);
+    if (m_outSpin)
+        m_outSpin->setEnabled(!locked);
+    if (auto *ruler = static_cast<TimelineRuler *>(m_ruler))
+        ruler->locked = locked;
+}
+
 void TimelineBar::setRange(int inFrame, int outFrame) {
     m_hasRange = true;
-    if (m_total <= 0) {
-        // 还没帧也记住范围（打开工程时先定范围、帧数后到），
-        // setFrames 时再钳到总帧数内，不丢。
-        m_in = qMax(0, inFrame);
-        m_out = qMax(m_in, outFrame);
-        updateLabels();
-        return;
-    }
-    m_in = qBound(0, inFrame, m_total - 1);
-    m_out = qBound(m_in, outFrame, m_total - 1);
-    // 播放头在范围外就拉回入点。frameChanged 由用户操作入口
-    // （标尺拖范围/入出点框）补发，这里不发：打开工程时也调
-    // setRange，那时工作区选中还是旧工程的，发了会把帧号
-    // 写进新工程的节点参数。
-    if (m_frame < m_in || m_frame > m_out) {
-        m_frame = m_in;
+    // 原始入/出原样记住（只保证 0 <= 入 <= 出）：总帧数比
+    // 范围小时显示/播放钳到有效范围，切回帧数多的节点
+    // 原始范围还在，不被破坏性钳写。
+    m_in = qMax(0, inFrame);
+    m_out = qMax(m_in, outFrame);
+    // 播放头在有效范围外就拉回有效入点。frameChanged 由用户
+    // 操作入口补发，这里不发（打开工程也调 setRange）。
+    if (m_total > 0
+        && (m_frame < effectiveInFrame()
+            || m_frame > effectiveOutFrame())) {
+        m_frame = effectiveInFrame();
     }
     updateLabels();
+}
+
+void TimelineBar::setInFrame(int inFrame) {
+    // 入点钳到出点为止，不顶走出点。
+    setRange(qBound(0, inFrame, m_out), m_out);
+}
+
+void TimelineBar::setOutFrame(int outFrame) {
+    // 出点钳到入点为止，不顶走入点。
+    setRange(m_in, qMax(m_in, outFrame));
 }
 
 void TimelineBar::resetRange() {
@@ -554,16 +614,12 @@ void TimelineBar::setFrames(int totalFrames, const QString &frameDir, double fps
     Q_UNUSED(frameDir)  // 第 3 轮：缩略图条删了，帧文件夹不再用来取缩略图
     m_total = qMax(0, totalFrames);
     m_fps = qBound(0.1, fps > 0 ? fps : 25.0, 240.0);
-    // 范围是工程的渲染范围，不随切节点/刷新重置：以前这里
-    // 无条件复位整段，用户定好的入/出点一切节点就没了，
-    // 保存时还静默变回整段。定过范围只钳到新总帧数内；
-    // 没定过才默认整段。总帧变 0 时保留范围数值等帧回来。
+    // 范围是工程的渲染范围，不随切节点/刷新重置：没定过
+    // 默认整段；定过就保留原始入/出（切到帧数少的节点只
+    // 钳显示/播放，不钳写原始值，切回来范围还在）。
     if (!m_hasRange) {
         m_in = 0;
         m_out = qMax(0, m_total - 1);
-    } else if (m_total > 0) {
-        m_in = qBound(0, m_in, m_total - 1);
-        m_out = qBound(m_in, m_out, m_total - 1);
     }
     if (m_total <= 1 && m_playing) {
         setPlaying(false, m_direction);
@@ -586,12 +642,14 @@ void TimelineBar::setPlaying(bool playing, int direction) {
     updatePlayButtons();
     if (m_playing) {
         // 播放头在范围外（逐帧步出去的）先拉回范围端再播。
-        if (m_direction > 0 && (m_frame >= m_out || m_frame < m_in)) {
-            setFrame(m_in);
+        if (m_direction > 0 && (m_frame >= effectiveOutFrame()
+                                || m_frame < effectiveInFrame())) {
+            setFrame(effectiveInFrame());
             emit frameChanged(m_frame);
         } else if (m_direction < 0
-                   && (m_frame <= m_in || m_frame > m_out)) {
-            setFrame(m_out);
+                   && (m_frame <= effectiveInFrame()
+                       || m_frame > effectiveOutFrame())) {
+            setFrame(effectiveOutFrame());
             emit frameChanged(m_frame);
         }
         m_timer->start(qMax(16, static_cast<int>(1000.0 / m_fps)));
@@ -650,7 +708,7 @@ void TimelineBar::jumpToRangeStart() {
         return;
     }
     const int before = m_frame;
-    setFrame(m_in);
+    setFrame(effectiveInFrame());
     if (m_frame != before) {
         emit frameChanged(m_frame);
     }
@@ -661,7 +719,7 @@ void TimelineBar::jumpToRangeEnd() {
         return;
     }
     const int before = m_frame;
-    setFrame(m_out);
+    setFrame(effectiveOutFrame());
     if (m_frame != before) {
         emit frameChanged(m_frame);
     }
@@ -690,29 +748,29 @@ void TimelineBar::onRulerRangeChanged(int inFrame, int outFrame) {
 }
 
 void TimelineBar::onTick() {
-    if (m_in >= m_out) {
+    if (effectiveInFrame() >= effectiveOutFrame()) {
         setPlaying(false, m_direction);  // 单帧范围没得播
         return;
     }
     const int next = m_frame + m_direction;
-    if (m_direction > 0 && next > m_out) {
+    if (m_direction > 0 && next > effectiveOutFrame()) {
         if (loop()) {
-            setFrame(m_in);
+            setFrame(effectiveInFrame());
             emit frameChanged(m_frame);
             return;
         }
-        setFrame(m_out);
+        setFrame(effectiveOutFrame());
         emit frameChanged(m_frame);
         setPlaying(false, 1);
         return;
     }
-    if (m_direction < 0 && next < m_in) {
+    if (m_direction < 0 && next < effectiveInFrame()) {
         if (loop()) {
-            setFrame(m_out);
+            setFrame(effectiveOutFrame());
             emit frameChanged(m_frame);
             return;
         }
-        setFrame(m_in);
+        setFrame(effectiveInFrame());
         emit frameChanged(m_frame);
         setPlaying(false, -1);
         return;

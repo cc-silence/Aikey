@@ -78,22 +78,24 @@ def _validate_export_params(params):
     if isinstance(raw_fps, bool):
         raise BridgeError("PARAM_INVALID",
                           "参数 帧率 不是数字：收到的是布尔值 %r，"
-                          "请改成 1 到 240 之间的数字（可以带小数，如 23.976）。"
+                          "请改成 0.1 到 240 之间的数字（可以带小数，如 23.976）。"
                           % (raw_fps,))
     try:
         fps = float(raw_fps)
     except (TypeError, ValueError, OverflowError):
         raise BridgeError("PARAM_INVALID",
-                          "参数 帧率 不是数字：%r，请改成 1 到 240 之间的"
+                          "参数 帧率 不是数字：%r，请改成 0.1 到 240 之间的"
                           "数字（可以带小数，如 23.976）。" % (raw_fps,))
     if fps != fps or abs(fps) == float("inf"):
         raise BridgeError("PARAM_INVALID",
-                          "参数 帧率 不是有限数字：%r，请改成 1 到 240 之间的"
+                          "参数 帧率 不是有限数字：%r，请改成 0.1 到 240 之间的"
                           "数字（可以带小数，如 23.976）。" % (raw_fps,))
     # C-M2：帧率上限 240——240fps 慢动作以前直接被拦。
-    if fps < 1 or fps > 240:
+    # 下限和界面一致 0.1：0.5fps 是合法帧率（延时/慢速预览），
+    # 以前桥要求 >=1，界面能填、导出被拦。
+    if fps < 0.1 or fps > 240:
         raise BridgeError("PARAM_INVALID",
-                          "参数 帧率 超出范围：%s，只能在 1 到 240 之间"
+                          "参数 帧率 超出范围：%s，只能在 0.1 到 240 之间"
                           "（可以带小数，如 23.976）。" % (fps,))
     dwa = params.get("dwa_quality", 45)
     # C-M1：dwa_quality 和 fps 一个规矩——小数静默截断、bool 当 1，

@@ -9,6 +9,8 @@
 
 #include <QHeaderView>
 #include <QKeySequenceEdit>
+#include <QPointer>
+#include <QShortcut>
 #include <QLabel>
 #include <QSignalBlocker>
 #include <QAction>
@@ -121,10 +123,26 @@ QList<Action> actions() {
         {QStringLiteral("eraser"), QCoreApplication::translate("MatteboxShortcuts", "橡皮（精修/抠像节点）"), QCoreApplication::translate("MatteboxShortcuts", "工具"),
          QStringLiteral("E"), QString(), true, QString()},
         {QStringLiteral("redo"), QCoreApplication::translate("MatteboxShortcuts", "重做（节点图）"), QCoreApplication::translate("MatteboxShortcuts", "文件"),
-         QStringLiteral("Ctrl+Y"), QString(), true,
+         QStringLiteral("Ctrl+Y"), QStringLiteral("Ctrl+Shift+Z"), true,
          QCoreApplication::translate("MatteboxShortcuts", "节点面板聚焦时重做")},
         {QStringLiteral("new_project"), QCoreApplication::translate("MatteboxShortcuts", "新建工程"), QCoreApplication::translate("MatteboxShortcuts", "文件"),
          QStringLiteral("Ctrl+N"), QString(), true, QString()},
+        // 节点画布键（以前写死在画布里、改了表也不生效，
+        // 现在和画布共用这张登记表，改键立刻生效）。
+        {QStringLiteral("canvas_copy"), QCoreApplication::translate("MatteboxShortcuts", "复制节点（画布）"), QCoreApplication::translate("MatteboxShortcuts", "画布"),
+         QStringLiteral("Ctrl+C"), QString(), true, QString()},
+        {QStringLiteral("canvas_cut"), QCoreApplication::translate("MatteboxShortcuts", "剪切节点（画布）"), QCoreApplication::translate("MatteboxShortcuts", "画布"),
+         QStringLiteral("Ctrl+X"), QString(), true, QString()},
+        {QStringLiteral("canvas_paste"), QCoreApplication::translate("MatteboxShortcuts", "粘贴节点（画布）"), QCoreApplication::translate("MatteboxShortcuts", "画布"),
+         QStringLiteral("Ctrl+V"), QString(), true, QString()},
+        {QStringLiteral("canvas_select_all"), QCoreApplication::translate("MatteboxShortcuts", "全选节点（画布）"), QCoreApplication::translate("MatteboxShortcuts", "画布"),
+         QStringLiteral("Ctrl+A"), QString(), true, QString()},
+        {QStringLiteral("canvas_pass_through"), QCoreApplication::translate("MatteboxShortcuts", "直通/启用节点（画布）"), QCoreApplication::translate("MatteboxShortcuts", "画布"),
+         QStringLiteral("Ctrl+P"), QString(), true, QString()},
+        {QStringLiteral("canvas_delete"), QCoreApplication::translate("MatteboxShortcuts", "删除选中（画布）"), QCoreApplication::translate("MatteboxShortcuts", "画布"),
+         QStringLiteral("Delete"), QStringLiteral("Backspace"), true, QString()},
+        {QStringLiteral("canvas_rename"), QCoreApplication::translate("MatteboxShortcuts", "重命名节点（画布）"), QCoreApplication::translate("MatteboxShortcuts", "画布"),
+         QStringLiteral("F2"), QString(), true, QString()},
     };
 }
 
@@ -163,9 +181,44 @@ QKeySequence sequence(const QString &id, bool alt) {
     return QKeySequence(alt ? action->defaultAlt : action->defaultSeq);
 }
 
+namespace {
+// 已注册快捷键表：makeShortcut 登记，setSequence 时统一
+// 更新键位，改键立刻生效不用重启。QPointer 自动清失效的。
+struct RegisteredShortcut {
+    QPointer<QShortcut> shortcut;
+    QString id;
+    bool alt = false;
+};
+QVector<RegisteredShortcut> &registeredShortcuts()
+{
+    static QVector<RegisteredShortcut> registry;
+    return registry;
+}
+void refreshRegisteredShortcuts()
+{
+    auto &registry = registeredShortcuts();
+    for (int i = registry.size() - 1; i >= 0; --i) {
+        if (!registry.at(i).shortcut) {
+            registry.removeAt(i);
+            continue;
+        }
+        registry.at(i).shortcut->setKey(
+            sequence(registry.at(i).id, registry.at(i).alt));
+    }
+}
+} // namespace
+
+QShortcut *makeShortcut(QWidget *parent, const QString &id, bool alt)
+{
+    auto *shortcut = new QShortcut(sequence(id, alt), parent);
+    registeredShortcuts().append({shortcut, id, alt});
+    return shortcut;
+}
+
 void setSequence(const QString &id, const QKeySequence &seq, bool alt) {
     PageShared::setSettingsValue(settingsKey(id, alt),
                                  seq.toString(QKeySequence::NativeText));
+    refreshRegisteredShortcuts();
 }
 
 void restoreDefaults() {
@@ -173,6 +226,7 @@ void restoreDefaults() {
         PageShared::setSettingsValue(settingsKey(a.id, false), a.defaultSeq);
         PageShared::setSettingsValue(settingsKey(a.id, true), a.defaultAlt);
     }
+    refreshRegisteredShortcuts();
 }
 
 namespace {
@@ -208,7 +262,7 @@ QWidget *buildSettingsBody(QWidget *parent) {
     layout->setSpacing(12);
     auto *hint = new QLabel(
         QCoreApplication::translate("MatteboxShortcuts", "Fusion 9（2017）手册核实的默认键位；9.0.2 的小差别以 CC 机器上的为准。点一下快捷键那格，直接按新键就改好了，"
-           "改完立刻保存；切一次页后新键生效。标“未接通”的动作 MatteBox "
+           "改完立刻保存、立刻生效，不用重启。标“未接通”的动作 MatteBox "
            "里没有对应功能，改不了。"), body);
     hint->setWordWrap(true);
     layout->addWidget(hint);
@@ -277,7 +331,7 @@ QWidget *buildSettingsBody(QWidget *parent) {
                                  }
                                  setSequence(a.id, seq);
                                  status->setText(
-                                     QCoreApplication::translate("MatteboxShortcuts", "已保存：%1 改成 %2，切一次页后生效。")
+                                     QCoreApplication::translate("MatteboxShortcuts", "已保存：%1 改成 %2，立刻生效。")
                                          .arg(a.label)
                                          .arg(seq.toString(QKeySequence::NativeText)));
                              });
@@ -298,9 +352,9 @@ QWidget *buildSettingsBody(QWidget *parent) {
                                  setSequence(a.id, seq);
                                  status->setText(
                                      seq.isEmpty()
-                                         ? QCoreApplication::translate("MatteboxShortcuts", "已保存：%1 已清空（不绑定），切一次页后生效。")
+                                         ? QCoreApplication::translate("MatteboxShortcuts", "已保存：%1 已清空（不绑定），立刻生效。")
                                                .arg(a.label)
-                                         : QCoreApplication::translate("MatteboxShortcuts", "已保存：%1 改成 %2，切一次页后生效。")
+                                         : QCoreApplication::translate("MatteboxShortcuts", "已保存：%1 改成 %2，立刻生效。")
                                                .arg(a.label)
                                                .arg(seq.toString(QKeySequence::NativeText)));
                              });
@@ -335,7 +389,7 @@ QWidget *buildSettingsBody(QWidget *parent) {
     // 第 4 轮：恢复按钮是模板 ActionButton（QAction 驱动），不是原生 QPushButton。
     auto *restoreAction = new QAction(QCoreApplication::translate("MatteboxShortcuts", "恢复 Fusion 9.0.2 默认"), body);
     restoreAction->setToolTip(QCoreApplication::translate("MatteboxShortcuts", "全部快捷键回到 Fusion 9.0.2 独立版默认，"
-                                 "切一次页后生效。"));
+                                 "立刻生效。"));
     auto *restoreButton = new ActionButton(restoreAction, QString(), 0, body);
     QObject::connect(restoreButton, &ActionButton::clicked, [table, status] {
         restoreDefaults();
@@ -349,7 +403,7 @@ QWidget *buildSettingsBody(QWidget *parent) {
                 edit->blockSignals(false);
             }
         }
-        status->setText(QCoreApplication::translate("MatteboxShortcuts", "已恢复 Fusion 9.0.2 默认，切一次页后生效。"));
+        status->setText(QCoreApplication::translate("MatteboxShortcuts", "已恢复 Fusion 9.0.2 默认，立刻生效。"));
     });
     bottomRow->addWidget(restoreButton);
     bottomRow->addStretch();

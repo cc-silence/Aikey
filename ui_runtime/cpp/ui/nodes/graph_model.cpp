@@ -1,8 +1,10 @@
 // 节点图模型实现（见 graph_model.h / docs/NODE_DESIGN.md）。
 #include "graph_model.h"
 
+#include <QDateTime>
 #include <QJsonArray>
 #include <algorithm>
+#include <cmath>
 
 namespace mattebox::nodes {
 
@@ -186,19 +188,58 @@ bool GraphModel::removeNodes(const QStringList &nodeIds, bool bridge,
         // 桥接：被删节点的每个上游输出 → 每个下游输入，类型兼容
         // 且目标口没被别的线占着才接；接不上记 warning（照 WiKey：
         // 圆口超限放弃桥接并警告，不静默丢线）。
+        // 按端口语义配对（bridgePairScore）：主图→主图、
+        // 蒙版→蒙版，参考/效果蒙版不参与；每个下游口只接
+        // 分数最高的一条。以前上游×下游交叉全接，精修的
+        // 前景/Alpha 两路会被接反、还互相顶掉。
         struct Pending { QString fromNode, fromPort, toNode, toPort; };
-        QVector<Pending> pending;
+        struct Candidate { Pending pending; int score; };
+        QVector<Candidate> candidates;
         for (const Connection &in : m_connections) {
             if (!existing.contains(in.toNode)
                 || existing.contains(in.fromNode))
+                continue;
+            const NodeInstance *upstream = node(in.fromNode);
+            const NodeInstance *deleted = node(in.toNode);
+            const PortDef *upOut = upstream && upstream->type()
+                ? upstream->type()->outputPort(in.fromPort) : nullptr;
+            const PortDef *delIn = deleted && deleted->type()
+                ? deleted->type()->inputPort(in.toPort) : nullptr;
+            if (!upOut || !delIn)
                 continue;
             for (const Connection &out : m_connections) {
                 if (out.fromNode != in.toNode
                     || existing.contains(out.toNode))
                     continue;
-                pending.append({in.fromNode, in.fromPort,
-                                out.toNode, out.toPort});
+                const NodeInstance *downstream = node(out.toNode);
+                const PortDef *delOut = deleted->type()
+                    ->outputPort(out.fromPort);
+                const PortDef *downIn = downstream && downstream->type()
+                    ? downstream->type()->inputPort(out.toPort) : nullptr;
+                if (!delOut || !downIn)
+                    continue;
+                const int score =
+                    bridgePairScore(*upOut, *delIn, *delOut, *downIn);
+                if (score > -1000)
+                    candidates.append(
+                        {{in.fromNode, in.fromPort, out.toNode,
+                          out.toPort},
+                         score});
             }
+        }
+        std::sort(candidates.begin(), candidates.end(),
+                  [](const Candidate &a, const Candidate &b) {
+                      return a.score > b.score;
+                  });
+        QVector<Pending> pending;
+        QStringList claimedDownstreamPorts;
+        for (const Candidate &candidate : candidates) {
+            const QString portKey = candidate.pending.toNode
+                + QLatin1Char('/') + candidate.pending.toPort;
+            if (claimedDownstreamPorts.contains(portKey))
+                continue; // 每下游口只接一条最佳
+            claimedDownstreamPorts.append(portKey);
+            pending.append(candidate.pending);
         }
         // 先删节点和相关连线，再逐个尝试桥接（内部版不记快照，
         // 整次删除只占一步撤销）。
@@ -316,6 +357,11 @@ bool GraphModel::renameNode(const QString &nodeId, const QString &name)
         return false;
     if (instance->name == name.trimmed())
         return true; // 没改不记撤销步
+    // 防重名：两个同名节点在参数栏/报错里分不清（添加/复制
+    // 都保证唯一，改名也不能破例）。调用方收到 false 要提示。
+    for (const NodeInstance &other : m_nodes)
+        if (other.id != nodeId && other.name == name.trimmed())
+            return false;
     pushUndoSnapshot();
     instance->name = name.trimmed();
     emit nodeChanged(nodeId);
@@ -333,13 +379,46 @@ void GraphModel::moveNode(const QString &nodeId, const QPointF &position)
 }
 
 bool GraphModel::setParam(const QString &nodeId, const QString &key,
-                          const QJsonValue &value)
+                          const QJsonValue &valueIn)
 {
     NodeInstance *instance = node(nodeId);
     if (!instance)
         return false;
+    QJsonValue value = valueIn;
+    // 数值参数按 ParamDef 钳回范围再存：工程里手改出
+    // fps=1e308、面板填大数，都不能让后面的 int 转换溢出
+    // （未定义行为）或把极值发给桥。NaN 回默认值。
+    if (const NodeTypeDef *type = instance->type()) {
+        if (const ParamDef *def = type->param(key)) {
+            if (def->type == ParamType::Int
+                || def->type == ParamType::Double) {
+                double number = value.toDouble(
+                    def->defaultValue.toDouble());
+                if (std::isnan(number))
+                    number = def->defaultValue.toDouble();
+                number = qBound(def->minValue, number, def->maxValue);
+                value = def->type == ParamType::Int
+                    ? QJsonValue(int(std::round(number)))
+                    : QJsonValue(number);
+            }
+        }
+    }
     if (instance->params.value(key) == value)
-        return true; // 没变不标脏
+        return false; // 没变不标脏、不记步（调用方靠它判真改）
+    // 改参清 redo：撤销后改了参数，旧 redo 快照里没有这次
+    // 改动，按重做会把改参吞掉。同一参数连续改（拖滑条）
+    // 合并成一步撤销，停手 1 秒或换参数才记新步。
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const bool coalesce = m_suppressUndo == 0
+        && m_lastParamNodeId == nodeId && m_lastParamKey == key
+        && now - m_lastParamEditMs < 1000;
+    if (!coalesce)
+        pushUndoSnapshot(); // 内部清 redo
+    else
+        m_redoStack.clear();
+    m_lastParamNodeId = nodeId;
+    m_lastParamKey = key;
+    m_lastParamEditMs = now;
     instance->params.insert(key, value);
     markDirtyFrom(nodeId);
     emit nodeChanged(nodeId);
@@ -641,6 +720,19 @@ bool GraphModel::removeWaypoint(const QString &connectionId, int index)
     return false;
 }
 
+bool GraphModel::setConnectionWaypoints(
+    const QString &connectionId, const QVector<QPointF> &waypoints)
+{
+    for (Connection &conn : m_connections) {
+        if (conn.id == connectionId) {
+            conn.waypoints = waypoints;
+            emit graphChanged();
+            return true;
+        }
+    }
+    return false;
+}
+
 QString GraphModel::addFrame(const QStringList &nodeIds, const QString &name,
                              QString *error)
 {
@@ -684,6 +776,9 @@ bool GraphModel::renameFrame(const QString &frameId, const QString &name)
         if (frame.id == frameId && !name.trimmed().isEmpty()) {
             if (frame.name == name.trimmed())
                 return true;
+            for (const FrameBox &other : m_frames)
+                if (other.id != frameId && other.name == name.trimmed())
+                    return false; // 框名也防重，免得两个框分不清
             pushUndoSnapshot();
             frame.name = name.trimmed();
             emit graphChanged();
@@ -895,8 +990,26 @@ bool GraphModel::fromJson(const QJsonObject &graph, QString *error)
         instance.params = defaultParams(*def);
         const QJsonObject saved = obj.value(QStringLiteral("params"))
                                       .toObject();
-        for (auto it = saved.begin(); it != saved.end(); ++it)
-            instance.params.insert(it.key(), it.value());
+        for (auto it = saved.begin(); it != saved.end(); ++it) {
+            QJsonValue value = it.value();
+            // 数值极值钳回 ParamDef 范围（fps=1e308 这类手改
+            // 工程不能让参数面板 int 转换溢出）；NaN 回默认。
+            if (const ParamDef *paramDef = def->param(it.key())) {
+                if (paramDef->type == ParamType::Int
+                    || paramDef->type == ParamType::Double) {
+                    double number = value.toDouble(
+                        paramDef->defaultValue.toDouble());
+                    if (std::isnan(number))
+                        number = paramDef->defaultValue.toDouble();
+                    number = qBound(paramDef->minValue, number,
+                                    paramDef->maxValue);
+                    value = paramDef->type == ParamType::Int
+                        ? QJsonValue(int(std::round(number)))
+                        : QJsonValue(number);
+                }
+            }
+            instance.params.insert(it.key(), value);
+        }
         instance.outputs = obj.value(QStringLiteral("outputs")).toObject();
         instance.state = nodeStateFromId(
             obj.value(QStringLiteral("state")).toString());

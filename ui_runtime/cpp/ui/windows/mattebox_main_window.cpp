@@ -277,11 +277,8 @@ void MatteBoxMainWindow::installShortcuts()
     // 查看器键在工作区、画布键在画布、播放键在时间线，各管各的，
     // 不重复注册免得 ambiguous。
     auto add = [this](const char *id, auto slot) {
-        const QKeySequence seq =
-            MatteboxShortcuts::sequence(QString::fromLatin1(id));
-        if (seq.isEmpty())
-            return;
-        auto *shortcut = new QShortcut(seq, this);
+        auto *shortcut = MatteboxShortcuts::makeShortcut(
+            this, QString::fromLatin1(id));
         connect(shortcut, &QShortcut::activated, this, [slot] {
             // 在参数框里打字时 Ctrl+N/O/R 等不触发工程/运行
             // 动作（Ctrl+S 保存除外，它在打字时也该能存）。

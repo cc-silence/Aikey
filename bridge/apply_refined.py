@@ -26,6 +26,7 @@ def _image_size(path):
     try:
         from PIL import Image
         with Image.open(path) as img:
+            img.load()  # 真解码：头对身子截断的坏帧也要拦
             return img.size
     except Exception:
         return None
@@ -84,11 +85,25 @@ def do_apply_refined(params):
                 "合并输出目录和源文件在同一个文件夹里：%s\n"
                 "换一个输出目录再点“应用到导出”，不然清旧帧会删掉源文件。"
                 % merged_dir)
-    try:
-        os.makedirs(merged_dir, exist_ok=True)
-    except OSError as e:
-        raise BridgeError("PARAM_INVALID",
-                          "合并输出目录建不出来：%s\n%s" % (merged_dir, e))
+    # matte alpha 本身先逐帧验可读+同尺寸：坏帧以前尺寸读不出
+    # 就跳过校验、原样拷进合并序列假成功，导出才炸。
+    matte_size = None
+    for _p in matte_files:
+        _size = _image_size(_p)
+        if _size is None:
+            raise BridgeError(
+                "PARAM_INVALID",
+                "抠像 alpha 有一帧读不出来，文件可能坏了：%s\n"
+                "重新跑抠像再点“应用到导出”。" % _p)
+        if matte_size is None:
+            matte_size = _size
+        elif _size != matte_size:
+            raise BridgeError(
+                "PARAM_INVALID",
+                "抠像 alpha 帧尺寸不一致：%s 是 %dx%d，前面的是 "
+                "%dx%d。重新跑抠像再点“应用到导出”。"
+                % (_p, _size[0], _size[1],
+                   matte_size[0], matte_size[1]))
     # B-M3：精修 alpha 必须和抠像 alpha 同尺寸、同帧号才算数。
     # 尺寸对不上（比如换了代理/换了视频重抠）就直接报错，别悄悄
     # 把错尺寸的 alpha 混进导出；帧号不在抠像序列里的精修帧
@@ -140,6 +155,20 @@ def do_apply_refined(params):
             "没找到前景序列：%s\n检查 fg_pattern 是不是抠像出的"
             "前景序列。" % fg_pattern)
     fg_by_no = {_frame_no(p): p for p in fg_files}
+    for _p in fg_files:
+        _size = _image_size(_p)
+        if _size is None:
+            raise BridgeError(
+                "PARAM_INVALID",
+                "前景有一帧读不出来，文件可能坏了：%s\n"
+                "重新跑抠像再点“应用到导出”。" % _p)
+        if matte_size and _size != matte_size:
+            raise BridgeError(
+                "PARAM_INVALID",
+                "前景帧尺寸和 alpha 对不上：%s 是 %dx%d，alpha 是 "
+                "%dx%d。检查 fg_pattern 是不是同一段抠像结果。"
+                % (_p, _size[0], _size[1],
+                   matte_size[0], matte_size[1]))
     despilled_by_no = {}
     if fg_pattern:
         for p in _expand_pattern(
@@ -166,6 +195,11 @@ def do_apply_refined(params):
                     "“应用到导出”."
                     % (_no, _size_d[0], _size_d[1],
                        _size_f[0], _size_f[1]))
+    try:
+        os.makedirs(merged_dir, exist_ok=True)
+    except OSError as e:
+        raise BridgeError("PARAM_INVALID",
+                          "合并输出目录建不出来：%s\n%s" % (merged_dir, e))
     # 校验全过了才清上次合并的旧帧（第三轮：以前先清后验，精修帧
     # 坏/尺寸不对时上次合并结果已被删光，工程还指着那个 pattern，
     # 导出只会报没帧）。换个更短的片子再合并，旧多余帧也要清，
@@ -199,6 +233,13 @@ def do_apply_refined(params):
               "refined_frames": used_refined,
               "stale_frames": stale,
               "merged_dir": merged_dir}
+    if used_refined == 0:
+        # 一帧精修都没用上（帧号不在序列里/全是旧精修）不能
+        # 假装合并成功：明确 warning，导出用的还是原 alpha。
+        result["warning"] = (
+            "一帧精修结果都没用上（精修帧号不在当前抠像序列里，"
+            "或精修比抠像旧、是上一轮的）：合并结果就是原 alpha，"
+            "没有精修效果。重新精修当前片子再点“应用到导出”。")
     # B-M6：去溢色结果要进导出——despilled 图是改过 RGB 的前景，
     # 只放在 refined/ 里、导出还用抠像原版前景，等于白修。
     # refined/ 里有 <alpha 文件名>_despilled.png 的帧，就把去溢色

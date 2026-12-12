@@ -47,7 +47,8 @@ from video_io import do_import_video as _do_import_video_raw
 from color_nodes import (
     do_color_corrector, do_color_space, do_gamut, do_ocio_color_space,
 )
-from loader_nodes import apply_loader, do_loader_node, has_loader_params
+from loader_nodes import (  # noqa: E402
+    apply_loader, do_loader_node, has_loader_params, parse_loader_params)
 from merge_nodes import do_merge
 from node_outputs import normalize_result
 from project_io import do_load_project, do_save_project
@@ -69,6 +70,9 @@ def do_import_video(params):
     应用同一套映射（loader_nodes.apply_loader），结果真生效。
     注意：start_frame/end_frame 已在解帧时截过，这里不再重复截——
     传给 apply_loader 前把它们摘掉，trim_* 才是映射层的截取。"""
+    # Loader 参数先校验再解帧：以前坏参数（source_gamma 写错等）
+    # 解完帧才报错，白等一轮、旧帧还可能已被换掉。
+    parse_loader_params(params)
     info = _do_import_video_raw(params)
     if not has_loader_params(params):
         return info
@@ -257,7 +261,7 @@ def _error_response(req_id, method, params, e, task=None):
             "磁盘根目录下短路径再试。" % e)
     elif isinstance(e, OSError) and e.errno in (
             errno.ENOTDIR, errno.EISDIR, errno.EROFS, errno.ELOOP,
-            errno.EINVAL, errno.ENOENT):
+            errno.EINVAL, errno.ENOENT, errno.EEXIST):
         # 路径不对类（输出目录填在文件下面、目录是只读的……）：
         # 以前冒泡成英文 INTERNAL_ERROR，用户看不懂哪错了。
         code, message = "PATH_INVALID", (
@@ -338,9 +342,10 @@ METHODS = {
 
 # 只读请求：长任务跑着时也要能立刻处理（模型管理打开看状态、
 # 下载进度、错误日志），不占长任务位、不等长任务。
+# loadProject 不在只读通道：它必须和 saveProject 保序（控制队列），
+# 否则连点保存→打开时打开可能先跑，读到旧工程还以为是新存的。
 READONLY_METHODS = {"ping", "listModules", "getModelStatus", "getDefaults",
-                    "listExrCompressions", "getDownloadStatus", "getErrorLog",
-                    "loadProject"}
+                    "listExrCompressions", "getDownloadStatus", "getErrorLog"}
 # 控制请求（暂停/继续/停止/保存工程等）：互相之间要保序（先暂停
 # 后继续、连点保存→另存为不能乱序）。以前每请求一线程+一把锁，
 # 锁只互斥不保序，谁先抢到谁先跑（审计实测）。改单队列一个

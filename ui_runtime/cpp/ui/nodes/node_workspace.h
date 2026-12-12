@@ -11,11 +11,14 @@
 #include "graph_model.h"
 #include "node_runner.h"
 
+#include <QHash>
 #include <QJsonObject>
+#include <QPixmap>
 #include <QWidget>
 
 class ActionButton;
 class QLabel;
+class QTimer;
 class MatteboxBridgeClient;
 class QSplitter;
 
@@ -87,6 +90,8 @@ private:
     void onSelectionChanged(const QStringList &nodeIds);
     void viewNode(const QString &nodeId);
     void refreshViewer();
+    // 改参逐 tick 防抖刷新查看器（拖滑条不逐 tick 重读图）。
+    void scheduleRefreshViewer();
     void refreshTimeline();
     void onFrameChanged(int frame);
     void positionFloatingBar();
@@ -136,6 +141,10 @@ private:
     bool m_paramPanelWanted = true;
     int m_frame = 0;
     double m_projectFps = 25.0; // 工程时间线帧率（打开工程恢复）
+    QTimer *m_refreshTimer = nullptr; // 查看器刷新防抖
+    // 查看器图片缓存（路径+大小+修改时间）：同帧反复刷新
+    // 不重读盘；文件变了（重跑）靠 mtime 失效。
+    QHash<QString, QPixmap> m_pixmapCache;
 };
 
 } // namespace mattebox::nodes

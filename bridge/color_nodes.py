@@ -107,7 +107,14 @@ def _read_frame(path):
     try:
         with Image.open(path) as img:
             img.load()
-            if img.mode in ("RGBA", "LA", "PA"):
+            if img.mode.startswith("I;16") or img.mode == "I":
+                # 16 位灰度按 /65535 缩放：convert("RGB") 会把
+                # >255 的值截成纯白，半灰变全白。
+                grey = np.clip(np.asarray(img, dtype=np.float64)
+                               / 65535.0, 0.0, 1.0)
+                return np.dstack([grey, grey, grey]), None
+            if img.mode in ("RGBA", "LA", "PA") or (
+                    img.mode == "P" and "transparency" in img.info):
                 rgba = np.asarray(img.convert("RGBA"), dtype=np.float64)
                 return rgba[..., :3] / 255.0, rgba[..., 3] / 255.0
             rgb = np.asarray(img.convert("RGB"), dtype=np.float64)
@@ -240,7 +247,7 @@ def _run_sequence_frames(params, label, transform, extra_result, files,
         out = _pre_post(rgb, alpha, params,
                         lambda work, i=index: transform(work, params, i))
         if masks is not None:
-            mask_rgb, _ = _read_frame(masks[index])
+            mask_rgb, mask_alpha = _read_frame(masks[index])
             if mask_rgb.shape[:2] != size:
                 raise BridgeError(
                     "SEQUENCE_FRAME_MISMATCH",
@@ -248,7 +255,13 @@ def _run_sequence_frames(params, label, transform, extra_result, files,
                     "输入是 %dx%d，没法逐帧混合。"
                     % (index, mask_rgb.shape[1], mask_rgb.shape[0],
                        size[1], size[0]))
-            weight = (mask_rgb @ np.array([0.2126, 0.7152, 0.0722]))[..., None]
+            # RGBA 蒙版优先用 alpha 通道；纯灰度/RGB 三通道相同
+            # 没有 alpha 时才用亮度（老灰度 alpha 序列口径不变）。
+            if mask_alpha is not None:
+                weight = mask_alpha[..., None]
+            else:
+                weight = (mask_rgb
+                          @ np.array([0.2126, 0.7152, 0.0722]))[..., None]
             out = rgb + (out - rgb) * np.clip(weight, 0.0, 1.0)
         dest = os.path.join(out_dir, "frame_%04d.png" % index)
         clipped_total += _write_frame(dest, out, alpha)
@@ -320,6 +333,7 @@ def do_color_corrector(params):
     if mode == "match":
         # Match 需要参考帧：拿 reference_pattern 的第一帧做目标直方图。
         ref_pattern = params.get("reference_pattern") or ""
+        _check_str(ref_pattern, "参考序列路径")
         ref_files = _expand_pattern(ref_pattern) if ref_pattern else []
         if not ref_files:
             raise BridgeError(
@@ -403,6 +417,49 @@ def _register_custom_space(custom):
     """自定义原色注册成临时空间（进程内）：[rx,ry,gx,gy,bx,by,wx,wy]。
     先验有限性/退化再注册：NaN/Inf 以前能注册进去，转换出黑帧还
     假成功；全 0 原色除零炸英文 INTERNAL_ERROR。坏空间不进 SPACES。"""
+    # 两种形状都接受并归一成 8 数数组：面板可能存数组
+    # [rx,ry,gx,gy,bx,by,wx,wy]，也可能存对象
+    # {red:[x,y],green:..,blue:..,white:..} / {rx:..,ry:..,...} /
+    # {primaries:[[x,y]x3],white:[x,y]}。
+    if isinstance(custom, dict):
+        def _pair(*keys):
+            for key in keys:
+                value = custom.get(key)
+                if isinstance(value, (list, tuple)) and len(value) == 2:
+                    return list(value)
+                if isinstance(value, dict) and "x" in value \
+                        and "y" in value:
+                    return [value["x"], value["y"]]
+            return None
+        nested = custom.get("primaries")
+        if isinstance(nested, dict):
+            # {primaries:{red:[x,y],...}, white:[x,y]} 形状
+            for key, value in nested.items():
+                custom.setdefault(key, value)
+        pairs_in = [_pair("red", "r"), _pair("green", "g"),
+                    _pair("blue", "b"), _pair("white", "w")]
+        if all(p is not None for p in pairs_in):
+            custom = [v for pair in pairs_in for v in pair]
+        elif all(k in custom for k in
+                 ("rx", "ry", "gx", "gy", "bx", "by", "wx", "wy")):
+            custom = [custom[k] for k in
+                      ("rx", "ry", "gx", "gy", "bx", "by", "wx", "wy")]
+        elif (isinstance(custom.get("primaries"), (list, tuple))
+              and len(custom["primaries"]) == 3
+              and _pair("white", "w") is not None):
+            flat = []
+            for pair in list(custom["primaries"]):
+                if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                    flat.extend(pair)
+                elif isinstance(pair, dict) and "x" in pair \
+                        and "y" in pair:
+                    flat.extend([pair["x"], pair["y"]])
+            flat.extend(_pair("white", "w"))
+            if len(flat) == 8:
+                custom = flat
+    if isinstance(custom, tuple):
+        custom = list(custom)
+
     def fail(reason):
         color_math.SPACES.pop("custom", None)
         raise BridgeError(

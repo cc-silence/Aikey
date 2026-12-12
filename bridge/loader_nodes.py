@@ -142,6 +142,18 @@ def parse_loader_params(params):
     if out["depth"] not in (8, 16, 32):
         raise BridgeError("PARAM_INVALID",
                           "位深只能是 8 / 16 / 32，收到的是：%d" % out["depth"])
+    # source_gamma 无条件校验（给了就必须是真曲线）：以前只在
+    # remove_curve 开时查，写错英文名一路带到变换阶段才炸，
+    # 那时旧输出已经被清了。
+    if out["source_gamma"] is None:
+        out["source_gamma"] = ""
+    if out["source_gamma"] != "" \
+            and out["source_gamma"] not in color_math.CURVES:
+        raise BridgeError(
+            "PARAM_INVALID",
+            "source_gamma（源曲线）不认识：%r。可选：%s；"
+            "不确定就留空，用 source_space 的曲线。"
+            % (out["source_gamma"], " / ".join(color_math.CURVES)))
     if out["remove_curve"]:
         space = color_math.canonical_space(out["source_space"])
         gamma = out["source_gamma"]
@@ -241,6 +253,22 @@ def _source_files(params):
         if not isinstance(files, list) or not all(
                 isinstance(f, str) for f in files):
             raise BridgeError("PARAM_INVALID", "frames 必须是路径列表。")
+        seen = {}
+        for path in files:
+            match = re.search(r"(\d+)\.[^.]+$",
+                              os.path.basename(path))
+            if not match:
+                continue
+            number = int(match.group(1))
+            stem = os.path.basename(path)[:match.start(1)]
+            key = (stem, number)
+            if key in seen and seen[key] != path:
+                raise BridgeError(
+                    "PARAM_INVALID",
+                    "源序列有重复帧号：第 %d 帧有两份文件（%s 和 %s），"
+                    "没法确定用哪份。只留一份再导入。"
+                    % (number, seen[key], path))
+            seen[key] = path
         return list(files)
     pattern = params.get("input_pattern") or ""
     if not pattern and params.get("frame_dir"):
@@ -269,7 +297,15 @@ def _expand_with_gaps(pattern):
     for path in glob_mod.glob(glob_pattern):
         match = name_re.match(os.path.basename(path))
         if match:
-            by_number[int(match.group(1))] = path
+            number = int(match.group(1))
+            if number in by_number and by_number[number] != path:
+                # 同号两文件以前后写的静默盖掉先写的，丢一帧还不报。
+                raise BridgeError(
+                    "PARAM_INVALID",
+                    "源序列有重复帧号：第 %d 帧有两份文件（%s 和 %s），"
+                    "没法确定用哪份。只留一份再导入。"
+                    % (number, by_number[number], path))
+            by_number[number] = path
     if not by_number:
         return []
     lo, hi = min(by_number), max(by_number)
@@ -343,18 +379,45 @@ def _transform_frame(src, dest, lp, black_size, verified=False):
     if src is None:
         from PIL import Image
         width, height = black_size or (1920, 1080)
+        if lp["pixel_aspect"] != 1.0:
+            # 黑帧也要按 pixel_aspect 缩放后的尺寸，和真帧一致，
+            # 不然一串帧里黑帧尺寸对不上。
+            width = max(1, int(round(width * lp["pixel_aspect"])))
         Image.new("RGBA", (width, height), (0, 0, 0, 0)).save(dest)
         return 0.0
     if not needs_pixels:
         if not verified:
             _verify_frame(src)
-        shutil.copyfile(src, dest)
+        # 源不是 PNG（JPG 等）不能原样拷成 .png：扩展名是 PNG、
+        # 内容是 JPEG，下游按 PNG 解就炸。真 PNG 才直拷。
+        from PIL import Image
+        try:
+            with Image.open(src) as img:
+                img.load()
+                if img.format == "PNG":
+                    shutil.copyfile(src, dest)
+                else:
+                    img.save(dest, format="PNG")
+        except BridgeError:
+            raise
+        except Exception as e:
+            raise BridgeError(
+                "SEQUENCE_FRAME_CORRUPT",
+                "这帧图片读不出来，文件可能坏了：%s\n%s" % (src, e))
         return 0.0
     from PIL import Image
     try:
         with Image.open(src) as img:
             img.load()
-            rgba = np.asarray(img.convert("RGBA"), dtype=np.float64) / 255.0
+            if img.mode.startswith("I;16") or img.mode == "I":
+                # 16 位灰度按 /65535 缩放，convert("RGBA") 会截成纯白。
+                grey = np.clip(np.asarray(img, dtype=np.float64)
+                               / 65535.0, 0.0, 1.0)
+                rgba = np.dstack([grey, grey, grey,
+                                  np.ones_like(grey)])
+            else:
+                rgba = np.asarray(img.convert("RGBA"),
+                                  dtype=np.float64) / 255.0
     except Exception as e:
         raise BridgeError("SEQUENCE_FRAME_CORRUPT",
                           "这帧图片读不出来：%s\n%s" % (src, e))
@@ -416,7 +479,13 @@ def apply_loader(params, source_files, out_dir, node_id=""):
     _check_str(node_id, "节点编号")
     _set_partial(out_dir=out_dir, node_id=node_id,
                  written=0, total=len(resolved))
-    os.makedirs(out_dir, exist_ok=True)
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError as e:
+        raise BridgeError(
+            "PARAM_INVALID",
+            "节点输出目录建不出来：%s\n%s\n检查这个路径是不是"
+            "指向了一个文件，换一个文件夹再跑。" % (out_dir, e))
     # 清旧尾巴 + 防 out_dir==源目录把源帧删光（以前同目录直接
     # 清掉全部源帧再 copyfile 报错，素材没了）。
     prepare_frame_out_dir(
@@ -443,7 +512,10 @@ def apply_loader(params, source_files, out_dir, node_id=""):
         "node_id": node_id, "out_dir": out_dir, "frame_dir": out_dir,
         "frame_count": len(written), "frames": len(written),
         "first_frame": written[0] if written else "",
-        "width": black_size[0] if black_size else 0,
+        # width 报 pixel_aspect 缩放后的实际输出宽，和写出的帧一致。
+        "width": (max(1, int(round(black_size[0]
+                                   * lp["pixel_aspect"])))
+                  if black_size else 0),
         "height": black_size[1] if black_size else 0,
         "clipped_ratio": round(clipped_total / max(len(written), 1), 6),
         "loader": {k: lp[k] for k in LOADER_KEYS if k in lp},
@@ -458,6 +530,7 @@ def do_loader_node(params):
     """loaderNode 桥方法：视频/序列先解帧（复用 importVideo），
     已有帧序列直接映射；统一输出到节点 out_dir。"""
     params = _merged(params)
+    parse_loader_params(params)  # 参数先验，别解完帧才报坏参数
     out_dir = require_out_dir(params)
     node_id = params.get("node_id", "")
     if params.get("path") or params.get("sequence_files"):

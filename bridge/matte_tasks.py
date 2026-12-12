@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -200,6 +201,8 @@ def do_sam2_track(params):
                         if img.size != (target_w, target_h):
                             img.resize((target_w, target_h),
                                        Image.NEAREST).save(mask_path)
+        except BridgeError:
+            raise  # 停止（TASK_STOPPED）原样上抛，别报成放大失败
         except Exception as e:  # noqa: BLE001 - 放大失败不能静默出半尺寸 mask
             raise BridgeError("RUNNER_FAILED",
                               "mask 放大回原片尺寸失败了：%s\n"
@@ -239,8 +242,21 @@ def _synth_matte_input_video(frame_dir, video, fps):
     """
     import glob
     stem = os.path.splitext(os.path.basename(video or "clip"))[0]
+    try:
+        _fps_key = float(fps) if fps else 25.0
+    except (TypeError, ValueError, OverflowError):
+        _fps_key = 25.0
+    if _fps_key <= 0 or _fps_key != _fps_key \
+            or abs(_fps_key) == float("inf"):
+        _fps_key = 25.0
+    # 临时名带唯一后缀（帧目录+帧率的哈希）：以前固定叫
+    # <视频名>_matte_input.mp4，会覆盖用户同名文件；复用也不看
+    # fps，改了帧率还拿旧视频。哈希名两者都避开、复用键带 fps。
+    _digest = hashlib.sha1(
+        ("%s|%s" % (os.path.realpath(frame_dir), _fps_key))
+        .encode("utf-8")).hexdigest()[:12]
     tmp = os.path.join(os.path.dirname(frame_dir) or ".",
-                       stem + "_matte_input.mp4")
+                       "%s_matte_input_%s.mp4" % (stem, _digest))
     # R20：别用裸 glob 读 frame_*.png——混进 frame_0005_backup.png
     # 也会被数成一帧，ffprobe 校验的帧数就对不上，每次都重拼。
     # 走 _expand_pattern，只认纯数字帧号。
@@ -392,10 +408,28 @@ def do_matanyone2_matte(params):
     # B-S2：重跑之前清掉上次的 fg_*/alpha_*——以前旧输出留在
     # out_dir 里，新跑出来的帧数如果比上次少，旧的多余帧会被当成
     # 这次的结果，导出帧数就对不上。
+    # 清旧 fg/alpha 之前先确认输入还在：video/mask 不存在还清旧
+    # 结果，跑必然失败、上次结果也没了。mask/video 若正好在
+    # out_dir 里叫 fg_/alpha_ 帧名，也绝不能把自己输入删掉。
+    if not video or not os.path.isfile(video):
+        raise BridgeError(
+            "FILE_NOT_FOUND",
+            "输入视频找不到：%s\n先在导入页导入视频，再来抠像；"
+            "旧结果没有动。" % (video or "（没给）"))
+    _mask = params.get("mask", "")
+    if not _mask or not os.path.isfile(_mask):
+        raise BridgeError(
+            "FILE_NOT_FOUND",
+            "第一帧 mask 找不到：%s\n先在粗选页跟踪出 mask，"
+            "再来抠像；旧结果没有动。" % (_mask or "（没给）"))
+    _protected = {os.path.normcase(os.path.realpath(p))
+                  for p in (video, _mask)}
     _out_dir = params.get("out_dir", "")
     if _out_dir:
         for _old in (_expand_pattern(os.path.join(_out_dir, "fg_%04d.png"))
                      + _expand_pattern(os.path.join(_out_dir, "alpha_%04d.png"))):
+            if os.path.normcase(os.path.realpath(_old)) in _protected:
+                continue
             try:
                 os.remove(_old)
             except OSError as e:

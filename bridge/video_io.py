@@ -25,7 +25,13 @@ def _acquire_frame_dir_lock(frame_dir):
     frame_dir，一个删旧帧一个写新帧，跟踪拿到的帧是混的。
     锁里写 PID；进程死了留下的锁算陈旧锁，删掉接着导。
     返回锁文件路径，调用方 finally 里删掉。"""
-    os.makedirs(frame_dir, exist_ok=True)
+    try:
+        os.makedirs(frame_dir, exist_ok=True)
+    except OSError as e:
+        raise BridgeError(
+            "IMPORT_FAILED",
+            "帧文件夹建不出来：%s\n%s\n检查这个路径是不是指向了"
+            "一个文件，或上级目录能不能写。" % (frame_dir, e))
     lock = os.path.join(frame_dir, ".lock")
     for _attempt in range(2):
         try:
@@ -72,7 +78,13 @@ def _staging_dir(frame_dir):
         if os.path.isdir(stale):
             shutil.rmtree(stale, ignore_errors=True)
     staging = frame_dir + ".staging-%d" % os.getpid()
-    os.makedirs(staging, exist_ok=True)
+    try:
+        os.makedirs(staging, exist_ok=True)
+    except OSError as e:
+        raise BridgeError(
+            "IMPORT_FAILED",
+            "导入暂存文件夹建不出来：%s\n%s\n检查目录能不能写。"
+            % (staging, e))
     return staging
 
 

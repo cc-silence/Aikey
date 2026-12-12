@@ -27,8 +27,26 @@ def require_out_dir(params, label="节点输出目录"):
             "PARAM_INVALID",
             "没给%s（out_dir）：每个节点要有自己的输出目录，"
             "界面会按工程目录自动分配，手动调用时请传 out_dir。" % label)
-    os.makedirs(out_dir, exist_ok=True)
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError as e:
+        raise BridgeError(
+            "PARAM_INVALID",
+            "%s建不出来：%s\n%s\n检查这个路径是不是指向了一个"
+            "文件，或上级目录能不能写，换一个文件夹再跑。"
+            % (label, out_dir, e))
+    if not os.path.isdir(out_dir):
+        raise BridgeError(
+            "PARAM_INVALID",
+            "%s不是文件夹：%s\n换一个文件夹当节点输出目录再跑。"
+            % (label, out_dir))
     return out_dir
+
+
+# 节点专属输出目录的标记：第一次写帧时放下，之后清理旧帧只在
+# 有标记（或旧版留下的、从 0 连续编号的帧序列）时才做。
+NODE_OUTPUT_MARKER = ".mattebox-node-output"
+
 
 
 def prepare_frame_out_dir(out_dir, input_files, frame_count):
@@ -60,6 +78,34 @@ def prepare_frame_out_dir(out_dir, input_files, frame_count):
             "PARAM_INVALID",
             "节点输出目录读不了：%s\n%s\n换一个能写的文件夹再跑。"
             % (out_dir, e))
+    frame_names = [n for n in names
+                   if re.fullmatch(r"frame_\d+\.png", n)]
+    if NODE_OUTPUT_MARKER not in names and frame_names:
+        numbers = sorted(int(re.search(r"(\d+)", n).group(1))
+                         for n in frame_names)
+        # 无标记又有帧文件：可能是用户误选了自己的素材目录。
+        # 只有从 0 连续编号才像旧版节点输出、可以清尾巴；
+        # frame_9999.png 这种无关帧绝不能删，整趟拒绝清理。
+        if numbers != list(range(len(numbers))):
+            raise BridgeError(
+                "PARAM_INVALID",
+                "节点输出目录里已有不像节点结果的帧文件（比如 %s），"
+                "又没有 MatteBox 节点输出标记，怕误删你的素材，"
+                "已拒绝清理：%s\n给这个节点换一个空的、专属的"
+                "输出目录再跑；确认这些帧不要了，先手动移走。"
+                % (frame_names[0], out_dir))
+    if NODE_OUTPUT_MARKER not in names:
+        try:
+            with open(os.path.join(out_dir, NODE_OUTPUT_MARKER),
+                      "w", encoding="utf-8") as handle:
+                handle.write("MatteBox 节点输出目录：这里的 "
+                             "frame_<数字>.png 是节点结果，"
+                             "重跑时会被清理。\n")
+        except OSError as e:
+            raise BridgeError(
+                "PARAM_INVALID",
+                "节点输出目录写不进去（标记文件建不了）：%s\n%s\n"
+                "换一个能写的文件夹再跑。" % (out_dir, e))
     for name in names:
         if not re.fullmatch(r"frame_\d+\.png", name):
             continue

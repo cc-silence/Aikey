@@ -24,6 +24,7 @@
 #include <QShowEvent>
 #include <QSplitter>
 #include <QSplitterHandle>
+#include <QTimer>
 #include <QVBoxLayout>
 
 namespace mattebox::nodes {
@@ -158,7 +159,7 @@ NodeWorkspace::NodeWorkspace(MatteboxBridgeClient *bridge, QWidget *parent)
     connect(m_paramPanel, &NodeParamPanel::paramEdited, this,
             [this](const QString &) {
                 emit graphEdited();
-                refreshViewer();
+                scheduleRefreshViewer(); // 拖滑条逐 tick 防抖
             });
     connect(m_paramPanel, &NodeParamPanel::openModelManagerRequested,
             this, &NodeWorkspace::openModelManagerRequested);
@@ -174,12 +175,14 @@ NodeWorkspace::NodeWorkspace(MatteboxBridgeClient *bridge, QWidget *parent)
                 // 参数栏锁参数（暂停/取消走节点小面板）。
                 m_canvas->setEditingLocked(running);
                 m_paramPanel->setLocked(running);
-                m_paramPanel->showNode(m_selectedNodeId);
+                m_timeline->setRangeLocked(running);
+                m_paramPanel->refresh();
             });
     connect(m_runner, &NodeRunner::nodeRunFinished, this,
             [this](const QString &nodeId, bool ok) {
                 Q_UNUSED(ok)
-                m_paramPanel->showNode(m_selectedNodeId);
+                // 任务结束重建面板保留滚动位置（refresh 内部保）。
+                m_paramPanel->refresh();
                 if (nodeId == m_viewerNodeId
                     || nodeId == m_selectedNodeId)
                     viewNode(nodeId);
@@ -194,7 +197,28 @@ NodeWorkspace::NodeWorkspace(MatteboxBridgeClient *bridge, QWidget *parent)
             &NodeWorkspace::onFrameChanged);
     connect(m_timeline, &PageShared::TimelineBar::rangeChanged, this,
             [this](int inFrame, int outFrame) {
-                showStatus(QStringLiteral("渲染范围：第 %1 – %2 帧")
+                // 时间线范围真生效：同步到全部导出节点的
+                // in_frame/out_frame 参数 + 注入执行器（抠像
+                // start/end、导出 in/out），tooltip 和实际一致。
+                m_runner->setTimelineRange(inFrame, outFrame, true);
+                bool exportShown = false;
+                for (const NodeInstance &node : m_model.nodes()) {
+                    if (node.typeId != QStringLiteral("export"))
+                        continue;
+                    m_model.setParam(node.id,
+                                     QStringLiteral("in_frame"),
+                                     inFrame);
+                    m_model.setParam(node.id,
+                                     QStringLiteral("out_frame"),
+                                     outFrame);
+                    if (node.id == m_selectedNodeId)
+                        exportShown = true;
+                }
+                if (exportShown)
+                    m_paramPanel->refresh();
+                showStatus(QStringLiteral(
+                               "渲染范围：第 %1 – %2 帧（抠像/导出"
+                               "都按这个范围）")
                                .arg(inFrame)
                                .arg(outFrame));
                 emit graphEdited();
@@ -253,6 +277,7 @@ void NodeWorkspace::buildDefaultGraph()
 {
     m_model.clear();
     m_timeline->resetRange(); // 新工程不继承上个工程入/出点
+    m_runner->setTimelineRange(0, -1, false);
     const QString loader = m_model.addNode(QStringLiteral("loader"),
                                            {20, 140});
     const QString select = m_model.addNode(QStringLiteral("select"),
@@ -305,6 +330,8 @@ bool NodeWorkspace::loadProjectGraph(const QJsonObject &graph,
     m_timeline->setRange(inFrame,
                          outFrame < 0 ? qMax(0, m_timeline->totalFrames() - 1)
                                       : outFrame);
+    m_runner->setTimelineRange(m_timeline->inFrame(),
+                               m_timeline->outFrame(), true);
     QString target = viewerNodeId;
     if (target.isEmpty() || !m_model.node(target)) {
         target = m_model.nodes().isEmpty()
@@ -606,18 +633,37 @@ void NodeWorkspace::onFrameChanged(int frame)
 {
     m_frame = frame;
     refreshViewer();
-    // 运行中拖时间线只预览，不写打点帧/关键帧参数（改参守卫）。
-    if (m_runner->isRunning())
-        return;
-    // 粗选打点帧/精修关键帧跟时间线走（选中那类节点时）。
+    // 切帧只是预览，不写 frame_idx/frame 参数（以前切帧就
+    // 改参：工程莫名标未保存、打点归属还被悄悄改掉）。
+    // 打点/框选/画笔时才把当前帧写进参数（见 tools）。
+    // 跨帧看打点时状态栏提醒点属于哪一帧。
     const NodeInstance *node = m_model.node(m_selectedNodeId);
     if (node && node->typeId == QStringLiteral("select")
-        && node->params.value(QStringLiteral("frame_idx")).toInt() != frame)
-        m_model.setParam(m_selectedNodeId, QStringLiteral("frame_idx"),
-                         frame);
-    if (node && node->typeId == QStringLiteral("refine")
-        && node->params.value(QStringLiteral("frame")).toInt() != frame)
-        m_model.setParam(m_selectedNodeId, QStringLiteral("frame"), frame);
+        && !node->params.value(QStringLiteral("points"))
+                .toArray()
+                .isEmpty()) {
+        const int pointFrame =
+            node->params.value(QStringLiteral("frame_idx")).toInt(0);
+        if (pointFrame != frame && !m_timeline->isPlaying())
+            showStatus(QStringLiteral(
+                           "注意：已打的点在第 %1 帧，你现在看的是"
+                           "第 %2 帧。在这帧打点会把打点帧改到"
+                           "第 %2 帧。")
+                           .arg(pointFrame)
+                           .arg(frame));
+    }
+}
+
+void NodeWorkspace::scheduleRefreshViewer()
+{
+    if (!m_refreshTimer) {
+        m_refreshTimer = new QTimer(this);
+        m_refreshTimer->setSingleShot(true);
+        m_refreshTimer->setInterval(80);
+        connect(m_refreshTimer, &QTimer::timeout, this,
+                &NodeWorkspace::refreshViewer);
+    }
+    m_refreshTimer->start(); // 拖动中节流：停手 80ms 才重读图
 }
 
 void NodeWorkspace::refreshViewer()
@@ -675,8 +721,25 @@ void NodeWorkspace::refreshViewer()
             pick(QStringLiteral("alpha"), QStringLiteral("Alpha"), &bFile,
                  &bLabel);
     }
-    QPixmap aPix(aFile);
-    const QPixmap bPix(bFile);
+    const auto loadCached = [this](const QString &file) {
+        if (file.isEmpty())
+            return QPixmap();
+        const QFileInfo info(file);
+        const QString key = file + QLatin1Char('|')
+            + QString::number(info.size()) + QLatin1Char('|')
+            + QString::number(
+                  info.lastModified().toMSecsSinceEpoch());
+        const auto it = m_pixmapCache.constFind(key);
+        if (it != m_pixmapCache.constEnd())
+            return it.value();
+        QPixmap pixmap(file);
+        if (m_pixmapCache.size() > 32)
+            m_pixmapCache.clear();
+        m_pixmapCache.insert(key, pixmap);
+        return pixmap;
+    };
+    QPixmap aPix = loadCached(aFile);
+    const QPixmap bPix = loadCached(bFile);
     // 导入节点没有上游：原片就是它自己的结果，A/B 都给它，
     // 不然查看器拿不到源图尺寸，画面一片黑（全屏实测）。
     if (aPix.isNull() && !bPix.isNull())
