@@ -138,7 +138,9 @@ QLayout *makeSliderRow(const QString &label, int min, int max, int step,
     topRow->setContentsMargins(0, 0, 0, 0);
     auto *text = new QLabel(label);
     text->setToolTip(tooltip);
-    topRow->addWidget(text);
+    text->setWordWrap(true); // 窄面板长标签换行，不撑宽卡片
+    text->setMinimumWidth(0);
+    topRow->addWidget(text, 1);
     topRow->addStretch();
     auto *valueLabel = new QLabel();
     valueLabel->setToolTip(tooltip);
@@ -181,7 +183,14 @@ void makeFullWidthRow(QVBoxLayout *card, const QString &label,
                       QWidget *control, const QString &tooltip) {
     auto *text = new QLabel(label);
     text->setToolTip(tooltip);
+    text->setWordWrap(true); // 窄面板长标签换行，不撑宽卡片
+    text->setMinimumWidth(0);
     control->setToolTip(tooltip);
+    // 下拉/输入框最小宽按最长条目算会撑宽窄面板（240dp 实测
+    // 内容 336px 右侧被裁）：横向 Ignored，窄了截自己的字。
+    control->setSizePolicy(QSizePolicy::Ignored,
+                           control->sizePolicy().verticalPolicy());
+    control->setMinimumWidth(0);
     card->addWidget(text);
     card->addWidget(control);
 }
@@ -193,9 +202,12 @@ QHBoxLayout *switchRow(const QString &label, Switch *sw,
     row->setSpacing(8);
     auto *text = new QLabel(label);
     text->setToolTip(tooltip);
+    // “后乘 (Post-Multiply)”这类长标签在窄面板换行，
+    // 开关不被挤出面板右缘（240dp 实测被裁）。
+    text->setWordWrap(true);
+    text->setMinimumWidth(0);
     sw->setToolTip(tooltip);
-    row->addWidget(text);
-    row->addStretch();
+    row->addWidget(text, 1);
     row->addWidget(sw);
     return row;
 }

@@ -12,7 +12,9 @@ import os
 
 def _pid_alive(pid):
     """pid 对应的进程还活着吗（锁文件/ pid 文件里读出来的）？"""
-    if not pid:
+    # 负 pid 不能传给 os.kill：kill(-1, 0) 是给所有进程发信号
+    # 的语义，锁文件被写坏成负数时会误判/误伤。
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
     try:
         os.kill(pid, 0)

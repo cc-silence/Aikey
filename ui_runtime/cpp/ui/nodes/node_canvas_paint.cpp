@@ -91,11 +91,13 @@ void NodeCanvas::paintGrid(QPainter &painter) const
     const QRectF visible = QRectF(widgetToScene(QPointF(0, 0)),
                                   widgetToScene(QPointF(width(), height())))
                                .normalized();
-    qreal step = m_model->settings().gridStep > 0
-        ? m_model->settings().gridStep
-        : 24;
+    qreal step = qMax(8, m_model->settings().gridStep);
     if (m_zoom < 0.5)
         step *= 2; // 缩放<0.5 步长翻倍（照 WiKey）
+    // 可见范围极大（平移到远处/步长被改小）时步长翻倍到
+    // 线数可控，免得一帧画上万条网格线卡死。
+    while (visible.width() / step > 400 || visible.height() / step > 400)
+        step *= 2;
     QColor minor = Theme::border;
     minor.setAlpha(Theme::dark ? 110 : 200);
     QColor major = Theme::border;
@@ -143,7 +145,7 @@ void NodeCanvas::paintFrames(QPainter &painter) const
         painter.setPen(QPen(border, selected || dropTarget ? 2.5 : 1.5));
         painter.drawRoundedRect(rect, 14, 14);
         // 标题悬浮正中。
-        painter.setFont(sceneFont(frame.fontSize, true));
+        painter.setFont(sceneFont(qBound(10, frame.fontSize, 36), true));
         painter.setPen(Theme::dark ? border.lighter(150) : border.darker(120));
         const QRectF title = geometry::frameTitleRect(*m_model, frame);
         painter.drawText(title, Qt::AlignCenter, frame.name);

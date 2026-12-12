@@ -58,7 +58,11 @@ QString modelModuleFor(const QString &typeId)
 NodeParamPanel::NodeParamPanel(GraphModel *model, QWidget *parent)
     : QWidget(parent), m_model(model)
 {
-    setFixedWidth(Theme::dp(300));
+    // 宽度由工作区横向分隔条拖（CC 2026-12-12，和节点面板
+    // 高度分隔条一样）：这里只定上下限——最窄 240dp 页签/滑条
+    // 还能用，最宽 560dp 不把查看器挤没。默认 300dp 在工作区。
+    setMinimumWidth(Theme::dp(240));
+    setMaximumWidth(Theme::dp(560));
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(8, 8, 8, 8);
     layout->setSpacing(8);

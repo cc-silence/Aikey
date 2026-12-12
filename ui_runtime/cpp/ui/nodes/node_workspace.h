@@ -4,7 +4,8 @@
 // 查看器（CompareViewer，含按节点换的竖工具栏）+ 节点面板
 // （NodeCanvas，在查看器下方、时间线上方，分隔条调高度）+
 // 时间线（TimelineBar，去掉开始主按钮）+ 右侧参数栏
-// （NodeParamPanel，选中节点换参数）。执行走 NodeRunner。
+// （NodeParamPanel，选中节点换参数，横向分隔条调宽度，
+// CC 2026-12-12；宽度记住，下次打开恢复）。执行走 NodeRunner。
 // 主窗口只管菜单/工程文件/全屏/模板演示切换，节点业务都在这里。
 
 #include "graph_model.h"
@@ -60,6 +61,8 @@ public:
     bool nodePanelVisible() const;
     void setParamPanelVisible(bool visible);
     bool paramPanelVisible() const;
+    // 参数面板当前宽度（像素，拖分隔条改，记住恢复）。
+    int paramPanelWidth() const { return m_paramWidth; }
     void focusCanvas();
     void focusTimeline();
     void focusParamPanel();
@@ -76,6 +79,8 @@ signals:
 protected:
     void resizeEvent(QResizeEvent *event) override;
     void showEvent(QShowEvent *event) override;
+    // 参数分隔条双击恢复默认宽。
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
     // node_workspace.cpp：布局/选择/查看器显示
@@ -85,6 +90,9 @@ private:
     void refreshTimeline();
     void onFrameChanged(int frame);
     void positionFloatingBar();
+    // 按记住的宽度摆横向分隔条（首次显示/全屏退出/面板重开）。
+    bool applyParamWidth();
+    void saveParamWidth();
     QStringList routeFiles(const NodeInstance &node,
                            const QString &route) const;
     QString upstreamFile(const NodeInstance &node, const QString &portId,
@@ -99,6 +107,9 @@ private:
     void onPointClicked(const QPoint &pos, bool foreground);
     bool onMarqueeSelected(const QRect &rect); // false = 没存（守卫/零面积）
     void onTrimapChanged();
+    // trimap 画笔真正生效的节点：精修自己；抠像画的笔存到下游
+    // 精修节点目录（执行器只读那里），没连精修返回空。
+    QString trimapNodeIdFor(const NodeInstance &node) const;
     void onFilesDropped(const QStringList &paths);
     void chooseMaterial(bool sequenceFolder);
     void installShortcuts();
@@ -112,7 +123,10 @@ private:
     PageShared::TimelineBar *m_timeline = nullptr;
     NodeCanvas *m_canvas = nullptr;
     NodeParamPanel *m_paramPanel = nullptr;
-    QSplitter *m_splitter = nullptr;
+    QSplitter *m_splitter = nullptr;      // 查看器/节点面板（竖）
+    QSplitter *m_paramSplitter = nullptr; // 中间区/参数面板（横）
+    int m_paramWidth = 0;                 // 记住的参数面板宽（像素）
+    bool m_paramWidthApplied = false;     // 首次显示已按记住宽度摆过
     ActionButton *m_showPanelButton = nullptr; // 视频面板悬浮栏
     QLabel *m_statusLabel = nullptr;
     QString m_selectedNodeId;
@@ -121,6 +135,7 @@ private:
     bool m_nodePanelWanted = true;  // 全屏前的节点面板显隐
     bool m_paramPanelWanted = true;
     int m_frame = 0;
+    double m_projectFps = 25.0; // 工程时间线帧率（打开工程恢复）
 };
 
 } // namespace mattebox::nodes

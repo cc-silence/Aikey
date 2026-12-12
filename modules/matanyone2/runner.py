@@ -36,6 +36,9 @@ def main():
         fail("输入不是合法 JSON。")
     if not isinstance(payload, dict):
         fail("输入必须是一个 JSON 对象，收到的是：%s" % type(payload).__name__)
+    for _k in ('model_path', 'video', 'mask', 'out_dir'):
+        if payload.get(_k) is not None and not isinstance(payload.get(_k), str):
+            fail("%s 必须是文字路径，收到的是：%r" % (_k, payload.get(_k)))
     model_path = payload.get("model_path", "")
     if not os.path.isfile(model_path):
         fail("抠像权重不存在：%s\n去模型管理里下载对应模型再试。" % model_path)
@@ -69,11 +72,14 @@ def main():
              "不是数字的：warmup=%r erode=%r dilate=%r max_size=%r"
              % (payload.get("warmup"), payload.get("erode"),
                 payload.get("dilate"), payload.get("max_size")))
-    if warmup < 0 or erode < 0 or dilate < 0:
-        fail("warmup / erode / dilate 不能是负数。")
-    if max_size != -1 and max_size < 64:
+    if not (0 <= warmup <= 60 and 0 <= erode <= 64 and 0 <= dilate <= 64):
+        fail("warmup 只能 0-60、erode/dilate 只能 0-64，收到的是 "
+             "warmup=%d erode=%d dilate=%d。" % (warmup, erode, dilate))
+    if max_size != -1 and not 64 <= max_size <= 16384:
         fail("max_size 只能是 -1（不限）或不小于 64，收到的是：%d" % max_size)
-    if smooth_strength < 0 or smooth_strength > 1:
+    if (smooth_strength != smooth_strength
+            or abs(smooth_strength) == float("inf")
+            or smooth_strength < 0 or smooth_strength > 1):
         fail("时间平滑强度只能在 0 到 1 之间，收到的是：%s" % smooth_strength)
     try:
         from matanyone2 import MatAnyone2
@@ -99,19 +105,30 @@ def main():
     # R14-4：out_dir 里可能有视频名带的 [ ] * ?，先 escape 目录部分。
     # R20：只认纯数字帧号——输出目录里混进 fg_0001_backup.png 这种
     # 也会被 fg_*.png 匹配到，多算一帧，前景/alpha 帧数就对不上。
-    _num = re.compile(r"^(fg|alpha)_\d+\.png$")
-    fg = sorted(p for p in glob.glob(
-        os.path.join(glob.escape(out_dir), "**", "fg_*.png"),
-        recursive=True) if _num.match(os.path.basename(p)))
-    alpha = sorted(p for p in glob.glob(
-        os.path.join(glob.escape(out_dir), "**", "alpha_*.png"),
-        recursive=True) if _num.match(os.path.basename(p)))
+    _num = re.compile(r"^(fg|alpha)_(\d+)\.png$")
+
+    def _collect(prefix):
+        found = [p for p in glob.glob(
+            os.path.join(glob.escape(out_dir), "**", prefix + "_*.png"),
+            recursive=True) if _num.match(os.path.basename(p))]
+        # 按帧号数值排：字典序下 fg_10000 排在 fg_9999 前面。
+        return sorted(found, key=lambda p: (
+            int(_num.match(os.path.basename(p)).group(2)), p))
+
+    fg = _collect("fg")
+    alpha = _collect("alpha")
     if not fg or not alpha:
         fail("MatAnyone2 跑完了，但没产出前景/alpha 图片（输出目录 %s 里没找到 "
              "fg_*.png / alpha_*.png），这不算成功，请看日志。" % out_dir)
     if len(fg) != len(alpha):
         fail("前景和 alpha 帧数不一样：前景 %d 帧，alpha %d 帧，先检查输出。"
              % (len(fg), len(alpha)))
+    _fg_nums = [int(_num.match(os.path.basename(p)).group(2)) for p in fg]
+    _al_nums = [int(_num.match(os.path.basename(p)).group(2)) for p in alpha]
+    if _fg_nums != _al_nums:
+        fail("前景和 alpha 帧号对不上：前景 %s…%s，alpha %s…%s，"
+             "逐帧配对会错位，先检查输出。"
+             % (_fg_nums[:1], _fg_nums[-1:], _al_nums[:1], _al_nums[-1:]))
     # 时间平滑（界面上的开关）：对 alpha 做相邻帧加权平均，压闪烁。
     # 强度 0 = 不动，1 = 完全取前后帧平均。只动 alpha，不动前景。
     if payload.get("temporal_smooth", True) and smooth_strength > 0:

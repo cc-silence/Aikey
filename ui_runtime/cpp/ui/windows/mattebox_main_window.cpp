@@ -23,6 +23,9 @@
 #include "mattebox_shortcuts.h"
 
 #include <QAbstractButton>
+#include <QAbstractSpinBox>
+#include <QApplication>
+#include <QLineEdit>
 #include <QAction>
 #include <QCloseEvent>
 #include <QHBoxLayout>
@@ -44,6 +47,9 @@ MatteBoxMainWindow::MatteBoxMainWindow(MatteboxBridgeClient *bridge,
     setInitialSize(QSize(1560, 920));
 
     m_workspace = new NodeWorkspace(bridge, this);
+    // 默认图搭建过程不进撤销历史：刚打开软件按撤销不该把
+    // 默认流程一步步拆掉。
+    m_workspace->model()->clearUndoHistory();
     m_stack = new QStackedWidget(this);
     m_stack->addWidget(m_workspace);
     // 模板演示页默认不建（懒加载）、不显示：菜单打开时才建，
@@ -158,16 +164,32 @@ void MatteBoxMainWindow::buildMenus()
         menuAction("shortcutSettings", tr("快捷键设置…"));
     menus->addMenu("edit", tr("编辑"),
                    {undoAction, redoAction, shortcutSettings});
-    connect(undoAction, &QAction::triggered, this, [this] {
+    // 任务运行中菜单撤销/重做同样拦：画布键盘路径有运行锁，
+    // 菜单这条以前漏了，跑着撤销会把图改回上一步。
+    const auto guardUndoRedo = [this] {
+        if (!m_workspace->canvas()->editingLocked())
+            return false;
+        m_workspace->showStatus(
+            tr("任务运行中：先暂停/取消或等它跑完，再撤销/重做。"),
+            true);
+        return true;
+    };
+    connect(undoAction, &QAction::triggered, this, [this, guardUndoRedo] {
+        if (guardUndoRedo())
+            return;
         if (m_workspace->model()->undo()) {
+            m_workspace->canvas()->setSelectedNodes({});
             markModified();
             m_workspace->showStatus(tr("已撤销一步改图。"));
         } else {
             m_workspace->showStatus(tr("没有可撤销的了。"));
         }
     });
-    connect(redoAction, &QAction::triggered, this, [this] {
+    connect(redoAction, &QAction::triggered, this, [this, guardUndoRedo] {
+        if (guardUndoRedo())
+            return;
         if (m_workspace->model()->redo()) {
+            m_workspace->canvas()->setSelectedNodes({});
             markModified();
             m_workspace->showStatus(tr("已重做一步改图。"));
         } else {
@@ -260,29 +282,48 @@ void MatteBoxMainWindow::installShortcuts()
         if (seq.isEmpty())
             return;
         auto *shortcut = new QShortcut(seq, this);
-        connect(shortcut, &QShortcut::activated, this, slot);
+        connect(shortcut, &QShortcut::activated, this, [slot] {
+            // 在参数框里打字时 Ctrl+N/O/R 等不触发工程/运行
+            // 动作（Ctrl+S 保存除外，它在打字时也该能存）。
+            QWidget *focus = QApplication::focusWidget();
+            const bool typing = qobject_cast<QLineEdit *>(focus)
+                || qobject_cast<QAbstractSpinBox *>(focus);
+            slot(typing);
+        });
     };
-    add("new_project", [this] { newProject(); });
-    add("open", [this] { openProject(); });
-    add("save", [this] { saveProject(false); });
-    add("toggle_views", [this] {
+    add("new_project", [this](bool typing) {
+        if (!typing)
+            newProject();
+    });
+    add("open", [this](bool typing) {
+        if (!typing)
+            openProject();
+    });
+    add("save", [this](bool) { saveProject(false); });
+    add("toggle_views", [this](bool) {
         setFullscreen(!m_workspace->isFullscreen());
     });
-    add("flow_view", [this] {
+    add("flow_view", [this](bool) {
         const bool visible = !m_workspace->nodePanelVisible();
         m_workspace->setNodePanelVisible(visible);
         m_nodePanelAction->setChecked(visible);
         if (visible)
             m_workspace->focusCanvas();
     });
-    add("timeline_view", [this] { m_workspace->focusTimeline(); });
-    add("tool_controls", [this] {
+    add("timeline_view", [this](bool) { m_workspace->focusTimeline(); });
+    add("tool_controls", [this](bool) {
         const bool visible = !m_workspace->paramPanelVisible();
         m_workspace->setParamPanelVisible(visible);
         m_paramPanelAction->setChecked(visible);
     });
-    add("render", [this] { m_workspace->runSelectedNode(); });
-    add("track", [this] { m_workspace->runSelectedNode(); });
+    add("render", [this](bool typing) {
+        if (!typing)
+            m_workspace->runSelectedNode();
+    });
+    add("track", [this](bool typing) {
+        if (!typing)
+            m_workspace->runSelectedNode();
+    });
 }
 
 void MatteBoxMainWindow::setFullscreen(bool fullscreen)
@@ -303,6 +344,10 @@ void MatteBoxMainWindow::toggleTemplateDemo(bool show)
             delete page;
         }
         m_stack->setCurrentWidget(m_workspace);
+        return;
+    }
+    if (m_stack->count() > 1) {
+        m_stack->setCurrentIndex(1); // 已开着不叠第二层
         return;
     }
     // 模板原样文件浏览器：不改功能、不改样式。只在外面包一层

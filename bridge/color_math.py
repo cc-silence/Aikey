@@ -330,7 +330,9 @@ def _apply_range(rgb, range_name, params):
         hsv = _rgb_to_hsv(np.clip(out, 0.0, None))
         hsv[..., 0] = (hsv[..., 0] + hue_deg / 360.0) % 1.0
         hsv[..., 1] = np.clip(hsv[..., 1] * sat, 0.0, 1.0)
-        out = rgb + (_hsv_to_rgb(hsv) - rgb) * weight
+        # 以 tint 后的 out 为基准混合：以前拿原 rgb 当基准，
+        # shadows 等 weight<1 时 tint 被 weight 乘了两次、变淡。
+        out = out + (_hsv_to_rgb(hsv) - out) * weight
     # lift/gain/gamma/contrast/brightness：标准 lift-gamma-gain 顺序，
     # contrast 绕 0.5 中灰，brightness 是整体偏移。
     graded = (out + lift * (1.0 - out)) * gain
@@ -383,8 +385,15 @@ def histogram_equalize(rgb):
         quantized = np.clip(np.round(flat[:, ch] * 255.0), 0, 255).astype(int)
         hist = np.bincount(quantized, minlength=256).astype(np.float64)
         cdf = np.cumsum(hist)
-        cdf = (cdf - cdf.min()) / max(cdf.max() - cdf.min(), 1e-9)
-        result[:, ch] = cdf[quantized]
+        # 常量通道（纯色帧）均衡后应保持原值：以前 cdf.min() 是
+        # 0（低端空 bin），常量 0.5 被映射成 1.0 整幅变白。
+        nonzero = cdf[hist > 0]
+        cdf_min = nonzero.min() if nonzero.size else 0.0
+        if cdf.max() <= cdf_min:
+            result[:, ch] = quantized / 255.0
+        else:
+            result[:, ch] = ((cdf - cdf_min)
+                             / (cdf.max() - cdf_min))[quantized]
     return out
 
 

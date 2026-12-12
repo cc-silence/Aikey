@@ -34,6 +34,9 @@ def main():
         fail("输入不是合法 JSON。")
     if not isinstance(payload, dict):
         fail("输入必须是一个 JSON 对象，收到的是：%s" % type(payload).__name__)
+    for _k in ('model_path', 'image', 'mask', 'out', 'trimap_overlay'):
+        if payload.get(_k) is not None and not isinstance(payload.get(_k), str):
+            fail("%s 必须是文字路径，收到的是：%r" % (_k, payload.get(_k)))
     model_path = payload.get("model_path", "")
     if not os.path.isfile(model_path) and not os.path.isdir(model_path):
         fail("ViTMatte 权重不存在：%s\n去模型管理里下载对应模型再试。" % model_path)
@@ -68,8 +71,10 @@ def main():
              "feather / blur_radius / shrink_expand 里有不是数字的。")
     if not 0.0 <= threshold <= 1.0:
         fail("trimap 阈值只能在 0 到 1 之间，收到的是：%s" % threshold)
-    if core_erode < 0 or outer_dilate < 0 or feather < 0 or blur_radius < 0:
-        fail("core_erode / outer_dilate / feather / blur_radius 不能是负数。")
+    if not (0 <= core_erode <= 64 and 0 <= outer_dilate <= 64
+            and 0 <= feather <= 64 and 0 <= blur_radius <= 64):
+        fail("core_erode / outer_dilate / feather / blur_radius "
+             "只能在 0 到 64 之间。")
     if not 0 <= despill_strength <= 100:
         fail("去溢色强度只能在 0 到 100 之间，收到的是：%d" % despill_strength)
     if not -64 <= shrink_expand <= 64:
@@ -95,9 +100,14 @@ def main():
     # 灰=未知带、透明=没画过）：有就叠到 trimap 上，画笔的判断优先于
     # 自动腐蚀/膨胀；没有（没画过）就按原样走。
     overlay_path = payload.get("trimap_overlay", "")
-    if overlay_path and os.path.isfile(overlay_path):
+    if overlay_path:
+        if not os.path.isfile(overlay_path):
+            fail("画笔遮罩文件找不到：%s" % overlay_path)
         overlay_arr = np.asarray(Image.open(overlay_path).convert("RGBA"))
-        trimap = apply_overlay(trimap, overlay_arr)
+        try:
+            trimap = apply_overlay(trimap, overlay_arr)
+        except ValueError as e:
+            fail(str(e))
     processor, model = _load_model(model_path)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model.to(device)
@@ -109,6 +119,9 @@ def main():
     alpha = alpha[:h, :w]
     # 模型输出的 alpha 理论上在 [0,1]，但浮点误差/异常值可能越界：
     # 不 clip 直接 *255 转 uint8 会溢出回绕（比如 1.01 变成 2），边缘全错。
+    if not np.all(np.isfinite(alpha)):
+        fail("模型输出的 alpha 里有 NaN/无穷大，精修结果不可信，"
+             "检查关键帧/mask 后重跑。")
     alpha = np.clip(alpha, 0.0, 1.0)
     alpha = _post_process(alpha, feather=feather, blur_radius=blur_radius,
                           shrink_expand=shrink_expand)

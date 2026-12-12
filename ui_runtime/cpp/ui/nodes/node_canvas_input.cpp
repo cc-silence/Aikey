@@ -7,6 +7,7 @@
 #include "node_canvas.h"
 
 #include "node_geometry.h"
+#include "../controls/text_input.h"
 
 #include <QHelpEvent>
 #include <QKeyEvent>
@@ -94,8 +95,11 @@ NodeCanvas::Hit NodeCanvas::hitTest(const QPointF &scenePos) const
     Hit hit;
     if (!m_model)
         return hit;
-    // 悬浮小面板按钮（悬停/选中节点上方）优先。
-    for (const NodeInstance &node : m_model->nodes()) {
+    // 悬浮小面板按钮（悬停/选中节点上方）优先。多选时每个选中
+    // 节点都有面板，倒序查和绘制顺序一致（后画的在上层），
+    // 面板重叠时点到的就是看到的那块。
+    for (int i = m_model->nodes().size() - 1; i >= 0; --i) {
+        const NodeInstance &node = m_model->nodes().at(i);
         if (node.id != m_hoverNodeId && !m_selection.contains(node.id))
             continue;
         const QRectF panel = hoverPanelRect(node);
@@ -190,6 +194,8 @@ void NodeCanvas::mousePressEvent(QMouseEvent *event)
         }
         return;
     }
+    if (m_drag != DragMode::None)
+        return; // 拖动中再按别的键不打断当前拖动状态机
     if (event->button() == Qt::MiddleButton) {
         m_drag = DragMode::Pan;
         m_dragStartWidget = event->position();
@@ -308,7 +314,8 @@ void NodeCanvas::mousePressEvent(QMouseEvent *event)
                 if (conn.fromNode == hit.nodeId || conn.toNode == hit.nodeId)
                     hasConnection = true;
             if (hasConnection) {
-                m_model->pushUndoSnapshot();
+                // 桥接自己包一步撤销（快照是抽出前的位置+连线），
+                // 整次拖动共用这一步，不再预先多记一步。
                 m_dragUndoPushed = true;
                 bridgeAndDisconnectNode(hit.nodeId);
                 m_shiftExtracted = true;
@@ -322,13 +329,7 @@ void NodeCanvas::mousePressEvent(QMouseEvent *event)
             const Connection *conn = m_model->connection(hit.connectionId);
             if (!conn)
                 return;
-            const NodeInstance *from = m_model->node(conn->fromNode);
-            const NodeInstance *to = m_model->node(conn->toNode);
-            qreal percent = 0.5;
-            connectionAt(m_mouseScene, nullptr, &percent);
-            const int index = qBound(
-                0, qRound(percent * (conn->waypoints.size() + 1)) - 0,
-                int(conn->waypoints.size()));
+            const int index = waypointInsertIndex(*conn, m_mouseScene);
             if (m_model->addWaypoint(hit.connectionId, index, m_mouseScene)) {
                 m_selectedWaypoint = {hit.connectionId, index};
                 m_selectedConnectionId = hit.connectionId;
@@ -336,8 +337,6 @@ void NodeCanvas::mousePressEvent(QMouseEvent *event)
                                           "选中按 Delete 删除。"));
                 notifyEdited();
             }
-            (void)from;
-            (void)to;
             return;
         }
         m_selectedConnectionId = hit.connectionId;
@@ -546,6 +545,8 @@ void NodeCanvas::mouseMoveEvent(QMouseEvent *event)
         return;
     }
     case DragMode::DragWaypoint: {
+        if (!m_dragMoved)
+            return; // 手抖 1px 不记撤销步、不挪折点
         if (!m_dragUndoPushed) {
             m_model->pushUndoSnapshot();
             m_dragUndoPushed = true;
@@ -573,6 +574,13 @@ void NodeCanvas::mouseMoveEvent(QMouseEvent *event)
 
 void NodeCanvas::mouseReleaseEvent(QMouseEvent *event)
 {
+    // 只认启动拖动的那个键松开：左键拖节点时松开右键/中键
+    // 不能把拖动提前结束（平移是中键，其余是左键）。
+    const Qt::MouseButton expected = m_drag == DragMode::Pan
+        ? Qt::MiddleButton
+        : Qt::LeftButton;
+    if (m_drag != DragMode::None && event->button() != expected)
+        return;
     m_mouseWidget = event->position();
     m_mouseScene = widgetToScene(event->position());
     if (!m_model) {
@@ -643,8 +651,14 @@ void NodeCanvas::mouseReleaseEvent(QMouseEvent *event)
                                       "（右边）要接到输入口（左边），"
                                       "旧线保留。"),
                        true);
-        } else if (m_rewireByMidpoint && movedDistance > 90) {
-            // 拉中点超过 90px 断线（孤儿折点随线一起清）。
+        } else if (m_rewireByMidpoint && movedDistance > 90
+                   && QLineF(m_mouseScene, m_dragStartScene).length()
+                              * m_zoom
+                          > 90) {
+            // 拉中点超过 90px 断线（孤儿折点随线一起清）。必须
+            // 真拖了 90px：只在离中点远处点一下连线选中它、
+            // 原地松手，不能把线断掉（movedDistance 是离中点的
+            // 距离，点选位置本身就可能离中点很远）。
             if (m_model->disconnect(m_rewireConnectionId)) {
                 m_selectedConnectionId.clear();
                 m_selectedWaypoint = {};
@@ -704,6 +718,8 @@ void NodeCanvas::mouseDoubleClickEvent(QMouseEvent *event)
 
 void NodeCanvas::wheelEvent(QWheelEvent *event)
 {
+    if (event->angleDelta().y() == 0)
+        return; // 横向滚轮不缩放（以前会误判成缩小一档）
     // 滚轮档位缩放 35/60/100/120，以鼠标为锚。
     const int current = qRound(m_zoom * 100);
     int index = 0;
@@ -742,8 +758,13 @@ void NodeCanvas::keyPressEvent(QKeyEvent *event)
     case Qt::Key_Escape:
         if (!m_placementType.isEmpty())
             cancelPlacement();
-        else
+        else {
             setSelection({}, {});
+            m_selectedConnectionId.clear();
+            m_selectedFrameId.clear();
+            m_selectedWaypoint = {};
+            update();
+        }
         return;
     case Qt::Key_Delete:
     case Qt::Key_Backspace:
@@ -774,6 +795,13 @@ void NodeCanvas::keyPressEvent(QKeyEvent *event)
         if (ctrl) { pasteAtMouse(); return; }
         break;
     case Qt::Key_Z:
+        if (ctrl && shift) {
+            if (m_model->redo()) {
+                setSelection({}, {});
+                notifyEdited();
+            }
+            return;
+        }
         if (ctrl) {
             if (m_model->undo()) {
                 setSelection({}, {});
@@ -808,6 +836,7 @@ void NodeCanvas::leaveEvent(QEvent *event)
     m_mouseInside = false;
     m_hoverNodeId.clear();
     m_hoverConnectionId.clear();
+    m_hoverFrameId.clear();
     m_hoverPort = {};
     update();
     QWidget::leaveEvent(event);
@@ -846,9 +875,18 @@ bool NodeCanvas::event(QEvent *event)
                     timer->setObjectName(
                         QStringLiteral("canvasResizeFitTimer"));
                     timer->setSingleShot(true);
-                    connect(timer, &QTimer::timeout, this,
-                            [this] { fitView(); });
+                    connect(timer, &QTimer::timeout, this, [this] {
+                        // 排队后用户自己缩放/平移过就不抢视角。
+                        if (m_resizeFitPending
+                            && qFuzzyCompare(m_zoom, m_resizeFitZoom)
+                            && m_pan == m_resizeFitPan)
+                            fitView();
+                        m_resizeFitPending = false;
+                    });
                 }
+                m_resizeFitZoom = m_zoom;
+                m_resizeFitPan = m_pan;
+                m_resizeFitPending = true;
                 timer->start(250);  // 防抖：拖的过程中不反复 fit
             }
         }
@@ -859,7 +897,8 @@ bool NodeCanvas::event(QEvent *event)
         const Hit hit = hitTest(scenePos);
         QString tip;
         if (hit.kind == Hit::Port) {
-            if (const NodeInstance *node = m_model->node(hit.nodeId)) {
+            if (const NodeInstance *node = m_model->node(hit.nodeId);
+                node && node->type()) {
                 const PortDef *port = hit.port.input
                     ? node->type()->inputPort(hit.port.portId)
                     : node->type()->outputPort(hit.port.portId);
@@ -881,7 +920,8 @@ bool NodeCanvas::event(QEvent *event)
         } else if (hit.kind == Hit::ViewerDot) {
             tip = QStringLiteral("在查看器里看这个节点的结果");
         } else if (hit.kind == Hit::Node) {
-            if (const NodeInstance *node = m_model->node(hit.nodeId)) {
+            if (const NodeInstance *node = m_model->node(hit.nodeId);
+                node && node->type()) {
                 tip = QStringLiteral("%1\n%2")
                           .arg(node->name, node->type()->description);
                 if (node->state == NodeState::Failed
@@ -902,6 +942,20 @@ bool NodeCanvas::event(QEvent *event)
 
 bool NodeCanvas::eventFilter(QObject *watched, QEvent *event)
 {
+    // 改名框 Esc 取消：QLineEdit 按 Esc 不发信号，失焦还会触发
+    // editingFinished 提交——先记取消标记再删框，提交路径认标记。
+    if (watched == m_renameEditor && event->type() == QEvent::KeyPress) {
+        auto *key = static_cast<QKeyEvent *>(event);
+        if (key->key() == Qt::Key_Escape) {
+            m_renameCancelled = true;
+            m_renameEditor->deleteLater();
+            m_renameEditor = nullptr;
+            m_renameNodeId.clear();
+            m_renameFrameId.clear();
+            setFocus();
+            return true;
+        }
+    }
     // 右上悬浮卡：平移/缩放按钮按住拖（拖平移/拖缩放），单击走原动作。
     if (watched->objectName() == QStringLiteral("panButton")
         || watched->objectName() == QStringLiteral("zoomButton")) {

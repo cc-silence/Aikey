@@ -10,6 +10,7 @@
 #include <QHeaderView>
 #include <QKeySequenceEdit>
 #include <QLabel>
+#include <QSignalBlocker>
 #include <QAction>
 #include "../controls/action_button.h"
 #include "../theme/theme.h"
@@ -174,6 +175,32 @@ void restoreDefaults() {
     }
 }
 
+namespace {
+// 新键和别的动作撞了就返回那个动作名：两个 QShortcut 同键
+// 会 ambiguous、两个都不触发，保存前必须拦下说清。
+QString conflictingActionLabel(const QString &selfId,
+                               const QKeySequence &seq)
+{
+    if (seq.isEmpty())
+        return QString();
+    for (const Action &other : actions()) {
+        if (other.id == selfId || !other.implemented)
+            continue;
+        // B 是画笔/蓝通道的共用键（按选中节点分工，只注册一个
+        // QShortcut），这一对不算撞键。
+        if ((selfId == QStringLiteral("brush")
+             && other.id == QStringLiteral("channel_b"))
+            || (selfId == QStringLiteral("channel_b")
+                && other.id == QStringLiteral("brush")))
+            continue;
+        if (sequence(other.id) == seq
+            || sequence(other.id, true) == seq)
+            return other.label;
+    }
+    return QString();
+}
+} // namespace
+
 QWidget *buildSettingsBody(QWidget *parent) {
     auto *body = new QWidget(parent);
     auto *layout = new QVBoxLayout(body);
@@ -240,6 +267,14 @@ QWidget *buildSettingsBody(QWidget *parent) {
                                              .arg(a.label));
                                      return;
                                  }
+                                 const QString conflict =
+                                     conflictingActionLabel(a.id, seq);
+                                 if (!conflict.isEmpty()) {
+                                     status->setText(
+                                         QCoreApplication::translate("MatteboxShortcuts", "%1 和「%2」撞键了，没保存。换一个键，或先把「%2」改走。")
+                                             .arg(seq.toString(QKeySequence::NativeText), conflict));
+                                     return;
+                                 }
                                  setSequence(a.id, seq);
                                  status->setText(
                                      QCoreApplication::translate("MatteboxShortcuts", "已保存：%1 改成 %2，切一次页后生效。")
@@ -249,6 +284,17 @@ QWidget *buildSettingsBody(QWidget *parent) {
             QObject::connect(edit, &QKeySequenceEdit::editingFinished,
                              [a, status, edit] {
                                  const QKeySequence seq = edit->keySequence();
+                                 const QString conflict =
+                                     conflictingActionLabel(a.id, seq);
+                                 if (!conflict.isEmpty()) {
+                                     // 撞键不保存，编辑框退回原键。
+                                     const QSignalBlocker blocker(edit);
+                                     edit->setKeySequence(sequence(a.id));
+                                     status->setText(
+                                         QCoreApplication::translate("MatteboxShortcuts", "%1 和「%2」撞键了，没保存，已退回原键。")
+                                             .arg(seq.toString(QKeySequence::NativeText), conflict));
+                                     return;
+                                 }
                                  setSequence(a.id, seq);
                                  status->setText(
                                      seq.isEmpty()

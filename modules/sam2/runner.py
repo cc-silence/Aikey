@@ -33,6 +33,9 @@ def main():
         fail("输入不是合法 JSON。")
     if not isinstance(payload, dict):
         fail("输入必须是一个 JSON 对象，收到的是：%s" % type(payload).__name__)
+    for _k in ('video', 'frame_dir', 'model_path', 'out_dir', 'config'):
+        if payload.get(_k) is not None and not isinstance(payload.get(_k), str):
+            fail("%s 必须是文字路径，收到的是：%r" % (_k, payload.get(_k)))
     video = payload.get("video", "")
     frame_dir = payload.get("frame_dir", "")
     model_path = payload.get("model_path", "")
@@ -73,6 +76,9 @@ def main():
                 payload.get("threshold")))
     if isinstance(payload.get("threshold"), bool):
         fail("threshold 不能是布尔值。")
+    if threshold != threshold or abs(threshold) == float("inf"):
+        # NaN 阈值以前 mask 全 False，还报 ok:true 交一堆黑 mask。
+        fail("threshold 不是有限数字：%r" % (payload.get("threshold"),))
     if frame_idx < 0:
         fail("起始帧号不能是负数：%d" % frame_idx)
     # A-L10：points/labels 长度、点/框超画面、frame_idx 超总帧，
@@ -180,7 +186,9 @@ def main():
                         cv2.drawContours(mask_u8, [cnt], -1, 255, -1)
                 mask = mask_u8 > 0
             path = os.path.join(out_dir, "mask_%04d.png" % f_idx)
-            cv2.imwrite(path, (mask.astype(np.uint8)) * 255)
+            if not cv2.imwrite(path, (mask.astype(np.uint8)) * 255):
+                fail("mask 写不进去：%s\n检查输出目录能不能写、"
+                     "磁盘满没满。" % path)
             return path
 
         # A-S2：打点帧 > 0 时只向前跟踪，交出的 mask 从打点帧开始，

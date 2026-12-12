@@ -25,7 +25,8 @@
 #include <QScreen>
 #include <QScrollArea>
 #include <QScrollBar>
-#include <QSettings>
+#include <QSignalBlocker>
+#include "../../runtime/runtime_paths.h"
 #include <QVBoxLayout>
 
 namespace mattebox::nodes {
@@ -77,6 +78,26 @@ void clampMenuHeight(AppMenu *menu, const QPoint &anchorGlobal)
     if (screen)
         menu->setMaximumHeight(
             qMax(200, screen->availableGeometry().height() - 16));
+}
+
+// 弹出卡片位置钳进屏幕可用区（视图设置/框样式卡固定在画布
+// 左上，画布贴屏幕右/下边缘时卡片会被裁）。
+void clampCardToScreen(QWidget *card, const QPoint &desiredGlobal)
+{
+    QScreen *screen = QGuiApplication::screenAt(desiredGlobal);
+    if (!screen)
+        screen = QGuiApplication::primaryScreen();
+    QPoint pos = desiredGlobal;
+    if (screen) {
+        const QRect avail = screen->availableGeometry();
+        pos.setX(qBound(avail.left() + 8, pos.x(),
+                        qMax(avail.left() + 8,
+                             avail.right() - card->width() - 8)));
+        pos.setY(qBound(avail.top() + 8, pos.y(),
+                        qMax(avail.top() + 8,
+                             avail.bottom() - card->height() - 8)));
+    }
+    card->move(pos);
 }
 
 } // namespace
@@ -207,6 +228,8 @@ void NodeCanvas::fillAddNodeMenu(
 
 void NodeCanvas::showAddNodeMenu(const QPoint &globalPos)
 {
+    if (guardEditingLocked())
+        return;
     AppMenu menu(this);
     fillAddNodeMenu(&menu, [this](const QString &typeId) {
         // 选中单节点时自动插入其后；没选中跟手放置。
@@ -266,16 +289,23 @@ void NodeCanvas::showViewSettingsCard()
         check->setChecked(m_model->settings().*(toggle.member));
         layout->addWidget(check);
         connect(check, &QCheckBox::toggled, this,
-                [this, toggle](bool checked) {
+                [this, toggle, check](bool checked) {
+                    if (m_editingLocked) {
+                        // 卡片开着时任务启动：开关拨回去，不改图设置。
+                        const QSignalBlocker blocker(check);
+                        check->setChecked(!checked);
+                        guardEditingLocked();
+                        return;
+                    }
                     GraphSettings settings = m_model->settings();
                     settings.*(toggle.member) = checked;
                     m_model->setSettings(settings);
-                    QSettings().setValue(toggle.key, checked);
+                    RuntimePaths::settings().setValue(toggle.key, checked);
                     update();
                 });
     }
     card->resize(card->sizeHint());
-    card->move(mapToGlobal(QPoint(10, 56)));
+    clampCardToScreen(card, mapToGlobal(QPoint(10, 56)));
     card->show();
 }
 
@@ -313,7 +343,10 @@ void NodeCanvas::showContextMenu(const QPoint &globalPos,
         add(QStringLiteral("剪切\tCtrl+X"), [this] { cutSelection(); });
         add(QStringLiteral("粘贴到这里\tCtrl+V"), [this] { pasteAtMouse(); },
             !m_clipboard.isEmpty());
-        add(QStringLiteral("删除（自动桥接）\tDelete"),
+        add(m_selection.size() > 1
+                ? QStringLiteral("删除选中 %1 个节点（自动桥接）\tDelete")
+                      .arg(m_selection.size())
+                : QStringLiteral("删除（自动桥接）\tDelete"),
             [this] { deleteSelection(); });
         menu.addSeparator();
         add(QStringLiteral("重命名\tF2"),
@@ -344,10 +377,45 @@ void NodeCanvas::showContextMenu(const QPoint &globalPos,
             [this, connectionId, scenePos] {
                 const Connection *conn = m_model->connection(connectionId);
                 if (conn && m_model->addWaypoint(
-                                connectionId, conn->waypoints.size(),
+                                connectionId,
+                                waypointInsertIndex(*conn, scenePos),
                                 scenePos))
                     notifyEdited();
             });
+    } else if (hit.kind == Hit::Waypoint) {
+        const QString connectionId = hit.connectionId;
+        const int waypointIndex = hit.waypointIndex;
+        add(QStringLiteral("删除这个折点"),
+            [this, connectionId, waypointIndex] {
+                if (m_model->removeWaypoint(connectionId, waypointIndex)) {
+                    m_selectedWaypoint = {};
+                    notifyEdited();
+                }
+            });
+        add(QStringLiteral("删除整条连线"), [this, connectionId] {
+            if (m_model->disconnect(connectionId)) {
+                m_selectedConnectionId.clear();
+                m_selectedWaypoint = {};
+                notifyEdited();
+            }
+        });
+    } else if (hit.kind == Hit::Port || hit.kind == Hit::ViewerDot
+               || hit.kind == Hit::HoverButton) {
+        // 右键点在端口/查看器圆点上：给这个节点的操作，
+        // 不落到空白菜单（添加节点）让人摸不着头脑。
+        const QString nodeId = hit.nodeId;
+        const NodeInstance *node = m_model->node(nodeId);
+        add(QStringLiteral("查看结果"), [this, nodeId] {
+            setSelection({nodeId}, nodeId);
+            m_viewerNodeId = nodeId;
+            emit viewNodeRequested(nodeId);
+            update();
+        });
+        add(QStringLiteral("开始算这个节点"), [this, nodeId] {
+            emit runNodeRequested(nodeId);
+        }, node && node->state != NodeState::Running && !node->passThrough);
+        add(QStringLiteral("重命名\tF2"),
+            [this, nodeId] { renameNodeInteractive(nodeId); });
     } else if (hit.kind == Hit::Frame || hit.kind == Hit::FrameTitle) {
         const QString frameId = hit.frameId;
         add(QStringLiteral("重命名框"),
@@ -412,6 +480,8 @@ void NodeCanvas::showFrameStyleCard(const QString &frameId)
     layout->addWidget(nameInput);
     connect(nameInput, &QLineEdit::editingFinished, this,
             [this, frameId, nameInput] {
+                if (guardEditingLocked())
+                    return;
                 if (m_model->renameFrame(frameId, nameInput->text()))
                     notifyEdited();
             });
@@ -430,6 +500,8 @@ void NodeCanvas::showFrameStyleCard(const QString &frameId)
         swatch->setIconOnly(true);
         colorRow->addWidget(swatch);
         connect(action, &QAction::triggered, this, [this, frameId, color] {
+            if (guardEditingLocked())
+                return;
             for (const FrameBox &candidate : m_model->frames())
                 if (candidate.id == frameId
                     && m_model->setFrameStyle(frameId, color,
@@ -458,6 +530,8 @@ void NodeCanvas::showFrameStyleCard(const QString &frameId)
     layout->addWidget(brightness);
     connect(brightness, &QSlider::sliderReleased, this,
             [this, frameId, brightness] {
+                if (guardEditingLocked())
+                    return;
                 for (const FrameBox &candidate : m_model->frames())
                     if (candidate.id == frameId
                         && m_model->setFrameStyle(
@@ -473,6 +547,8 @@ void NodeCanvas::showFrameStyleCard(const QString &frameId)
     layout->addWidget(fontSize);
     connect(fontSize, &QSpinBox::editingFinished, this,
             [this, frameId, fontSize] {
+                if (guardEditingLocked())
+                    return;
                 for (const FrameBox &candidate : m_model->frames())
                     if (candidate.id == frameId
                         && m_model->setFrameStyle(frameId, candidate.color,
@@ -481,7 +557,7 @@ void NodeCanvas::showFrameStyleCard(const QString &frameId)
                         notifyEdited();
             });
     card->resize(card->sizeHint());
-    card->move(mapToGlobal(QPoint(10, 56)));
+    clampCardToScreen(card, mapToGlobal(QPoint(10, 56)));
     card->show();
 }
 
@@ -493,6 +569,8 @@ void NodeCanvas::renameNodeInteractive(const QString &nodeId)
 void NodeCanvas::beginInlineRename(const QString &nodeId,
                                    const QString &frameId)
 {
+    if (guardEditingLocked())
+        return;
     if (m_renameEditor) {
         m_renameEditor->deleteLater();
         m_renameEditor = nullptr;
@@ -516,18 +594,28 @@ void NodeCanvas::beginInlineRename(const QString &nodeId,
     }
     m_renameNodeId = nodeId;
     m_renameFrameId = frameId;
+    m_renameCancelled = false;
     m_renameEditor = new TextInput(this);
+    m_renameEditor->installEventFilter(this);
     m_renameEditor->setText(current);
-    const QPoint topLeft = sceneToWidget(sceneRect.topLeft()).toPoint();
+    QPoint topLeft = sceneToWidget(sceneRect.topLeft()).toPoint();
     const QSize size(qMax(160, qRound(sceneRect.width() * m_zoom)),
                      qMax(28, qRound(sceneRect.height() * m_zoom)));
+    // 节点贴画布边缘时编辑框钳回画布内，不然一半在外面打不了字。
+    topLeft.setX(qBound(0, topLeft.x(), qMax(0, width() - size.width())));
+    topLeft.setY(qBound(0, topLeft.y(), qMax(0, height() - size.height())));
     m_renameEditor->setGeometry(QRect(topLeft, size));
     m_renameEditor->show();
     m_renameEditor->setFocus();
     m_renameEditor->selectAll();
     auto finish = [this](bool commit) {
-        if (!m_renameEditor)
+        if (!m_renameEditor || m_renameCancelled)
             return;
+        if (commit && m_editingLocked) {
+            // 改名框开着时任务启动：不提交，提示先等任务结束。
+            commit = false;
+            guardEditingLocked();
+        }
         const QString text = m_renameEditor->text().trimmed();
         const QString nodeId = m_renameNodeId;
         const QString frameId = m_renameFrameId;
@@ -555,6 +643,8 @@ void NodeCanvas::beginInlineRename(const QString &nodeId,
 
 void NodeCanvas::showSearchAddNode()
 {
+    if (guardEditingLocked())
+        return;
     auto *card = new Surface(Surface::Kind::Settings, this);
     card->setWindowFlags(Qt::Popup);
     PopupSurface::prepare(card);
@@ -644,7 +734,8 @@ void NodeCanvas::showSearchAddNode()
         const QString filter = input->text();
         for (const NodeTypeDef &def : nodeTypeRegistry()) {
             if (filter.isEmpty() || def.name.contains(filter)
-                || def.id.contains(filter, Qt::CaseInsensitive)) {
+                || def.id.contains(filter, Qt::CaseInsensitive)
+                || def.category.contains(filter)) {
                 card->close();
                 if (m_selection.size() == 1)
                     insertAfterNode(def.id, m_selection.first());

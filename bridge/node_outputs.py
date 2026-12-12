@@ -12,6 +12,7 @@ outputs 形状（所有节点方法一致）：
 from __future__ import annotations
 
 import os
+import re
 
 from common import BridgeError, _check_str, _expand_pattern
 
@@ -28,6 +29,55 @@ def require_out_dir(params, label="节点输出目录"):
             "界面会按工程目录自动分配，手动调用时请传 out_dir。" % label)
     os.makedirs(out_dir, exist_ok=True)
     return out_dir
+
+
+def prepare_frame_out_dir(out_dir, input_files, frame_count):
+    """节点写帧前清旧尾巴 + 防覆盖输入（B 组审计）。
+
+    以前色彩/合成节点不清 out_dir：上次跑 5 帧、这次跑 3 帧，
+    frame_0003/0004 还留在目录里，下游按 pattern 展开会把旧尾巴
+    也算进去，帧数对不上还可能拿旧帧合成。Loader/导出早已清，
+    这里统一。清之前先查：这次要写的 frame_%04d.png 若和任一
+    输入文件同路径（out_dir 选回了上游目录），清旧帧/写新帧会
+    把源文件删掉/覆盖——直接中文报错，换目录。清不掉也报错，
+    不留旧尾巴假成功。"""
+    inputs = {os.path.normcase(os.path.realpath(f))
+              for f in (input_files or []) if f}
+    for index in range(frame_count):
+        dest = os.path.join(out_dir, "frame_%04d.png" % index)
+        if os.path.normcase(os.path.realpath(dest)) in inputs:
+            raise BridgeError(
+                "PARAM_INVALID",
+                "节点输出目录和输入素材在同一个文件夹里：%s\n"
+                "写结果会覆盖/删掉输入帧。给这个节点换一个自己的"
+                "输出目录再跑。" % out_dir)
+    # 旧尾巴的范围比这次要写的还大：输入只要落在清理范围内
+    # （frame_<数字>.png）也拦，不只看这次的输出名。
+    try:
+        names = os.listdir(out_dir)
+    except OSError as e:
+        raise BridgeError(
+            "PARAM_INVALID",
+            "节点输出目录读不了：%s\n%s\n换一个能写的文件夹再跑。"
+            % (out_dir, e))
+    for name in names:
+        if not re.fullmatch(r"frame_\d+\.png", name):
+            continue
+        path = os.path.join(out_dir, name)
+        if os.path.normcase(os.path.realpath(path)) in inputs:
+            raise BridgeError(
+                "PARAM_INVALID",
+                "节点输出目录和输入素材在同一个文件夹里：%s\n"
+                "清旧帧会删掉输入帧 %s。给这个节点换一个自己的"
+                "输出目录再跑。" % (out_dir, name))
+        try:
+            os.remove(path)
+        except OSError as e:
+            raise BridgeError(
+                "PARAM_INVALID",
+                "清不掉输出目录里的旧帧：%s\n%s\n"
+                "文件可能被别的程序占住了，关掉再跑；不清掉旧尾巴"
+                "会混进这次结果。" % (path, e))
 
 
 def sequence_entry(files):

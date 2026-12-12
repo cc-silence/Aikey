@@ -77,6 +77,7 @@ void MatteBoxMainWindow::updateTitle()
 
 void MatteBoxMainWindow::markModified()
 {
+    ++m_editGeneration;
     if (!m_modified) {
         m_modified = true;
         updateTitle();
@@ -112,8 +113,9 @@ void MatteBoxMainWindow::writeAutosave()
         QJsonObject{{QStringLiteral("path"), path},
                     {QStringLiteral("project"), projectJson()}});
     if (id != -1)
-        m_projectRequests.insert(id, {QStringLiteral("autosave"), path,
-                                      {}});
+        m_projectRequests.insert(
+            id, {QStringLiteral("autosave"), path, {},
+                 m_editGeneration});
     // 自动保存失败不弹框打扰，状态栏说一句（正式保存还会再报）。
 }
 
@@ -124,20 +126,31 @@ void MatteBoxMainWindow::confirmDiscardIfModified(
         proceed();
         return;
     }
+    if (m_confirmDialogOpen)
+        return; // 确认框已开着，连按 Ctrl+N/O 不叠第二个
+    m_confirmDialogOpen = true;
     auto *dialog = AppDialog::choice(
         this, tr("工程未保存"),
         tr("当前工程有未保存的改动。先保存再继续，还是不保存直接继续？"),
         tr("保存并继续"),
         [this, proceed] {
+            m_confirmDialogOpen = false;
             saveProject(false, [proceed](bool ok) {
                 if (ok)
                     proceed();
             });
         },
-        tr("不保存继续"), proceed, true);
-    if (!dialog)
+        tr("不保存继续"),
+        [this, proceed] {
+            m_confirmDialogOpen = false;
+            proceed();
+        },
+        true);
+    if (!dialog) {
+        m_confirmDialogOpen = false;
         AppToast::show(this, tr("确认框没打开，操作已取消。"),
                        AppToast::Level::Warning);
+    }
 }
 
 void MatteBoxMainWindow::newProject()
@@ -150,6 +163,8 @@ void MatteBoxMainWindow::newProject()
             return;
         m_projectPath.clear();
         m_workspace->buildDefaultGraph();
+        // 新工程的默认图搭建不进撤销历史，撤销退不回旧工程。
+        m_workspace->model()->clearUndoHistory();
         m_workspace->setProjectBaseDir(QString());
         m_modified = false;
         updateTitle();
@@ -178,8 +193,8 @@ void MatteBoxMainWindow::openProject()
                            AppToast::Level::Error);
             return;
         }
-        m_projectRequests.insert(id,
-                                 {QStringLiteral("load"), path, {}});
+        m_projectRequests.insert(
+            id, {QStringLiteral("load"), path, {}, m_editGeneration});
     });
 }
 
@@ -218,8 +233,8 @@ void MatteBoxMainWindow::saveProject(bool saveAs,
             done(false);
         return;
     }
-    m_projectRequests.insert(id,
-                             {QStringLiteral("save"), path, done});
+    m_projectRequests.insert(
+        id, {QStringLiteral("save"), path, done, m_editGeneration});
 }
 
 void MatteBoxMainWindow::applyLoadedProject(const QString &path,
@@ -306,14 +321,26 @@ void MatteBoxMainWindow::onProjectRequestFinished(
     }
     if (request.kind == QStringLiteral("load")) {
         applyLoadedProject(request.path, payload);
+    } else if (request.kind == QStringLiteral("autosave")) {
+        // 自动保存发出后正式保存已完成：这份 autosave 是旧的，
+        // 删掉免得下次打开误报“有更新的自动保存”。
+        if (request.generation <= m_savedGeneration)
+            QFile::remove(request.path);
     } else if (request.kind == QStringLiteral("save")) {
         m_projectPath = request.path;
         m_workspace->setProjectBaseDir(
             QFileInfo(request.path).absolutePath());
-        m_modified = false;
+        m_savedGeneration = qMax(m_savedGeneration,
+                                 request.generation);
+        // 保存发出后又改过：未保存标记不能清，最新改动还没落盘。
+        if (m_editGeneration == request.generation) {
+            m_modified = false;
+            // 正式存好了，旧自动保存删掉，免得误报有更新版本。
+            QFile::remove(request.path + QStringLiteral(".autosave"));
+        } else {
+            scheduleAutosave();
+        }
         updateTitle();
-        // 正式存好了，旧自动保存删掉，免得下次打开误报有更新版本。
-        QFile::remove(request.path + QStringLiteral(".autosave"));
         m_workspace->showStatus(
             tr("工程已保存：%1").arg(request.path));
     }

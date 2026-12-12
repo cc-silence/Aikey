@@ -142,6 +142,13 @@ private:
     ActionButton *m_zoomLabelButton = nullptr;
     QAction *m_zoomLabelAction = nullptr;
     ActionButton *m_exportLogButton = nullptr;  // 顶栏“导出日志”
+    // 顶栏窄宽时逐级藏的次要按钮（小窗口/参数面板拖宽时顶栏
+    // 挤重叠，审计实测）；宽回来自动恢复。
+    ActionButton *m_fitButton = nullptr;
+    ActionButton *m_oneToOneButton = nullptr;
+    ActionButton *m_labelsButton = nullptr;
+    bool m_exportLogWanted = false;
+    void adjustTopBar();
     QAction *m_fullscreenAction = nullptr;      // 顶栏最左“全屏”
     QPixmap m_sourceOrig;
     QPixmap m_resultOrig;

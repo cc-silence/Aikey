@@ -20,7 +20,7 @@ from color_nodes import _merged_params, _read_frame, _write_frame
 from common import (
     BridgeError, _as_bool, _as_float, _as_int,
     _check_frame_numbers_match, _check_str, _expand_pattern)
-from node_outputs import build_outputs, require_out_dir
+from node_outputs import build_outputs, prepare_frame_out_dir, require_out_dir
 from task_control import _check_stop, _set_partial, emit_progress
 
 OPERATORS = ("over", "in", "atop", "xor", "plus", "screen", "multiply")
@@ -185,7 +185,11 @@ def do_merge(params):
     _check_frame_numbers_match(pairs)
     out_dir = require_out_dir(params)
     node_id = params.get("node_id", "")
+    _check_str(node_id, "节点编号")
     size = _preflight_merge_sizes(bg_files, mask_files)
+    prepare_frame_out_dir(
+        out_dir, list(bg_files) + list(fg_files) + list(mask_files or []),
+        len(bg_files))
     written = []
     _set_partial(out_dir=out_dir, node_id=node_id,
                  written=0, total=len(bg_files))

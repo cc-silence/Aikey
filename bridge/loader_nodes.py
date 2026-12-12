@@ -38,7 +38,7 @@ import color_math
 from common import (
     BridgeError, _as_bool, _as_float, _as_int, _check_str,
     _merged_node_params)
-from node_outputs import build_outputs, require_out_dir
+from node_outputs import build_outputs, prepare_frame_out_dir, require_out_dir
 from task_control import _check_stop, _set_partial, emit_progress
 
 MISSING_MODES = ("fail", "hold_previous", "output_black", "wait")
@@ -398,15 +398,29 @@ def apply_loader(params, source_files, out_dir, node_id=""):
         size = _verify_frame(path)
         if black_size is None:
             black_size = size
+        elif size != black_size:
+            # 以前只记第一帧尺寸，后面混进不同尺寸的帧也照写，
+            # 下游按第一帧尺寸处理全程错位/广播报错。
+            raise BridgeError(
+                "SEQUENCE_FRAME_MISMATCH",
+                "源序列帧尺寸不一致：%s 是 %dx%d，前面的是 %dx%d。"
+                "检查素材文件夹，别把不同尺寸的帧混在一个序列里。"
+                % (path, size[0], size[1], black_size[0], black_size[1]))
+    if black_size is None:
+        # 全是缺帧补黑：连一帧真素材都没有，尺寸无从知道，
+        # 以前写 1920x1080 黑帧还报 width=0 假成功。
+        raise BridgeError(
+            "MISSING_FRAMES",
+            "源序列一帧真文件都没有（全是缺号），补黑帧也不知道"
+            "该多大。检查素材路径，先把素材导进来再跑。")
+    _check_str(node_id, "节点编号")
     _set_partial(out_dir=out_dir, node_id=node_id,
                  written=0, total=len(resolved))
     os.makedirs(out_dir, exist_ok=True)
-    for name in os.listdir(out_dir):
-        if re.fullmatch(r"frame_\d+\.png", name):
-            try:
-                os.remove(os.path.join(out_dir, name))
-            except OSError:
-                pass
+    # 清旧尾巴 + 防 out_dir==源目录把源帧删光（以前同目录直接
+    # 清掉全部源帧再 copyfile 报错，素材没了）。
+    prepare_frame_out_dir(
+        out_dir, [p for p in resolved if p is not None], len(resolved))
     written = []
     clipped_total = 0.0
     for index, src in enumerate(resolved):

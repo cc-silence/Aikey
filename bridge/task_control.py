@@ -433,19 +433,29 @@ def run_runner(module, payload):
         raise BridgeError(
             "RUNNER_FAILED",
             "模块 %s 报错了：\n%s" % (module, result.get("error") or result))
-    if result.get("ok") is True:
-        empty = False
-        if module == "sam2":
-            empty = not result.get("masks")
-        elif module in ("matanyone2", "rvm"):
-            empty = not result.get("fg") or not result.get("alpha")
-        elif module == "vitmatte":
-            empty = not result.get("alpha")
-        if empty:
+    if result.get("ok") is not True:
+        # ok 是 "true"/1 这种非布尔值以前直接当成功回给界面，
+        # 输出列表也不验。runner 协议写死 ok 必须是布尔 true。
+        raise BridgeError(
+            "RUNNER_BAD_OUTPUT",
+            "模块 %s 的结果行 ok 不是 true（收到的是 %r），"
+            "不能当成功。请看桥日志。" % (module, result.get("ok")))
+    # 输出列表必须真有文件：以前 masks="x" 这种非列表、或列表里
+    # 指着不存在的文件，也能当成功，下游才炸/拿空序列跑。
+    routes = {"sam2": ("masks",), "matanyone2": ("fg", "alpha"),
+              "rvm": ("fg", "alpha"), "vitmatte": ("alpha",)}.get(module, ())
+    for route in routes:
+        files = result.get(route)
+        if isinstance(files, str):
+            files = [files]
+        if (not isinstance(files, list) or not files
+                or not all(isinstance(f, str) and os.path.isfile(f)
+                           for f in files)):
             raise BridgeError(
                 "RUNNER_EMPTY_RESULT",
-                "模块 %s 说跑完了，但没产出任何文件（输出列表是空的），"
-                "这不算成功。请检查输入路径和模型，再看桥日志。" % module)
+                "模块 %s 说跑完了，但 %s 没产出可用文件（%r），"
+                "这不算成功。请检查输入路径和模型，再看桥日志。"
+                % (module, route, result.get(route)))
     return result
 
 

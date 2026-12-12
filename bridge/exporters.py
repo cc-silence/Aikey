@@ -174,8 +174,11 @@ def _clear_old_outputs(out_dir, prefix, which):
         for old in _pattern_files(pat):
             try:
                 os.remove(old)
-            except OSError:
-                pass
+            except OSError as e:
+                # 清不掉旧尾巴还继续写，旧帧会混进这次导出假成功。
+                raise RuntimeError(
+                    "清不掉输出目录里的旧帧：%s\n%s\n"
+                    "文件可能被别的程序占住了，关掉再导出。" % (old, e))
 
 
 def _check_no_output_overlap(input_files, out_dir, out_names,
@@ -227,6 +230,27 @@ def _check_pair_sizes(fg_files, alpha_files):
                 % (fg_path, fg_size, al_path, al_size))
 
 
+def _check_one_side_frames(files, label):
+    """单导一边时写之前逐帧验：读得出来、尺寸一致。"""
+    from PIL import Image
+    size = None
+    for path in files:
+        try:
+            with Image.open(path) as img:
+                cur = img.size
+                img.verify()
+        except Exception:
+            raise ValueError(
+                "有一帧读不出来，文件可能坏了：%s\n"
+                "先检查抠像输出，坏帧重跑那一段再导出。" % path)
+        if size is None:
+            size = cur
+        elif cur != size:
+            raise ValueError(
+                "%s序列帧尺寸不一致：%s 是 %s，前面的是 %s，"
+                "先检查抠像输出，别硬转。" % (label, path, cur, size))
+
+
 def _load_pair(fg_path, al_path):
     """读一对前景/alpha 图。尺寸不一致直接报错，不写半截文件。"""
     from PIL import Image
@@ -264,6 +288,11 @@ def write_png_sequence(fg_files, alpha_files, out_dir, prefix, start=0,
     # R15-2：两路都导时先把尺寸对一遍再动笔，别写一半才发现不对。
     if which == "both":
         _check_pair_sizes(fg_files, alpha_files)
+    else:
+        # 单导一边以前不清旧帧前验：坏帧在第 2 帧时旧的好导出已
+        # 被清掉、只剩半截新帧。先逐帧验完整性+同尺寸再动笔。
+        _check_one_side_frames(fg_files if which == "fg" else alpha_files,
+                               "前景" if which == "fg" else "alpha")
     _count = len(fg_files) if which != "alpha" else len(alpha_files)
     _out_names = []
     for _i in range(_count):
@@ -331,6 +360,15 @@ def write_exr_sequence(fg_files, alpha_files, out_dir, prefix,
         raise ValueError("EXR 位深只能是 16f 或 32f，收到的是：%s" % bit_depth)
     if compression not in EXR_COMPRESSIONS:
         raise ValueError("不支持的 EXR 压缩：%s" % compression)
+    if (isinstance(dwa_quality, bool)
+            or not isinstance(dwa_quality, (int, float))
+            or dwa_quality != dwa_quality
+            or abs(dwa_quality) == float("inf")
+            or int(dwa_quality) != dwa_quality
+            or not 0 <= dwa_quality <= 100):
+        raise ValueError(
+            "DWAA 质量只能是 0 到 100 之间的整数，收到的是：%r"
+            % (dwa_quality,))
     try:
         import OpenEXR
         import Imath
@@ -472,15 +510,23 @@ def _check_export_sequences(fg_pattern, fg_files, alpha_pattern,
             all_numbers.append(None)
             continue
         seen = set(numbers)
-        missing = [n for n in range(min(numbers), max(numbers) + 1)
-                   if n not in seen]
-        if missing:
+        ordered = sorted(seen)
+        missing_total = (ordered[-1] - ordered[0] + 1) - len(ordered)
+        missing = []
+        for prev, cur in zip(ordered, ordered[1:]):
+            for n in range(prev + 1, min(cur, prev + 11)):
+                missing.append(n)
+                if len(missing) >= 10:
+                    break
+            if len(missing) >= 10:
+                break
+        if missing_total > 0:
             raise RuntimeError(
                 "%s失败：%s序列缺帧：缺第 %s 帧（共缺 %d 帧），"
                 "导出来会少帧/错位。补齐缺帧或重新跑上游再导出。"
                 % (label, name,
                    "、".join("%04d" % n for n in missing[:10]),
-                   len(missing)))
+                   missing_total))
         all_numbers.append(numbers)
     if all_numbers[0] is not None and all_numbers[1] is not None \
             and all_numbers[0] != all_numbers[1]:
@@ -492,6 +538,8 @@ def _check_export_sequences(fg_pattern, fg_files, alpha_pattern,
 
 
 def _check_fps(fps, label):
+    if isinstance(fps, bool):
+        raise RuntimeError("%s失败：帧率不能是布尔值：%r" % (label, fps))
     try:
         value = float(fps)
     except (TypeError, ValueError, OverflowError):

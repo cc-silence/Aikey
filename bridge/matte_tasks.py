@@ -398,8 +398,12 @@ def do_matanyone2_matte(params):
                      + _expand_pattern(os.path.join(_out_dir, "alpha_%04d.png"))):
             try:
                 os.remove(_old)
-            except OSError:
-                pass
+            except OSError as e:
+                raise BridgeError(
+                    "PARAM_INVALID",
+                    "清不掉输出目录里的旧前景/alpha 帧：%s\n%s\n"
+                    "文件可能被别的程序占住了，关掉再抠；不清掉旧"
+                    "尾巴会混进这次结果。" % (_old, e))
     _set_partial(video=video, out_dir=params.get("out_dir", ""))
     payload = dict(params)
     payload["video"] = video

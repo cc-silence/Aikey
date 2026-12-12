@@ -358,16 +358,26 @@ def _check_sequence_contiguous(files, label, pattern=None):
                 "检查输入序列，把重复文件移走再跑。" % (label, n))
         seen.add(n)
     if numbers:
-        missing = [n for n in range(min(numbers), max(numbers) + 1)
-                   if n not in seen]
-        if missing:
+        # 只收集前 10 个缺号、总数用跨度算：帧号从 0 跳到一亿时
+        # 以前把整个缺口展开成列表，桥卡死/爆内存（导出侧同坑）。
+        ordered = sorted(seen)
+        missing_total = (ordered[-1] - ordered[0] + 1) - len(ordered)
+        missing = []
+        for prev, cur in zip(ordered, ordered[1:]):
+            for n in range(prev + 1, min(cur, prev + 11)):
+                missing.append(n)
+                if len(missing) >= 10:
+                    break
+            if len(missing) >= 10:
+                break
+        if missing_total > 0:
             raise BridgeError(
                 "MISSING_FRAMES",
                 "%s缺帧：缺第 %s 帧（共缺 %d 帧），不能跳过缺号直接"
                 "重编号，后面的帧会整体错位。\n补齐缺帧，或重新跑"
                 "上游节点把这一段补出来。"
                 % (label, "、".join("%04d" % n for n in missing[:10]),
-                   len(missing)))
+                   missing_total))
     return numbers
 
 

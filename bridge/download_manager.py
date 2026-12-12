@@ -203,6 +203,27 @@ class DownloadTask:
                     "这个链接下到的是网页，不是模型文件：%s\n"
                     "目录里的地址可能只是一个仓库主页，请手动去页面里找 "
                     "具体的 .pth/.safetensors 文件。" % url)
+            # 206 必须核对 Content-Range 起点：服务器回 206 却从
+            # 0 开始发（或起点对不上），直接 append 会把文件拼坏，
+            # 还要等大小/sha 校验才发现、断点也毁了。起点不对就
+            # 报错换源，.part 原样保留。
+            if resp.status == 206:
+                crange = resp.headers.get("Content-Range") or ""
+                start_ok = False
+                try:
+                    unit, rng = crange.split(None, 1)
+                    start_ok = (unit.lower() == "bytes"
+                                and int(rng.split("-", 1)[0]) == resume_from)
+                except (ValueError, IndexError):
+                    start_ok = False
+                # 没给 Content-Range 的镜像（有些代理会吞掉这个头）
+                # 不直接拒：靠后面的大小/SHA256 校验兜底；明确给了
+                # 却和断点对不上才拒。
+                if crange and not start_ok:
+                    raise DownloadError(
+                        "这个源的断点续传回包不对（Content-Range=%s，"
+                        "断点在 %d）：拼下去文件会坏，已下的部分留着，"
+                        "换下一个源试。" % (crange or "（没给）", resume_from))
             # 服务器不认 Range 会回 200 并从头开始：这时 .part 要重写。
             if resp.status == 200 and resume_from:
                 resume_from = 0
@@ -223,6 +244,15 @@ class DownloadTask:
                     expected_total = None
             if expected_total:
                 self.total = expected_total
+            # 写入上限：服务器无休止发数据（或 Content-Length 说
+            # 10 字节却发 10GB）以前能把磁盘写满。按声明总长 /
+            # 目录大小容差封顶，超了就停、报错换源。
+            cap_total = expected_total
+            _size_mb = self.model.get("size_mb")
+            if _size_mb:
+                _want = _size_mb * 1000 * 1000
+                _cap = int(_want + max(256 * 1000, _want * 0.01)) + CHUNK
+                cap_total = _cap if cap_total is None else min(cap_total, _cap)
             self.downloaded = resume_from
             last_time = time.time()
             last_bytes = resume_from
@@ -231,7 +261,24 @@ class DownloadTask:
             # 下 HTML 也不标 text/html。第一块数据到手就闻一下：
             # 权重是 PK（ZIP）/ \x80（pickle）/ 数字（safetensors）
             # 开头，绝不会以 '<' 开头；以 '<' 开头就是网页。
-            _first_chunk = True
+            # 第一块先读出来验 HTML 再开文件：mode=wb 时先开文件
+            # 就把已有断点截没了，验出是网页也回不去了。只在文件
+            # 开头（resume_from=0）验：续传的第一块是文件中间的
+            # 字节，本来就可能以 '<' 开头，以前会误报网页。
+            _pending = None
+            if resume_from == 0 and not self._stop.is_set() \
+                    and self._gen == gen:
+                while self._pause.is_set() and not self._stop.is_set() \
+                        and self._gen == gen:
+                    time.sleep(0.2)
+                if not self._stop.is_set() and self._gen == gen:
+                    _read1 = getattr(resp, "read1", None)
+                    _pending = _read1(CHUNK) if _read1 else resp.read(CHUNK)
+                    if _pending and _pending.lstrip()[:1] == b"<":
+                        raise DownloadError(
+                            "这个链接下到的是网页，不是模型文件：%s\n"
+                            "内容开头是 HTML，请手动去页面里找具体的 "
+                            ".pth/.safetensors 文件。" % url)
             with open(self.part, mode) as f:
                 while not self._stop.is_set() and self._gen == gen:
                     while self._pause.is_set() and not self._stop.is_set() \
@@ -242,17 +289,18 @@ class DownloadTask:
                     # read1 只做一次底层读就返回：慢速滴流时 read(64K)
                     # 会攒满一块才返回，进度长时间停在 0；read1 有
                     # 多少给多少，进度/取消都跟得上。
-                    read1 = getattr(resp, "read1", None)
-                    chunk = read1(CHUNK) if read1 else resp.read(CHUNK)
+                    if _pending is not None:
+                        chunk, _pending = _pending, None
+                    else:
+                        read1 = getattr(resp, "read1", None)
+                        chunk = read1(CHUNK) if read1 else resp.read(CHUNK)
                     if not chunk:
                         break
-                    if _first_chunk:
-                        _first_chunk = False
-                        if chunk.lstrip()[:1] == b"<":
-                            raise DownloadError(
-                                "这个链接下到的是网页，不是模型文件：%s\n"
-                                "内容开头是 HTML，请手动去页面里找具体的 "
-                                ".pth/.safetensors 文件。" % url)
+                    if cap_total and self.downloaded + len(chunk) > cap_total:
+                        raise DownloadError(
+                            "这个源发来的数据比声明的还多（已超过 %.1f MB"
+                            " 上限），停下来了，免得把磁盘写满。换下一个"
+                            "源试，或检查链接。" % (cap_total / 1000000))
                     # 暂停：read 卡住期间点了暂停，这块先攥在手里
                     # 等继续再写，不然界面说暂停了进度还在涨。
                     while self._pause.is_set() and not self._stop.is_set() \
@@ -290,6 +338,11 @@ class DownloadTask:
             raise DownloadError(
                 "这个源下回来的是空文件：%s\n换下一个源试，或者检查链接。"
                 % url)
+        if expected_total and got > expected_total:
+            raise DownloadError(
+                "这个源发来的数据比声明的还多：应该有 %.1f MB，"
+                "下到了 %.1f MB，文件不可信。换下一个源试。"
+                % (expected_total / 1000000, got / 1000000))
         if expected_total and got < expected_total:
             raise DownloadError(
                 "下载中途断了：应该有 %.1f MB，只下到 %.1f MB。"
@@ -337,7 +390,7 @@ class DownloadTask:
             except (OSError, ValueError):
                 pass
             alive = False
-            if pid:
+            if pid and pid > 0:
                 try:
                     os.kill(pid, 0)
                     alive = True
@@ -463,6 +516,12 @@ class DownloadTask:
             has_next = index + 1 < len(urls)
             try:
                 if self._download_from(url):
+                    if self._stop.is_set():
+                        # 下载完、校验/改名前点了取消：以前照样验完
+                        # 改名装上、状态变 done，取消等于没点。
+                        self.status = "cancelled"
+                        self._report()
+                        return
                     _got0 = (os.path.getsize(self.part)
                              if os.path.exists(self.part) else 0)
                     if _got0 == 0:
@@ -487,6 +546,10 @@ class DownloadTask:
                             self._note_switch(errors[-1], has_next, index, len(urls))
                             continue
                     if self._verify():
+                        if self._stop.is_set():
+                            self.status = "cancelled"
+                            self._report()
+                            return
                         # B11：没 SHA 的模型不要谎称“已校验”。
                         self.sha256_verified = bool(self.model.get("sha256"))
                         os.replace(self.part, self.dest)
@@ -617,8 +680,10 @@ class DownloadManager:
             return task
 
     def _running_count(self):
+        # 暂停的任务线程还活着、还占着 .part，也算占名额：以前
+        # 不算，暂停 3 个再开 3 个、恢复后 6 个一起下，超过上限。
         return sum(1 for t in self._tasks.values()
-                   if t.status == "downloading")
+                   if t.status in ("downloading", "paused"))
 
     def _maybe_start(self, task):
         """有空位就启动，没空位就排队。调用时必须已持有 _lock。

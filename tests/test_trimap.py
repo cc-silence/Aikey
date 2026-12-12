@@ -91,9 +91,11 @@ class TestTrimap(unittest.TestCase):
         self.assertEqual(int(out[0, 4]), 128)  # 没画到的地方保持原值
         # 输入不被改写。
         self.assertEqual(int(base[0, 0]), 128)
-        # 尺寸对不上时原样返回，不报错。
+        # 尺寸对不上时明确报错（B 组审计：以前静默原样返回，
+        # 用户画的笔触全丢了还以为生效了）。
         bad = np.zeros((4, 4, 4), dtype=np.uint8)
-        self.assertTrue(np.array_equal(apply_overlay(base, bad), base))
+        with self.assertRaises(ValueError):
+            apply_overlay(base, bad)
 
 
 if __name__ == "__main__":

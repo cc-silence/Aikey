@@ -93,7 +93,10 @@ def make_trimap(mask, threshold=0.5, core_erode=10, outer_dilate=10):
             or not 0.0 <= threshold <= 1.0:
         raise ValueError("trimap 阈值只能在 0 到 1 之间，收到的是：%s" % threshold)
     for _name, _v in (("core_erode", core_erode), ("outer_dilate", outer_dilate)):
-        if isinstance(_v, bool) or int(_v) != _v or not 0 <= int(_v) <= 512:
+        # NaN/None/字符串以前 int() 炸英文 TypeError/ValueError。
+        if (isinstance(_v, bool) or not isinstance(_v, (int, float))
+                or _v != _v or abs(_v) == float("inf")
+                or int(_v) != _v or not 0 <= int(_v) <= 512):
             raise ValueError("%s 只能是 0 到 512 之间的整数，收到的是：%r"
                              % (_name, _v))
     if mask.dtype != np.uint8:
@@ -132,8 +135,12 @@ def apply_overlay(trimap, overlay):
         grey = arr.astype(np.int32)
         painted = np.ones(arr.shape, dtype=bool)
     if painted.shape != out.shape:
-        # 尺寸对不上（帧尺寸变了）：不硬套，返回原 trimap。
-        return out
+        # 尺寸对不上（帧尺寸变了）：以前静默返回原 trimap，
+        # 用户画的笔触全丢了还以为生效了。明确报错。
+        raise ValueError(
+            "画笔遮罩尺寸 %s 和 trimap 尺寸 %s 对不上，画笔没法"
+            "叠上去。帧尺寸可能变了，重新画这一帧。"
+            % (painted.shape, out.shape))
     # 白（>=200）= 前景，黑（<55）= 背景，中间 = 未知带。
     fg = painted & (grey >= 200)
     bg = painted & (grey < 55)

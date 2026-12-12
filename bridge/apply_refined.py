@@ -10,12 +10,15 @@ import os
 import re
 import shutil
 
-from common import BridgeError, _check_str, _expand_pattern
+from common import (BridgeError, _check_sequence_contiguous,
+                    _check_str, _expand_pattern)
 from task_control import _check_stop, _set_partial
 
 
 def _frame_no(path):
-    m = re.search(r"(\d+)\.png$", os.path.basename(path))
+    # 大小写不敏感：alpha_%04d.PNG 以前帧号全取 -1，合并出的
+    # 文件名和返回的 pattern 对不上，导出一帧都找不到还报成功。
+    m = re.search(r"(\d+)\.png$", os.path.basename(path), re.IGNORECASE)
     return int(m.group(1)) if m else -1
 
 
@@ -55,6 +58,9 @@ def do_apply_refined(params):
         raise BridgeError("PARAM_INVALID",
                           "合并输出目录不是文件夹，是一个文件：%s" % out_dir)
     matte_files = _expand_pattern(alpha_pattern)
+    if matte_files:
+        _check_sequence_contiguous(matte_files, "抠像 alpha 序列",
+                                   alpha_pattern)
     if not matte_files:
         raise BridgeError("EXPORT_NO_FRAMES",
                           "没找到抠像出的 alpha 序列：%s" % alpha_pattern)
@@ -126,6 +132,13 @@ def do_apply_refined(params):
     # fg 被清掉、alpha 又换成新的，两边对不上）。
     fg_pattern = params.get("fg_pattern", "")
     fg_files = _expand_pattern(fg_pattern) if fg_pattern else []
+    if fg_pattern and not fg_files:
+        # 以前 fg 一帧都找不到也照样返回 fg_pattern 指向空目录，
+        # 导出才炸，还以为精修合并成功了。
+        raise BridgeError(
+            "EXPORT_NO_FRAMES",
+            "没找到前景序列：%s\n检查 fg_pattern 是不是抠像出的"
+            "前景序列。" % fg_pattern)
     fg_by_no = {_frame_no(p): p for p in fg_files}
     despilled_by_no = {}
     if fg_pattern:
@@ -136,11 +149,23 @@ def do_apply_refined(params):
             if m:
                 despilled_by_no[int(m.group(1))] = p
         for _no, _p in despilled_by_no.items():
-            if _no in fg_by_no and _image_size(_p) is None:
+            if _no not in fg_by_no:
+                continue
+            _size_d = _image_size(_p)
+            if _size_d is None:
                 raise BridgeError(
                     "PARAM_INVALID",
                     "第 %d 帧的去溢色图读不出来，文件可能坏了：%s\n"
                     "重新精修这一帧再点“应用到导出”." % (_no, _p))
+            _size_f = _image_size(fg_by_no[_no])
+            if _size_f and _size_d != _size_f:
+                raise BridgeError(
+                    "PARAM_INVALID",
+                    "第 %d 帧的去溢色图是 %dx%d，前景是 %dx%d，"
+                    "尺寸对不上，不能合并。重新精修这一帧再点"
+                    "“应用到导出”."
+                    % (_no, _size_d[0], _size_d[1],
+                       _size_f[0], _size_f[1]))
     # 校验全过了才清上次合并的旧帧（第三轮：以前先清后验，精修帧
     # 坏/尺寸不对时上次合并结果已被删光，工程还指着那个 pattern，
     # 导出只会报没帧）。换个更短的片子再合并，旧多余帧也要清，
@@ -148,8 +173,12 @@ def do_apply_refined(params):
     for _old in _expand_pattern(os.path.join(merged_dir, "alpha_%04d.png")):
         try:
             os.remove(_old)
-        except OSError:
-            pass
+        except OSError as e:
+            raise BridgeError(
+                "PARAM_INVALID",
+                "清不掉上次合并的旧帧：%s\n%s\n文件可能被别的程序"
+                "占住了，关掉再点“应用到导出”；不清掉旧尾巴会混进"
+                "这次合并。" % (_old, e))
     merged = []
     used_refined = 0
     for src in matte_files:
@@ -175,15 +204,17 @@ def do_apply_refined(params):
     # refined/ 里有 <alpha 文件名>_despilled.png 的帧，就把去溢色
     # 后的前景也合并一份，导出页改用合并后的 fg_pattern。
     if fg_pattern:
+        # 上次合并的旧 fg 先清（这次没去溢色图也要清，不然旧 fg
+        # 还留在 merged_dir 里，拿旧 pattern 导出会用上旧前景）。
+        for _old in _expand_pattern(
+                os.path.join(merged_dir, "fg_%04d.png")):
+            try:
+                os.remove(_old)
+            except OSError as e:
+                raise BridgeError(
+                    "PARAM_INVALID",
+                    "清不掉上次合并的旧前景帧：%s\n%s" % (_old, e))
         if despilled_by_no:
-            # 去溢色图只在 refined/ 里按 alpha 帧号找：先清掉上次
-            # 合并的旧 fg，再按帧号拼。
-            for _old in _expand_pattern(
-                    os.path.join(merged_dir, "fg_%04d.png")):
-                try:
-                    os.remove(_old)
-                except OSError:
-                    pass
             for _no, _p in despilled_by_no.items():
                 if _no in fg_by_no and _image_size(_p) is None:
                     raise BridgeError(

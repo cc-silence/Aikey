@@ -63,6 +63,7 @@ public:
     // 工具画进这里；页里按帧存盘（trimap_overlay_%04d.png）。
     QImage trimapOverlay;
     bool painting = false;       // 画笔正在拖
+    QPoint lastPaintPoint;       // 上一笔位置（快速拖动插值用）
     bool panning = false;        // 手形正在拖
     QPoint panStart;             // 手形拖动的起点（画布坐标）
     bool lassoDrawing = false;   // 套索正在拖
@@ -96,7 +97,8 @@ protected:
         if (a.isNull() && b.isNull()) {
             painter.setPen(Theme::dark ? QColor(180, 180, 180)
                                        : Theme::secondaryTextColor());
-            painter.drawText(rect(), Qt::AlignCenter,
+            painter.drawText(rect().adjusted(24, 0, -24, 0),
+                             Qt::AlignCenter | Qt::TextWordWrap,
                              emptyText);
             return;
         }
@@ -107,20 +109,27 @@ protected:
                               width() - width() / 2 - gap / 2, height());
             if (!a.isNull()) {
                 const QRect area = displayRectIn(left, a);
+                // 固定缩放+平移时图会溢出左半格，裁住不盖右格。
+                painter.save();
+                painter.setClipRect(left);
                 painter.drawPixmap(area, a.scaled(area.size(), Qt::KeepAspectRatio,
                                                  Qt::SmoothTransformation));
                 drawPoints(painter, area);
                 drawTrimapOverlay(painter, area);
                 drawStrokePreview(painter, area);
+                painter.restore();
                 if (showLabels) {
                     drawPill(painter, area, tr("1·A·原片"), true);
                 }
             }
             if (!b.isNull()) {
                 const QRect area = displayRectIn(right, b);
+                painter.save();
+                painter.setClipRect(right);
                 drawChecker(painter, area);
                 painter.drawPixmap(area, b.scaled(area.size(), Qt::KeepAspectRatio,
                                                  Qt::SmoothTransformation));
+                painter.restore();
                 if (showLabels) {
                     drawPill(painter, area, tr("2·B·%1").arg(bLabelText()), false);
                 }
@@ -161,6 +170,15 @@ protected:
             return;
         }
         if (a.isNull()) {
+            // 只有 B 没 A（上游没图、本节点有结果）：整幅看 B，
+            // 不能一片空白装没结果。
+            const QRect area = displayRect(b);
+            drawChecker(painter, area);
+            painter.drawPixmap(area, b.scaled(area.size(), Qt::KeepAspectRatio,
+                                             Qt::SmoothTransformation));
+            if (showLabels) {
+                drawPill(painter, area, tr("B：%1").arg(bLabelText()), false);
+            }
             return;
         }
         const QRect area = displayRect(a);
@@ -222,7 +240,7 @@ protected:
     }
 
     void mousePressEvent(QMouseEvent *event) override {
-        if (source.isNull() || imageSize.isEmpty()) {
+        if (source.isNull() && result.isNull()) {
             return;
         }
         const int splitX = qRound(width() * wipe);
@@ -258,6 +276,22 @@ protected:
         if (area.isEmpty()) {
             return;
         }
+        // 点在画面外的黑边上不落点/不画：以前坐标钳到图边缘，
+        // 在黑边点一下就在边缘多一个点。手形/放大镜不走这里。
+        const bool imageTool = toolMode != CompareViewer::ToolHand
+            && toolMode != CompareViewer::ToolZoom;
+        if (imageTool && !area.contains(event->pos())) {
+            return;
+        }
+        // 单窗口正显示 B 结果时，打点/套索/框选不落（点要打在
+        // 原片上；画笔下面已有同样的守卫）。取色笔取的是原片
+        // 颜色，保留。
+        if (mode == CompareViewer::Single && !result.isNull()
+            && (toolMode == CompareViewer::ToolSelect
+                || toolMode == CompareViewer::ToolLasso
+                || toolMode == CompareViewer::ToolMarquee)) {
+            return;
+        }
         const QPoint img = toImageCoords(event->pos(), area);
         switch (toolMode) {
         case CompareViewer::ToolHand:
@@ -283,6 +317,7 @@ protected:
             }
             ensureOverlay();
             paintAt(img);
+            lastPaintPoint = img;
             painting = true;
             update();
             return;
@@ -323,11 +358,15 @@ protected:
 
     // 画布坐标 → 原图坐标（打点/画笔/套索/框选共用）。
     QPoint toImageCoords(const QPoint &pos, const QRect &area) const {
+        const QSize size = effectiveImageSize();
+        if (size.isEmpty()) {
+            return QPoint();
+        }
         const QPoint p = pos - area.topLeft();
-        const int x = qBound(0, p.x() * imageSize.width() / qMax(1, area.width()),
-                             imageSize.width() - 1);
-        const int y = qBound(0, p.y() * imageSize.height() / qMax(1, area.height()),
-                             imageSize.height() - 1);
+        const int x = qBound(0, p.x() * size.width() / qMax(1, area.width()),
+                             size.width() - 1);
+        const int y = qBound(0, p.y() * size.height() / qMax(1, area.height()),
+                             size.height() - 1);
         return QPoint(x, y);
     }
     // 取色笔：从原片取该点的颜色。
@@ -336,15 +375,16 @@ protected:
             return QColor();
         }
         const QImage im = source.toImage();
-        const int sx = qBound(0, img.x() * im.width() / qMax(1, imageSize.width()),
+        const int sx = qBound(0, img.x() * im.width() / qMax(1, effectiveImageSize().width()),
                               im.width() - 1);
-        const int sy = qBound(0, img.y() * im.height() / qMax(1, imageSize.height()),
+        const int sy = qBound(0, img.y() * im.height() / qMax(1, effectiveImageSize().height()),
                               im.height() - 1);
         return QColor(im.pixel(sx, sy));
     }
     void ensureOverlay() {
-        if (trimapOverlay.isNull() || trimapOverlay.size() != imageSize) {
-            trimapOverlay = QImage(imageSize, QImage::Format_ARGB32);
+        const QSize size = effectiveImageSize();
+        if (trimapOverlay.isNull() || trimapOverlay.size() != size) {
+            trimapOverlay = QImage(size, QImage::Format_ARGB32);
             trimapOverlay.fill(Qt::transparent);
         }
     }
@@ -400,8 +440,15 @@ protected:
             QWidget::wheelEvent(event);
             return;
         }
+        if (event->angleDelta().y() == 0) {
+            return; // 横向滚轮不缩放
+        }
         const int direction = event->angleDelta().y() > 0 ? 1 : -1;
         const int current = effectiveZoomPercent();
+        if (direction > 0 && current >= 200 && zoomPercent == 0) {
+            event->accept(); // 适应已超过 200%，再放大不能反而缩到 200
+            return;
+        }
         int target = 0;  // 0 = 适应
         if (direction > 0) {
             target = 200;
@@ -475,7 +522,21 @@ protected:
         if (painting) {
             const QRect area = displayedRect();
             if (!area.isEmpty()) {
-                paintAt(toImageCoords(event->pos(), area));
+                // 快速拖动时两次鼠标事件之间隔很远，只在事件点
+                // 画圆会成一串断点；沿线按半径一半插值补齐。
+                const QPoint img = toImageCoords(event->pos(), area);
+                const int distance = qRound(QLineF(lastPaintPoint, img)
+                                                .length());
+                const int step = qMax(1, brushRadius / 2);
+                const int steps = qMax(1, distance / step);
+                for (int i = 1; i <= steps; ++i) {
+                    paintAt(QPoint(
+                        lastPaintPoint.x()
+                            + (img.x() - lastPaintPoint.x()) * i / steps,
+                        lastPaintPoint.y()
+                            + (img.y() - lastPaintPoint.y()) * i / steps));
+                }
+                lastPaintPoint = img;
                 update();
             }
             return;
@@ -498,7 +559,10 @@ protected:
         }
     }
 
-    void mouseReleaseEvent(QMouseEvent *) override {
+    void mouseReleaseEvent(QMouseEvent *event) override {
+        if (event->button() != Qt::LeftButton) {
+            return; // 右键松开不能把左键的笔画/拖动提前结束
+        }
         wipeDragging = false;
         panning = false;
         if (painting) {
@@ -590,9 +654,13 @@ private:
         if (area.isEmpty()) {
             return;
         }
+        const QSize size = effectiveImageSize();
+        if (size.isEmpty()) {
+            return;
+        }
         auto toArea = [&](const QPoint &img) {
-            return QPoint(area.x() + img.x() * area.width() / imageSize.width(),
-                          area.y() + img.y() * area.height() / imageSize.height());
+            return QPoint(area.x() + img.x() * area.width() / size.width(),
+                          area.y() + img.y() * area.height() / size.height());
         };
         // 套索预览线是虚线：虚线画笔配方只在 PixelPaint 里，页面只传路径。
         if (lassoDrawing && lassoStroke.size() >= 2) {
@@ -619,12 +687,22 @@ private:
         if (area.isEmpty()) {
             return;
         }
+        // 只画看得见的那块：200% 缩放时 area 可能几千像素，
+        // 全画棋盘格一帧几万个 fillRect。
+        const QRect visible = area.intersected(rect());
+        if (visible.isEmpty()) {
+            return;
+        }
         painter.save();
-        painter.setClipRect(area);
+        painter.setClipRect(visible);
         const int tile = 24;
         const QColor light(66, 66, 66), dark(42, 42, 42);
-        for (int y = area.top(); y <= area.bottom(); y += tile) {
-            for (int x = area.left(); x <= area.right(); x += tile) {
+        const int startX = area.left()
+            + qMax(0, (visible.left() - area.left()) / tile) * tile;
+        const int startY = area.top()
+            + qMax(0, (visible.top() - area.top()) / tile) * tile;
+        for (int y = startY; y <= visible.bottom(); y += tile) {
+            for (int x = startX; x <= visible.right(); x += tile) {
                 const bool even =
                     ((x - area.left()) / tile + (y - area.top()) / tile) % 2 == 0;
                 painter.fillRect(QRect(x, y, tile, tile), even ? light : dark);
@@ -662,16 +740,30 @@ private:
         painter.restore();
     }
     QRect displayedRect() const {
-        return displayRect(source);
+        // 工具坐标按 A 实际显示的矩形算：双窗口 A 只占左半格，
+        // 按整幅算点会偏一倍；只有 B 时按 B 的矩形算。
+        if (mode == CompareViewer::Dual && !source.isNull()) {
+            const int gap = 4;
+            return displayRectIn(
+                QRect(0, 0, width() / 2 - gap / 2, height()), source);
+        }
+        return displayRect(!source.isNull() ? source : result);
+    }
+    QSize effectiveImageSize() const {
+        if (!imageSize.isEmpty()) {
+            return imageSize;
+        }
+        return !source.isNull() ? source.size() : result.size();
     }
     void drawPoints(QPainter &painter, const QRect &area) {
-        if (imageSize.isEmpty() || area.isEmpty()) {
+        const QSize size = effectiveImageSize();
+        if (size.isEmpty() || area.isEmpty()) {
             return;
         }
         auto draw = [&](const QList<QPoint> &points, const QColor &color) {
             for (const QPoint &pt : points) {
-                const int x = area.x() + pt.x() * area.width() / imageSize.width();
-                const int y = area.y() + pt.y() * area.height() / imageSize.height();
+                const int x = area.x() + pt.x() * area.width() / size.width();
+                const int y = area.y() + pt.y() * area.height() / size.height();
                 PixelPaint::circleSurface(painter, QRectF(x - 5, y - 5, 10, 10),
                                           color, color);
             }
@@ -769,12 +861,12 @@ CompareViewer::CompareViewer(QWidget *parent) : QWidget(parent) {
     });
     // 第 3 轮：放大镜按钮拿掉了（和 1:1 / 适应重复）；缩放组只留
     // − / 百分比 / 适应 / 1:1 / 设置（齿轮）。
-    auto *fitButton = zoomButton(tr("适应"), tr("适应：整张图放进窗口。"));
-    connect(fitButton, &ActionButton::clicked, this, [this] { setZoomPercent(0); });
-    auto *oneToOne = zoomButton(tr("1:1"), tr("1:1：按原图 100% 显示。"));
-    connect(oneToOne, &ActionButton::clicked, this, [this] { setZoomPercent(100); });
+    m_fitButton = zoomButton(tr("适应"), tr("适应：整张图放进窗口。"));
+    connect(m_fitButton, &ActionButton::clicked, this, [this] { setZoomPercent(0); });
+    m_oneToOneButton = zoomButton(tr("1:1"), tr("1:1：按原图 100% 显示。"));
+    connect(m_oneToOneButton, &ActionButton::clicked, this, [this] { setZoomPercent(100); });
     QAction *labelsAction = nullptr;
-    auto *labelsButton = zoomButton(tr("⚙"), tr("设置：显示 / 隐藏 A/B 角标。"),
+    m_labelsButton = zoomButton(tr("⚙"), tr("设置：显示 / 隐藏 A/B 角标。"),
                                     &labelsAction);
     labelsAction->setCheckable(true);
     labelsAction->setChecked(true);
@@ -809,7 +901,15 @@ CompareViewer::CompareViewer(QWidget *parent) : QWidget(parent) {
     connect(m_toolBar, &MatteBoxToolBar::toolActivated, this,
             [this](const QString &id) { emit toolActivated(id); });
     connect(m_toolBar, &MatteBoxToolBar::currentToolChanged, this,
-            [this](const QString &id) { emit currentToolChanged(id); });
+            [this](const QString &id) {
+                // 没有选中工具时（切到只有动作按钮的节点/当前
+                // 工具被禁用）画布工具复位点选，不然工具栏上
+                // 没亮画笔、画面上却还能画 trimap。
+                if (id.isEmpty()) {
+                    setToolMode(ToolSelect);
+                }
+                emit currentToolChanged(id);
+            });
     layout->addLayout(bodyRow, 1);
     updateZoomLabel();
 }
@@ -817,6 +917,9 @@ CompareViewer::CompareViewer(QWidget *parent) : QWidget(parent) {
 void CompareViewer::setTools(const QList<MatteBoxToolItem> &tools) {
     if (m_toolBar) {
         m_toolBar->setTools(tools);
+        if (m_toolBar->currentTool().isEmpty()) {
+            setToolMode(ToolSelect);
+        }
         positionToolBar();
     }
 }
@@ -911,10 +1014,20 @@ QImage CompareViewer::trimapOverlay() const {
 }
 
 void CompareViewer::setZoomPercent(int percent) {
+    // 只认档位值：传进任意大百分比会让显示矩形尺寸溢出。
+    int clamped = 0;
+    for (const int level : {25, 50, 100, 200}) {
+        if (percent >= level) {
+            clamped = level;
+        }
+    }
+    if (percent > 0 && clamped == 0) {
+        clamped = 25;
+    }
     if (m_canvas) {
         m_canvas->panOffset = QPoint();  // 换缩放档位时平移清零
     }
-    m_canvas->zoomPercent = percent;
+    m_canvas->zoomPercent = clamped;
     m_canvas->update();
     updateZoomLabel();
 }
@@ -945,8 +1058,23 @@ void CompareViewer::updateZoomLabel() {
                                             : QStringLiteral("%1%").arg(percent));
 }
 
+void CompareViewer::adjustTopBar() {
+    // 顶栏总宽不够时逐级藏次要按钮，模式/预览切换和缩放百分比
+    // 保留；不藏的话分段条被挤压重叠（小窗口实测）。
+    const int w = width();
+    if (m_exportLogButton)
+        m_exportLogButton->setVisible(m_exportLogWanted && w >= 1080);
+    if (m_labelsButton)
+        m_labelsButton->setVisible(w >= 1020);
+    if (m_oneToOneButton)
+        m_oneToOneButton->setVisible(w >= 960);
+    if (m_fitButton)
+        m_fitButton->setVisible(w >= 900);
+}
+
 void CompareViewer::resizeEvent(QResizeEvent *event) {
     QWidget::resizeEvent(event);
+    adjustTopBar();
     updateZoomLabel();
     positionToolBar();
 }
@@ -957,9 +1085,14 @@ void CompareViewer::showEvent(QShowEvent *event) {
 }
 
 void CompareViewer::setSourceImage(const QPixmap &pix) {
+    // 逐帧播放/切帧每帧都调这里：同尺寸换帧不能清平移，
+    // 不然固定缩放下拖好的位置一播放就跳回中心。换了尺寸
+    // （换素材/换节点）才清。
+    if (pix.size() != m_sourceOrig.size()) {
+        m_canvas->panOffset = QPoint();
+    }
     m_sourceOrig = pix;
     m_canvas->source = applyChannel(pix);
-    m_canvas->panOffset = QPoint();  // 换素材时平移清零
     if (!pix.isNull() && m_canvas->imageSize.isEmpty()) {
         m_canvas->imageSize = pix.size();
     }
@@ -1029,9 +1162,8 @@ void CompareViewer::setPreviewSwitchVisible(bool visible) {
 }
 
 void CompareViewer::setExportLogVisible(bool visible) {
-    if (m_exportLogButton) {
-        m_exportLogButton->setVisible(visible);
-    }
+    m_exportLogWanted = visible;
+    adjustTopBar();
 }
 
 // 通道显示（Fusion R/G/B/A/C）：只重算显示用的图，原图不动；

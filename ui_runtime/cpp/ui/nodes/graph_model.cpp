@@ -57,9 +57,17 @@ const Connection *GraphModel::connection(const QString &connectionId) const
 QString GraphModel::nextId(const QString &prefix)
 {
     QString id;
+    bool taken = false;
     do {
         id = prefix + QString::number(++m_idCounter);
-    } while (node(id) || connection(id));
+        // 框 id 也要查：工程里已有 f100、计数器还没走到时，
+        // 只查节点/连线会造出重复框 id，删框/改名会动错框。
+        taken = node(id) || connection(id);
+        if (!taken)
+            for (const FrameBox &frame : m_frames)
+                if (frame.id == id)
+                    taken = true;
+    } while (taken);
     return id;
 }
 
@@ -70,6 +78,31 @@ void GraphModel::pushUndoSnapshot()
     m_undoStack.append(toJson());
     if (m_undoStack.size() > kMaxUndoSteps)
         m_undoStack.removeFirst();
+    m_redoStack.clear();
+}
+
+void GraphModel::beginUndoGroup()
+{
+    if (m_suppressUndo == 0)
+        pushUndoSnapshot();
+    ++m_suppressUndo;
+}
+
+void GraphModel::endUndoGroup()
+{
+    if (m_suppressUndo <= 0)
+        return;
+    --m_suppressUndo;
+    // 组内图没变（改接失败已恢复原线、放置失败等）：撤掉这步
+    // 空快照，免得用户按一次撤销什么都没发生。
+    if (m_suppressUndo == 0 && !m_undoStack.isEmpty()
+        && m_undoStack.last() == toJson())
+        m_undoStack.removeLast();
+}
+
+void GraphModel::clearUndoHistory()
+{
+    m_undoStack.clear();
     m_redoStack.clear();
 }
 
@@ -87,6 +120,8 @@ bool GraphModel::redo()
     if (m_redoStack.isEmpty())
         return false;
     m_undoStack.append(toJson());
+    if (m_undoStack.size() > kMaxUndoSteps)
+        m_undoStack.removeFirst();
     applySnapshot(m_redoStack.takeLast());
     return true;
 }
@@ -94,7 +129,11 @@ bool GraphModel::redo()
 void GraphModel::applySnapshot(const QJsonObject &graph)
 {
     QString error;
+    // 抑制计数 >0 时 fromJson 不清撤销历史（撤销/重做/插入回滚
+    // 都靠历史还在）；真正打开工程走 fromJson 才清。
+    ++m_suppressUndo;
     fromJson(graph, &error); // 快照是自己产的，不会失败
+    --m_suppressUndo;
 }
 
 QString GraphModel::addNode(const QString &typeId, const QPointF &position,
@@ -110,11 +149,22 @@ QString GraphModel::addNode(const QString &typeId, const QPointF &position,
     NodeInstance instance;
     instance.id = nextId(QStringLiteral("n"));
     instance.typeId = typeId;
+    // 名字在图内唯一：删掉导入1后同类计数会算出已有的导入2，
+    // 两个同名节点在参数栏/报错里分不清。从计数+1 起往上找空号。
     int sameType = 0;
     for (const NodeInstance &existing : m_nodes)
         if (existing.typeId == typeId)
             ++sameType;
-    instance.name = def->name + QString::number(sameType + 1);
+    int suffix = sameType + 1;
+    auto nameTaken = [this](const QString &candidate) {
+        for (const NodeInstance &existing : m_nodes)
+            if (existing.name == candidate)
+                return true;
+        return false;
+    };
+    while (nameTaken(def->name + QString::number(suffix)))
+        ++suffix;
+    instance.name = def->name + QString::number(suffix);
     instance.position = position;
     instance.params = defaultParams(*def);
     m_nodes.append(instance);
@@ -127,7 +177,7 @@ bool GraphModel::removeNodes(const QStringList &nodeIds, bool bridge,
 {
     QStringList existing;
     for (const QString &id : nodeIds)
-        if (node(id))
+        if (node(id) && !existing.contains(id))
             existing.append(id);
     if (existing.isEmpty())
         return false;
@@ -205,30 +255,46 @@ bool GraphModel::removeNodes(const QStringList &nodeIds, bool bridge,
 QStringList GraphModel::duplicateNodes(const QStringList &nodeIds,
                                        const QPointF &offset)
 {
+    QStringList sources;
+    for (const QString &id : nodeIds)
+        if (node(id) && !sources.contains(id))
+            sources.append(id);
+    if (sources.isEmpty())
+        return {};
+    pushUndoSnapshot();
     QHash<QString, QString> idMap;
     QStringList newIds;
-    for (const QString &id : nodeIds)
-        if (node(id))
-            idMap.insert(id, QString());
-    if (idMap.isEmpty())
-        return newIds;
-    pushUndoSnapshot();
-    for (const QString &id : nodeIds) {
+    for (const QString &id : sources) {
         const NodeInstance *source = node(id);
-        if (!source)
-            continue;
         NodeInstance copy = *source;
         copy.id = nextId(QStringLiteral("n"));
-        copy.name = source->name + QStringLiteral(" 副本");
+        // 副本名唯一：连复制两次不能都叫「抠像1 副本」。
+        QString name = source->name + QStringLiteral(" 副本");
+        int suffix = 2;
+        auto nameTaken = [this](const QString &candidate) {
+            for (const NodeInstance &existing : m_nodes)
+                if (existing.name == candidate)
+                    return true;
+            return false;
+        };
+        while (nameTaken(name))
+            name = source->name + QStringLiteral(" 副本")
+                + QString::number(suffix++);
+        copy.name = name;
         copy.position = source->position + offset;
         copy.state = NodeState::Dirty; // 副本没跑过，结果不跟着复制
         copy.outputs = QJsonObject();
         copy.progress = 0;
+        copy.lastError.clear();
+        copy.dirtyWhileRunning = false;
         idMap.insert(id, copy.id);
         newIds.append(copy.id);
         m_nodes.append(copy);
     }
-    for (const Connection &conn : m_connections) {
+    // 先拍一份连线列表再遍历：边遍历 m_connections 边 append
+    // 副本线会让 QVector 扩容、迭代器失效（未定义行为）。
+    const QVector<Connection> originalConnections = m_connections;
+    for (const Connection &conn : originalConnections) {
         if (!idMap.contains(conn.fromNode) || !idMap.contains(conn.toNode))
             continue;
         Connection copy = conn;
@@ -248,6 +314,8 @@ bool GraphModel::renameNode(const QString &nodeId, const QString &name)
     NodeInstance *instance = node(nodeId);
     if (!instance || name.trimmed().isEmpty())
         return false;
+    if (instance->name == name.trimmed())
+        return true; // 没改不记撤销步
     pushUndoSnapshot();
     instance->name = name.trimmed();
     emit nodeChanged(nodeId);
@@ -282,6 +350,8 @@ bool GraphModel::setParam(const QString &nodeId, const QString &key,
 void GraphModel::setPassThrough(const QString &nodeId, bool passThrough)
 {
     if (NodeInstance *instance = node(nodeId)) {
+        if (instance->passThrough == passThrough)
+            return;
         pushUndoSnapshot();
         instance->passThrough = passThrough;
         markDirtyFrom(nodeId);
@@ -450,10 +520,62 @@ bool GraphModel::insertNodeOnConnection(const QString &connectionId,
         return false;
     }
     const Connection original = *conn;
-    const QString inPort = instance->type()->inputs.first().id;
-    const QString outPort = instance->type()->outputs.first().id;
+    if (nodeId == original.fromNode || nodeId == original.toNode) {
+        if (error)
+            *error = QStringLiteral("「%1」就是这条线的端点，"
+                                    "不能再插进自己这条线。")
+                         .arg(instance->name);
+        return false;
+    }
+    // 选口按语义打分（见 node_types.h）：蒙版线插抠像进蒙版口，
+    // 不进第一个素材口；效果蒙版口只有没别的选择时才用。
+    const NodeInstance *fromNode = node(original.fromNode);
+    const NodeInstance *toNode = node(original.toNode);
+    const PortDef *fromPort = fromNode && fromNode->type()
+        ? fromNode->type()->outputPort(original.fromPort)
+        : nullptr;
+    const PortDef *toPort = toNode && toNode->type()
+        ? toNode->type()->inputPort(original.toPort)
+        : nullptr;
+    if (!fromPort || !toPort) {
+        if (error)
+            *error = QStringLiteral("这条线的端口对不上注册表，没法插入。");
+        return false;
+    }
+    const QString inPort =
+        bestInputPortId(fromPort->type, *instance->type());
+    const QString outPort =
+        bestOutputPortId(*instance->type(), toPort->type);
+    if (inPort.isEmpty() || outPort.isEmpty()) {
+        if (error)
+            *error = QStringLiteral(
+                         "「%1」没有能接这条线的口（上游是%2，下游要%3），"
+                         "插不进去。")
+                         .arg(instance->name, portTypeName(fromPort->type),
+                              portTypeName(toPort->type));
+        return false;
+    }
+    // 选中的输入口已被别的线占着时不硬插：单线口新线会静默
+    // 顶掉旧线，用户只看到线没了。先说清，让他自己断旧线。
+    for (const Connection &existing : m_connections) {
+        if (existing.toNode == nodeId && existing.toPort == inPort) {
+            const NodeInstance *occupier = node(existing.fromNode);
+            if (error)
+                *error = QStringLiteral(
+                             "「%1」的「%2」口已经接了「%3」，插入会顶掉"
+                             "那条线。先断开它再插入。")
+                             .arg(instance->name,
+                                  instance->type()->inputPort(inPort)->name,
+                                  occupier ? occupier->name
+                                           : existing.fromNode);
+            return false;
+        }
+    }
+    // 回滚快照自己拍：复合操作组内调用时 pushUndoSnapshot 被
+    // 抑制，拿撤销栈顶当快照会拿错（甚至栈空崩）。
+    const QJsonObject snapshot = toJson();
+    const bool ownUndoStep = m_suppressUndo == 0;
     pushUndoSnapshot();
-    const QJsonObject snapshot = m_undoStack.last();
     ++m_suppressUndo;
     disconnectInternal(connectionId);
     QString connectError;
@@ -466,7 +588,8 @@ bool GraphModel::insertNodeOnConnection(const QString &connectionId,
     if (!okIn || !okOut) {
         // 插入失败整步回滚，不留半截线。
         applySnapshot(snapshot);
-        m_undoStack.removeLast();
+        if (ownUndoStep && !m_undoStack.isEmpty())
+            m_undoStack.removeLast();
         if (error)
             *error = QStringLiteral("插入失败：%1").arg(connectError);
         return false;
@@ -523,7 +646,8 @@ QString GraphModel::addFrame(const QStringList &nodeIds, const QString &name,
 {
     QStringList members;
     for (const QString &id : nodeIds)
-        if (node(id) && frameOfNode(id).isEmpty())
+        if (node(id) && frameOfNode(id).isEmpty()
+            && !members.contains(id))
             members.append(id); // 已入框的不转移（照 WiKey）
     if (members.isEmpty()) {
         if (error)
@@ -558,6 +682,8 @@ bool GraphModel::renameFrame(const QString &frameId, const QString &name)
 {
     for (FrameBox &frame : m_frames) {
         if (frame.id == frameId && !name.trimmed().isEmpty()) {
+            if (frame.name == name.trimmed())
+                return true;
             pushUndoSnapshot();
             frame.name = name.trimmed();
             emit graphChanged();
@@ -572,6 +698,9 @@ bool GraphModel::setFrameStyle(const QString &frameId, const QColor &color,
 {
     for (FrameBox &frame : m_frames) {
         if (frame.id == frameId) {
+            if (frame.color == color && frame.brightness == brightness
+                && frame.fontSize == fontSize)
+                return true;
             pushUndoSnapshot();
             frame.color = color;
             frame.brightness = brightness;
@@ -591,11 +720,15 @@ bool GraphModel::setFrameMembers(const QString &frameId,
             continue;
         QStringList members;
         for (const QString &id : nodeIds)
-            if (node(id))
+            if (node(id) && !members.contains(id))
                 members.append(id);
+        if (members == m_frames.at(i).nodeIds)
+            return true; // 没变不记撤销步
+        // 成员变化也要记撤销步：以前只有空框删除记步，拖节点
+        // 入框/甩出框后按撤销会退到更早的操作，框成员却没还原。
+        pushUndoSnapshot();
         if (members.isEmpty()) {
             // 空框自动删（照 WiKey）。
-            pushUndoSnapshot();
             m_frames.removeAt(i);
         } else {
             m_frames[i].nodeIds = members;
@@ -869,22 +1002,41 @@ bool GraphModel::fromJson(const QJsonObject &graph, QString *error)
         connections.append(conn);
     }
     QVector<FrameBox> frames;
+    QHash<QString, bool> seenFrameIds;
+    QHash<QString, bool> framedNodes;
     for (const QJsonValue &value : graph.value(QStringLiteral("frames"))
                                       .toArray()) {
         const QJsonObject obj = value.toObject();
         FrameBox frame;
         frame.id = obj.value(QStringLiteral("id")).toString();
+        if (frame.id.isEmpty() || seenFrameIds.contains(frame.id))
+            return fail(QStringLiteral(
+                            "工程里有框 id 为空或重复：%1。工程没打开，"
+                            "当前图不受影响。")
+                            .arg(frame.id));
+        seenFrameIds.insert(frame.id, true);
         frame.name = obj.value(QStringLiteral("name")).toString(
             QStringLiteral("框"));
         frame.color = QColor(obj.value(QStringLiteral("color"))
                                  .toString(QStringLiteral("#3a6ea5")));
-        frame.brightness = obj.value(QStringLiteral("brightness"))
-                               .toDouble(1.0);
-        frame.fontSize = obj.value(QStringLiteral("font_size")).toInt(14);
+        if (!frame.color.isValid())
+            frame.color = QColor(0x3a, 0x6e, 0xa5);
+        // 极值钳回样式卡的范围：手改工程写 brightness=1e9 /
+        // font_size=100000 会让标题绘制和命中矩形失控。
+        frame.brightness = qBound(
+            0.2, obj.value(QStringLiteral("brightness")).toDouble(1.0),
+            2.5);
+        frame.fontSize = qBound(
+            10, obj.value(QStringLiteral("font_size")).toInt(14), 36);
         for (const QJsonValue &member
              : obj.value(QStringLiteral("node_ids")).toArray()) {
-            if (seen.contains(member.toString()))
-                frame.nodeIds.append(member.toString());
+            const QString memberId = member.toString();
+            // 成员去重、一个节点只进一个框（先到的框算数），
+            // 和 addFrame 的规矩一致。
+            if (seen.contains(memberId) && !framedNodes.contains(memberId)) {
+                framedNodes.insert(memberId, true);
+                frame.nodeIds.append(memberId);
+            }
         }
         if (!frame.nodeIds.isEmpty())
             frames.append(frame);
@@ -900,20 +1052,31 @@ bool GraphModel::fromJson(const QJsonObject &graph, QString *error)
                                .toBool(false);
     parsed.snapToGrid = settings.value(QStringLiteral("snap_to_grid"))
                             .toBool(false);
-    parsed.gridStep = settings.value(QStringLiteral("grid_step")).toInt(24);
-    parsed.zoom = settings.value(QStringLiteral("zoom")).toDouble(1.0);
+    // 网格步长/缩放钳回画布能承受的范围：grid_step=1 时网格
+    // 绘制要画上万条线，zoom=0 会让坐标换算除零。
+    parsed.gridStep =
+        qBound(8, settings.value(QStringLiteral("grid_step")).toInt(24), 128);
+    parsed.zoom =
+        qBound(0.1, settings.value(QStringLiteral("zoom")).toDouble(1.0), 4.0);
     parsed.pan = pointFromJson(settings.value(QStringLiteral("pan")));
     m_nodes = nodes;
     m_connections = connections;
     m_frames = frames;
     m_settings = parsed;
+    // 真正打开工程（不是撤销快照/粘贴组内）时清撤销历史：
+    // 不然打开新工程后按撤销会退回上一个工程的图。
+    if (m_suppressUndo == 0)
+        clearUndoHistory();
     emit graphChanged();
     return true;
 }
 
 void GraphModel::clear()
 {
-    pushUndoSnapshot();
+    // clear 只用于建默认图/新工程：清历史不记步，免得撤销退回
+    // 上一个工程。默认图搭建的每一步仍会记步，主窗口建完后
+    // 调 clearUndoHistory 收尾。
+    clearUndoHistory();
     m_nodes.clear();
     m_connections.clear();
     m_frames.clear();

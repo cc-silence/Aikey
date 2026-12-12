@@ -11,6 +11,7 @@ import os
 import exporters
 from common import (
     BridgeError, _as_bool, _check_str, _expand_pattern,
+    _frame_number_of,
 )
 from process_tools import _pid_alive  # noqa: F401  (_pid_alive 供测试/兼容保留)
 from task_control import _set_partial, _task_paused, current_stop_event
@@ -150,6 +151,9 @@ def do_export(params):
             "写不出来；只想导一边请换 PNG 序列。"
             % ("EXR" if fmt == "exr_sequence" else "ProRes 4444",
                "EXR" if fmt == "exr_sequence" else "ProRes 4444"))
+    # preview_mp4 开关先验：以前正式导出全写完才验这个开关，
+    # 写错时回 PARAM_INVALID，用户以为导出失败了，其实文件已在。
+    preview_mp4 = _as_bool(params, "preview_mp4", False, "MP4 预览开关")
     try:
         os.makedirs(out_dir, exist_ok=True)
     except OSError as e:
@@ -185,7 +189,8 @@ def do_export(params):
         return _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
                                 bit_depth, compression, export_fg,
                                 export_alpha, stop_event,
-                                in_frame=in_frame, out_frame=out_frame)
+                                in_frame=in_frame, out_frame=out_frame,
+                                preview_mp4=preview_mp4)
     except exporters.ExportStopped as e:
         # 半截序列留在原地，但回 TASK_STOPPED，别当完成。
         raise BridgeError(
@@ -214,7 +219,8 @@ def do_export(params):
 
 def _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
                      bit_depth, compression, export_fg, export_alpha,
-                     stop_event, in_frame=0, out_frame=-1):
+                     stop_event, in_frame=0, out_frame=-1,
+                     preview_mp4=False):
     fg_pattern = params.get("fg_pattern", "")
     alpha_pattern = params.get("alpha_pattern", "")
     # 范围切片：文件列表按段内帧号切 [in_frame, out_frame]（-1 = 到段尾）；
@@ -292,7 +298,6 @@ def _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
     # 格式本身就是 MP4 预览时不再重复出一份。
     if fmt == "mp4_preview":
         return result
-    preview_mp4 = _as_bool(params, "preview_mp4", False, "MP4 预览开关")
     if preview_mp4:
         # B-M4/C-S5：MP4 预览只是“看效果”，它失败不能把已经导好的
         # PNG/EXR/ProRes 也算失败——以前预览一炸整个导出回包都是错，
@@ -314,22 +319,28 @@ def _do_export_inner(params, fmt, out_dir, prefix, fps, dwa,
     return result
 
 
-def _frame_numbers(files):
+def _frame_numbers(files, pattern=None):
     """C-S3：只数个数不够——缺帧/错位（比如少了第 5 帧、两路帧号
-    错开一位）个数可能还对得上，导出来是坏片。返回排序后的帧号列表。"""
-    import re
+    错开一位）个数可能还对得上，导出来是坏片。返回排序后的帧号列表。
+    按 pattern 的 %04d 捕获组取帧号：以前只认小写 .png/.exr，
+    frame_0000.PNG / .jpg 序列缺帧查不出来，静默重编号错位。"""
     nums = []
     for p in files:
-        m = re.search(r"(\d+)\.(png|exr)$", os.path.basename(p))
-        if m:
-            nums.append(int(m.group(1)))
+        n = _frame_number_of(p, pattern)
+        if n is not None:
+            nums.append(n)
     return sorted(nums)
 
 
 def _check_continuous(files, pattern, name):
-    nums = _frame_numbers(files)
+    nums = _frame_numbers(files, pattern)
     if not nums:
         return
+    if len(set(nums)) != len(nums):
+        raise BridgeError(
+            "EXPORT_FRAME_MISMATCH",
+            "%s序列有重复帧号，没法确定帧序，先检查抠像输出。"
+            % name)
     if nums != list(range(nums[0], nums[0] + len(nums))):
         # 第三轮：只收集前 10 个缺帧号，别把整个缺口展开成列表——
         # 帧号差极大时（比如混进 frame_99999999.png）以前会造一个
@@ -373,7 +384,8 @@ def _check_sequences(fg_files, al_files, fg_pattern, alpha_pattern):
     # （前景 0-99、alpha 1-100）个数也一样，导出来全程错位。
     _check_continuous(fg_files, fg_pattern, "前景")
     _check_continuous(al_files, alpha_pattern, "alpha")
-    if _frame_numbers(fg_files) != _frame_numbers(al_files):
+    if (_frame_numbers(fg_files, fg_pattern)
+            != _frame_numbers(al_files, alpha_pattern)):
         raise BridgeError(
             "EXPORT_FRAME_MISMATCH",
             "前景和 alpha 帧号对不上：前景是 %s…%s，alpha 是 %s…%s，"

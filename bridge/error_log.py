@@ -19,6 +19,12 @@ _log_lock = threading.Lock()
 _WINDOW_FILE_SAFE = set('/\\:*?"<>|')
 
 
+def _sanitize_window_name(name):
+    return "".join(
+        c if c not in _WINDOW_FILE_SAFE and ord(c) >= 32 and ord(c) != 127
+        else "_" for c in name)
+
+
 def _safe_window(window):
     """D-3：window 必须是字符串才按它分文件——C++ 发来的 window
     万一不是字符串（比如数字/列表），.strip() 会直接打崩桥。
@@ -36,8 +42,7 @@ def _log_error(window, method, code, message):
     撑满（R20：日志目录满了）。截断是写临时文件再换名，换名是原子的；
     但 C++ 界面也往同一个文件里追加，换名那一瞬间它可能追加到旧文件
     上丢一行——丢的是日志行，不是业务数据，可以接受。"""
-    name = _safe_window(window)
-    name = "".join(c if c not in _WINDOW_FILE_SAFE else "_" for c in name)
+    name = _sanitize_window_name(_safe_window(window))
     path = os.path.join(LOG_DIR, name + ".log")
     try:
         with _log_lock:
@@ -66,8 +71,7 @@ def _log_error(window, method, code, message):
 
 
 def _log_path(window):
-    name = _safe_window(window)
-    name = "".join(c if c not in _WINDOW_FILE_SAFE else "_" for c in name)
+    name = _sanitize_window_name(_safe_window(window))
     return os.path.join(LOG_DIR, name + ".log")
 
 

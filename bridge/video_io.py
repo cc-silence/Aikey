@@ -83,8 +83,12 @@ def _swap_staged_frames(staging, frame_dir):
     for old in _expand_pattern(os.path.join(frame_dir, "frame_%04d.png")):
         try:
             os.remove(old)
-        except OSError:
-            pass
+        except OSError as e:
+            raise BridgeError(
+                "IMPORT_FAILED",
+                "清不掉帧文件夹里的旧帧：%s\n%s\n文件可能被别的"
+                "程序占住了，关掉再导入；不清掉新旧帧会混在一起。"
+                % (old, e))
     for staged in _expand_pattern(os.path.join(staging, "frame_%04d.png")):
         shutil.move(staged, os.path.join(frame_dir, os.path.basename(staged)))
     shutil.rmtree(staging, ignore_errors=True)
@@ -262,6 +266,28 @@ def _import_image_sequence(params, seq_files, path):
         end0 = len(files) - 1
         end_clamped = True
     chosen = files[start0:] if end0 < 0 else files[start0:end0 + 1]
+    # 文件名带帧号时查重复/缺号：frame_0000.png 和 frame_0000.jpg
+    # 混在一起是同一帧两份，导进来多一帧全程错位；缺号重编号
+    # 也要提醒，别静默把后面的帧往前挪。
+    import re as _re
+    _nums = []
+    for _f in chosen:
+        _m = _re.search(r"(\d+)\.[^.]+$", os.path.basename(_f))
+        _nums.append(int(_m.group(1)) if _m else None)
+    _seq_warning = ""
+    if all(n is not None for n in _nums) and _nums:
+        if len(set(_nums)) != len(_nums):
+            raise BridgeError(
+                "NOT_A_SEQUENCE",
+                "序列里有重复帧号（同一帧有两份文件，比如 PNG 和 "
+                "JPG 各一份）：只留一份再导入，不然帧序会错位。")
+        _missing = (_nums[-1] - _nums[0] + 1) - len(_nums) \
+            if _nums == sorted(_nums) else 0
+        if _missing > 0:
+            _seq_warning = ("序列文件名中间缺了 %d 个号，导入时按"
+                            "现有文件顺序重编号了，后面的帧会往前挪，"
+                            "和原片时间对不上。缺帧先补齐再导。"
+                            % _missing)
     _validate_sequence_frames(chosen)
     frame_dir = os.path.join(os.path.dirname(base_dir) or ".", stem + "_frames")
     # 第三轮：序列导入也要锁 + 暂存区（以前只有视频解帧有锁）——
@@ -343,8 +369,12 @@ def _import_image_sequence(params, seq_files, path):
         "codec": "sequence",
         "proxy": proxy,
     }
+    if _seq_warning:
+        info["warning"] = _seq_warning
     if end_clamped:
-        info["warning"] = "结束帧超过总帧数，已按最后一帧处理。"
+        info["warning"] = ((info.get("warning") + " ")
+                           if info.get("warning") else "") \
+            + "结束帧超过总帧数，已按最后一帧处理。"
     if fps and len(chosen) / fps > 10:
         _warn = ("这段序列 %.1f 秒，超过 10 秒：建议先切成 5-10 秒一段跑，"
                  "显存和稳定性都好很多。" % (len(chosen) / fps))
@@ -634,8 +664,9 @@ def _extract_frames_inner(path, info, frame_dir, staging, start_frame=0,
     count = None
     if end_frame >= 0:
         count = end_frame - start_frame + 1
-    elif total:
-        count = total - start_frame
+    # 没给结束帧就不给 ffmpeg 帧数上限：total 可能是按时长×帧率
+    # 估的（MKV 探不到 nb_frames），估少了会把尾巴帧静默截掉，
+    # 解出来少几帧还报成功。整段就让它解到结尾。
     # 优先 ffmpeg（快，还能直接做代理缩放）；帧率是 0（VFR 读不到）时
     # -ss 算不出秒数，就不加 -ss，从头解、靠 -frames:v 截断。
     # R14-2：以前 fps=0 且 start_frame>0 时直接走 cv2 兜底，没装 cv2

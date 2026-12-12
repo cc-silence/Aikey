@@ -75,8 +75,9 @@ protected:
                          QColor(47, 125, 225, Theme::dark ? 60 : 95));
         // 刻度：帧号每隔一段标一个，间距按宽度自适应（约 70 像素一个号）。
         int step = 1;
-        for (const int cand : {1, 5, 10, 25, 50, 100, 250, 500}) {
-            if (m_total / cand * 70 <= w || cand == 500) {
+        for (const int cand : {1, 5, 10, 25, 50, 100, 250, 500, 1000,
+                               2500, 5000, 10000, 25000}) {
+            if (m_total / cand * 70 <= w || cand == 25000) {
                 step = cand;
                 break;
             }
@@ -116,7 +117,7 @@ protected:
                          Theme::divider, 1);
     }
     void mousePressEvent(QMouseEvent *event) override {
-        if (m_total <= 1) {
+        if (m_total <= 1 || event->button() != Qt::LeftButton) {
             return;
         }
         const int w = width();
@@ -128,7 +129,9 @@ protected:
             return qRound(frame * (w - 1.0) / (m_total - 1));
         };
         const int x = event->pos().x();
-        if (qAbs(x - frameToX(m_in)) <= 6) {
+        if (m_in == m_out && qAbs(x - frameToX(m_in)) <= 6) {
+            m_drag = 4;  // 入=出重叠：往哪边拖就动哪边的手柄
+        } else if (qAbs(x - frameToX(m_in)) <= 6) {
             m_drag = 1;  // 拖入点
         } else if (qAbs(x - frameToX(m_out)) <= 6) {
             m_drag = 2;  // 拖出点
@@ -147,7 +150,22 @@ protected:
         const int frame = qBound(
             0, qRound(event->pos().x() * (m_total - 1.0) / qMax(1, w - 1)),
             m_total - 1);
-        if (m_drag == 1) {
+        if (m_drag == 4) {
+            // 单帧范围展开：拖右动出点、拖左动入点，不然入点
+            // 被出点钳住、范围永远扩不开。
+            if (frame > m_out) {
+                m_drag = 2;
+                m_out = frame;
+            } else if (frame < m_in) {
+                m_drag = 1;
+                m_in = frame;
+            } else {
+                return;
+            }
+            if (onRange) {
+                onRange(m_in, m_out);
+            }
+        } else if (m_drag == 1) {
             m_in = qMin(frame, m_out);
             if (onRange) {
                 onRange(m_in, m_out);
@@ -164,14 +182,18 @@ protected:
         }
         update();
     }
-    void mouseReleaseEvent(QMouseEvent *) override { m_drag = 0; }
+    void mouseReleaseEvent(QMouseEvent *event) override {
+        if (event->button() == Qt::LeftButton) {
+            m_drag = 0;
+        }
+    }
 
 private:
     int m_total = 0;
     int m_frame = 0;
     int m_in = 0;
     int m_out = 0;
-    int m_drag = 0;  // 0 没拖，1 拖入点，2 拖出点，3 点播拖动
+    int m_drag = 0;  // 0 没拖，1 入点，2 出点，3 点播，4 入=出待定
 };
 
 TimelineBar::TimelineBar(QWidget *parent) : QWidget(parent) {
@@ -213,7 +235,11 @@ TimelineBar::TimelineBar(QWidget *parent) : QWidget(parent) {
     connect(m_inSpin, QOverload<int>::of(&QSpinBox::valueChanged), this,
             [this](int value) {
                 if (value != m_in) {
+                    const int before = m_frame;
                     setRange(value, m_out);
+                    if (m_frame != before) {
+                        emit frameChanged(m_frame);
+                    }
                     emit rangeChanged(m_in, m_out);
                 }
             });
@@ -232,7 +258,11 @@ TimelineBar::TimelineBar(QWidget *parent) : QWidget(parent) {
     connect(m_outSpin, QOverload<int>::of(&QSpinBox::valueChanged), this,
             [this](int value) {
                 if (value != m_out) {
+                    const int before = m_frame;
                     setRange(m_in, value);
+                    if (m_frame != before) {
+                        emit frameChanged(m_frame);
+                    }
                     emit rangeChanged(m_in, m_out);
                 }
             });
@@ -492,27 +522,52 @@ void TimelineBar::setLoop(bool on) {
 }
 
 void TimelineBar::setRange(int inFrame, int outFrame) {
+    m_hasRange = true;
     if (m_total <= 0) {
-        m_in = 0;
-        m_out = 0;
+        // 还没帧也记住范围（打开工程时先定范围、帧数后到），
+        // setFrames 时再钳到总帧数内，不丢。
+        m_in = qMax(0, inFrame);
+        m_out = qMax(m_in, outFrame);
         updateLabels();
         return;
     }
     m_in = qBound(0, inFrame, m_total - 1);
     m_out = qBound(m_in, outFrame, m_total - 1);
-    // 播放头在范围外就拉回入点，别让画面停在范围外。
+    // 播放头在范围外就拉回入点。frameChanged 由用户操作入口
+    // （标尺拖范围/入出点框）补发，这里不发：打开工程时也调
+    // setRange，那时工作区选中还是旧工程的，发了会把帧号
+    // 写进新工程的节点参数。
     if (m_frame < m_in || m_frame > m_out) {
         m_frame = m_in;
     }
     updateLabels();
 }
 
+void TimelineBar::resetRange() {
+    m_hasRange = false;
+    m_in = 0;
+    m_out = qMax(0, m_total - 1);
+    updateLabels();
+}
+
 void TimelineBar::setFrames(int totalFrames, const QString &frameDir, double fps) {
     Q_UNUSED(frameDir)  // 第 3 轮：缩略图条删了，帧文件夹不再用来取缩略图
     m_total = qMax(0, totalFrames);
-    m_fps = fps > 0 ? fps : 25.0;
-    m_in = 0;
-    m_out = qMax(0, m_total - 1);
+    m_fps = qBound(0.1, fps > 0 ? fps : 25.0, 240.0);
+    // 范围是工程的渲染范围，不随切节点/刷新重置：以前这里
+    // 无条件复位整段，用户定好的入/出点一切节点就没了，
+    // 保存时还静默变回整段。定过范围只钳到新总帧数内；
+    // 没定过才默认整段。总帧变 0 时保留范围数值等帧回来。
+    if (!m_hasRange) {
+        m_in = 0;
+        m_out = qMax(0, m_total - 1);
+    } else if (m_total > 0) {
+        m_in = qBound(0, m_in, m_total - 1);
+        m_out = qBound(m_in, m_out, m_total - 1);
+    }
+    if (m_total <= 1 && m_playing) {
+        setPlaying(false, m_direction);
+    }
     setFrame(qMin(m_frame, qMax(0, m_total - 1)));
     updateLabels();
 }
@@ -523,17 +578,21 @@ void TimelineBar::setFrame(int frame) {
 }
 
 void TimelineBar::setPlaying(bool playing, int direction) {
-    if (m_total <= 1) {
-        return;  // 没帧可播，别假装在播
+    if (playing && m_total <= 1) {
+        return;  // 没帧可播，别假装在播（停播永远允许）
     }
     m_playing = playing;
     m_direction = direction >= 0 ? 1 : -1;
     updatePlayButtons();
     if (m_playing) {
-        if (m_direction > 0 && m_frame >= m_out) {
+        // 播放头在范围外（逐帧步出去的）先拉回范围端再播。
+        if (m_direction > 0 && (m_frame >= m_out || m_frame < m_in)) {
             setFrame(m_in);
-        } else if (m_direction < 0 && m_frame <= m_in) {
+            emit frameChanged(m_frame);
+        } else if (m_direction < 0
+                   && (m_frame <= m_in || m_frame > m_out)) {
             setFrame(m_out);
+            emit frameChanged(m_frame);
         }
         m_timer->start(qMax(16, static_cast<int>(1000.0 / m_fps)));
     } else {
@@ -574,8 +633,11 @@ void TimelineBar::stepFrame(int delta) {
     if (m_total <= 0) {
         return;
     }
+    const int before = m_frame;
     setFrame(m_frame + delta);
-    emit frameChanged(m_frame);
+    if (m_frame != before) {
+        emit frameChanged(m_frame);
+    }
 }
 
 void TimelineBar::jumpFrames(int delta) { stepFrame(delta); }
@@ -587,16 +649,22 @@ void TimelineBar::jumpToRangeStart() {
     if (m_total <= 0) {
         return;
     }
+    const int before = m_frame;
     setFrame(m_in);
-    emit frameChanged(m_frame);
+    if (m_frame != before) {
+        emit frameChanged(m_frame);
+    }
 }
 
 void TimelineBar::jumpToRangeEnd() {
     if (m_total <= 0) {
         return;
     }
+    const int before = m_frame;
     setFrame(m_out);
-    emit frameChanged(m_frame);
+    if (m_frame != before) {
+        emit frameChanged(m_frame);
+    }
 }
 
 void TimelineBar::onLoopToggled(bool on) {
@@ -605,16 +673,27 @@ void TimelineBar::onLoopToggled(bool on) {
 }
 
 void TimelineBar::onRulerSeek(int frame) {
+    const int before = m_frame;
     setFrame(frame);
-    emit frameChanged(m_frame);
+    if (m_frame != before) {
+        emit frameChanged(m_frame);
+    }
 }
 
 void TimelineBar::onRulerRangeChanged(int inFrame, int outFrame) {
+    const int before = m_frame;
     setRange(inFrame, outFrame);
+    if (m_frame != before) {
+        emit frameChanged(m_frame);
+    }
     emit rangeChanged(m_in, m_out);
 }
 
 void TimelineBar::onTick() {
+    if (m_in >= m_out) {
+        setPlaying(false, m_direction);  // 单帧范围没得播
+        return;
+    }
     const int next = m_frame + m_direction;
     if (m_direction > 0 && next > m_out) {
         if (loop()) {

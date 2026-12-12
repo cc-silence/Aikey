@@ -9,6 +9,8 @@
 #include "../pages/mattebox_page_utils.h"
 #include "../pages/mattebox_param_card.h"
 #include "../pages/mattebox_timeline_bar.h"
+#include "../theme/theme.h"
+#include "../../runtime/runtime_paths.h"
 
 #include <QAction>
 #include <QDir>
@@ -16,10 +18,12 @@
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QLabel>
+#include <QMouseEvent>
 #include <QPixmap>
 #include <QResizeEvent>
 #include <QShowEvent>
 #include <QSplitter>
+#include <QSplitterHandle>
 #include <QVBoxLayout>
 
 namespace mattebox::nodes {
@@ -49,17 +53,51 @@ NodeWorkspace::NodeWorkspace(MatteboxBridgeClient *bridge, QWidget *parent)
     m_splitter->setStretchFactor(0, 3);
     m_splitter->setStretchFactor(1, 2);
     m_splitter->setSizes({620, 320});
-    auto *centre = new QVBoxLayout();
+    auto *centreWidget = new QWidget(this);
+    auto *centre = new QVBoxLayout(centreWidget);
     centre->setContentsMargins(8, 8, 0, 8);
     centre->setSpacing(6);
     centre->addWidget(m_splitter, 1);
     centre->addWidget(m_timeline);
     centre->addWidget(m_statusLabel);
+    // 右侧参数面板宽度可拖（CC 2026-12-12，和节点面板高度
+    // 分隔条同款 QSplitter）：拖动查看器随之变宽/变窄，窗口
+    // 缩放只动中间区（stretch 1/0），参数宽保持。上下限在
+    // 参数面板自己身上（240–560dp），这里记住上次宽度。
+    {
+        auto settings = RuntimePaths::settings();
+        m_paramWidth = qBound(
+            Theme::dp(240),
+            settings
+                .value(QStringLiteral("nodeWorkspace/paramPanelWidth"),
+                       Theme::dp(300))
+                .toInt(),
+            Theme::dp(560));
+    }
+    m_paramSplitter = new QSplitter(Qt::Horizontal, this);
+    m_paramSplitter->setChildrenCollapsible(false);
+    m_paramSplitter->addWidget(centreWidget);
+    m_paramSplitter->addWidget(m_paramPanel);
+    m_paramSplitter->setStretchFactor(0, 1);
+    m_paramSplitter->setStretchFactor(1, 0);
+    if (QSplitterHandle *handle = m_paramSplitter->handle(1)) {
+        handle->setToolTip(QStringLiteral(
+            "拖动调整参数面板宽度，双击恢复默认宽度。"));
+        handle->installEventFilter(this);
+    }
+    connect(m_paramSplitter, &QSplitter::splitterMoved, this,
+            [this](int, int) {
+                if (m_paramPanel->isVisible()
+                    && m_paramPanel->width() > 0) {
+                    m_paramWidth = m_paramPanel->width();
+                    saveParamWidth();
+                }
+                positionFloatingBar();
+            });
     auto *layout = new QHBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
-    layout->addLayout(centre, 1);
-    layout->addWidget(m_paramPanel);
+    layout->addWidget(m_paramSplitter, 1);
 
     // 视频面板小悬浮操作栏：节点面板藏起来时，左上角这颗按钮再打开。
     auto *showAction = new QAction(QStringLiteral("节点面板"), this);
@@ -77,6 +115,14 @@ NodeWorkspace::NodeWorkspace(MatteboxBridgeClient *bridge, QWidget *parent)
     // ---- 画布信号 → 执行器/参数面板/查看器 ----
     connect(m_canvas, &NodeCanvas::selectionChanged, this,
             &NodeWorkspace::onSelectionChanged);
+    // 多选时参数栏/查看器跟 active 节点（黄框主选中），不是
+    // 选中列表第一个；active 在同一组选中里换也要刷新。
+    connect(m_canvas, &NodeCanvas::activeNodeChanged, this,
+            [this](const QString &nodeId) {
+                if (!nodeId.isEmpty() && nodeId != m_selectedNodeId)
+                    onSelectionChanged(
+                        m_canvas->selectedNodes());
+            });
     connect(m_canvas, &NodeCanvas::viewNodeRequested, this,
             &NodeWorkspace::viewNode);
     connect(m_canvas, &NodeCanvas::runNodeRequested, m_runner,
@@ -206,6 +252,7 @@ NodeWorkspace::NodeWorkspace(MatteboxBridgeClient *bridge, QWidget *parent)
 void NodeWorkspace::buildDefaultGraph()
 {
     m_model.clear();
+    m_timeline->resetRange(); // 新工程不继承上个工程入/出点
     const QString loader = m_model.addNode(QStringLiteral("loader"),
                                            {20, 140});
     const QString select = m_model.addNode(QStringLiteral("select"),
@@ -246,7 +293,10 @@ bool NodeWorkspace::loadProjectGraph(const QJsonObject &graph,
     if (!m_model.fromJson(graph, error))
         return false;
     m_canvas->setModel(&m_model);
-    const double fps = timeline.value(QStringLiteral("fps")).toDouble(25);
+    m_projectFps = qBound(0.1,
+                          timeline.value(QStringLiteral("fps"))
+                              .toDouble(25),
+                          240.0);
     const int inFrame =
         timeline.value(QStringLiteral("in_frame")).toInt(0);
     const int outFrame =
@@ -255,7 +305,6 @@ bool NodeWorkspace::loadProjectGraph(const QJsonObject &graph,
     m_timeline->setRange(inFrame,
                          outFrame < 0 ? qMax(0, m_timeline->totalFrames() - 1)
                                       : outFrame);
-    Q_UNUSED(fps)
     QString target = viewerNodeId;
     if (target.isEmpty() || !m_model.node(target)) {
         target = m_model.nodes().isEmpty()
@@ -318,6 +367,40 @@ QString NodeWorkspace::exportLogWindowKey() const
 
 // ---- 面板显隐 ----
 
+bool NodeWorkspace::applyParamWidth()
+{
+    if (!m_paramSplitter || !m_paramPanel->isVisible()
+        || m_paramSplitter->width() <= 0)
+        return false;
+    const int param = qBound(m_paramPanel->minimumWidth(), m_paramWidth,
+                             m_paramPanel->maximumWidth());
+    const int centre = qMax(0, m_paramSplitter->width() - param
+                                   - m_paramSplitter->handleWidth());
+    m_paramSplitter->setSizes({centre, param});
+    return true;
+}
+
+void NodeWorkspace::saveParamWidth()
+{
+    auto settings = RuntimePaths::settings();
+    settings.setValue(QStringLiteral("nodeWorkspace/paramPanelWidth"),
+                      m_paramWidth);
+}
+
+bool NodeWorkspace::eventFilter(QObject *watched, QEvent *event)
+{
+    // 参数分隔条双击恢复默认 300dp（拖过头不用慢慢拖回来）。
+    if (m_paramSplitter && watched == m_paramSplitter->handle(1)
+        && event->type() == QEvent::MouseButtonDblClick) {
+        m_paramWidth = Theme::dp(300);
+        applyParamWidth();
+        saveParamWidth();
+        showStatus(QStringLiteral("参数面板宽度已恢复默认。"));
+        return true;
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
 void NodeWorkspace::setFullscreen(bool fullscreen)
 {
     if (m_fullscreen == fullscreen)
@@ -326,11 +409,16 @@ void NodeWorkspace::setFullscreen(bool fullscreen)
     if (fullscreen) {
         m_nodePanelWanted = m_canvas->isVisible();
         m_paramPanelWanted = m_paramPanel->isVisible();
+        if (m_paramPanel->isVisible() && m_paramPanel->width() > 0)
+            m_paramWidth = m_paramPanel->width();
         m_canvas->setVisible(false);
         m_paramPanel->setVisible(false);
     } else {
         m_canvas->setVisible(m_nodePanelWanted);
         m_paramPanel->setVisible(m_paramPanelWanted);
+        // 退出全屏参数面板回来时宽度还是进全屏前那个，分隔条
+        // 随面板一起回来（面板藏着时 QSplitter 不画把手）。
+        applyParamWidth();
     }
     m_viewer->setFullscreenState(fullscreen);
     positionFloatingBar();
@@ -361,8 +449,14 @@ bool NodeWorkspace::nodePanelVisible() const
 void NodeWorkspace::setParamPanelVisible(bool visible)
 {
     m_paramPanelWanted = visible;
-    if (!m_fullscreen)
+    if (!m_fullscreen) {
+        if (!visible && m_paramPanel->isVisible()
+            && m_paramPanel->width() > 0)
+            m_paramWidth = m_paramPanel->width();
         m_paramPanel->setVisible(visible);
+        if (visible)
+            applyParamWidth();
+    }
 }
 
 bool NodeWorkspace::paramPanelVisible() const
@@ -390,12 +484,18 @@ void NodeWorkspace::focusParamPanel()
 void NodeWorkspace::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
+    if (!m_paramWidthApplied && isVisible() && applyParamWidth())
+        m_paramWidthApplied = true;
     positionFloatingBar();
 }
 
 void NodeWorkspace::showEvent(QShowEvent *event)
 {
     QWidget::showEvent(event);
+    // 首次显示才知道总宽：按记住的宽度摆参数分隔条（构造时
+    // 总宽为 0，setSizes 会被比例缩放挤坏）。
+    if (!m_paramWidthApplied && applyParamWidth())
+        m_paramWidthApplied = true;
     // 构造/resize 时画布还没显示，isVisible 是假的，悬浮按钮会
     // 误显示；真正显示后再按画布显隐定一次。
     positionFloatingBar();
@@ -419,7 +519,11 @@ void NodeWorkspace::positionFloatingBar()
 
 void NodeWorkspace::onSelectionChanged(const QStringList &nodeIds)
 {
-    m_selectedNodeId = nodeIds.isEmpty() ? QString() : nodeIds.first();
+    const QString active = m_canvas->activeNodeId();
+    m_selectedNodeId = nodeIds.contains(active)
+                           ? active
+                           : (nodeIds.isEmpty() ? QString()
+                                                : nodeIds.first());
     m_paramPanel->showNode(m_selectedNodeId);
     const NodeInstance *node = m_model.node(m_selectedNodeId);
     setupToolsForNode(node);
@@ -485,7 +589,7 @@ void NodeWorkspace::refreshTimeline()
     const NodeInstance *node = m_model.node(m_viewerNodeId);
     int total = 0;
     QString frameDir;
-    double fps = 25.0;
+    double fps = m_projectFps;
     if (node) {
         total = node->outputs.value(QStringLiteral("frame_count")).toInt();
         const QStringList image = routeFiles(*node, QStringLiteral("image"));
@@ -634,11 +738,12 @@ void NodeWorkspace::refreshViewer()
         m_viewer->setClickable(node->typeId == QStringLiteral("refine")
                                || node->typeId == QStringLiteral("matte"));
     }
-    // 精修/抠像 trimap 画笔覆盖层：按帧读回。
-    if (node->typeId == QStringLiteral("refine")
-        || node->typeId == QStringLiteral("matte")) {
+    // 精修/抠像 trimap 画笔覆盖层：按帧读回（抠像读下游精修
+    // 目录，和存笔位置一致，不然画了切回来不见）。
+    const QString trimapNode = trimapNodeIdFor(*node);
+    if (!trimapNode.isEmpty()) {
         const QString overlay =
-            QDir(m_runner->nodeOutDir(node->id))
+            QDir(m_runner->nodeOutDir(trimapNode))
                 .filePath(QStringLiteral("trimap/%1").arg(
                     PageShared::frameFileName(
                         QStringLiteral("trimap_overlay_%04d.png"),
@@ -647,6 +752,22 @@ void NodeWorkspace::refreshViewer()
     } else {
         m_viewer->setTrimapOverlay(QImage());
     }
+}
+
+QString NodeWorkspace::trimapNodeIdFor(const NodeInstance &node) const
+{
+    if (node.typeId == QStringLiteral("refine"))
+        return node.id;
+    if (node.typeId != QStringLiteral("matte"))
+        return QString();
+    for (const Connection &conn : m_model.connections()) {
+        if (conn.fromNode != node.id)
+            continue;
+        const NodeInstance *to = m_model.node(conn.toNode);
+        if (to && to->typeId == QStringLiteral("refine"))
+            return to->id;
+    }
+    return QString();
 }
 
 } // namespace mattebox::nodes

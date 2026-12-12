@@ -63,7 +63,9 @@ public:
     void setViewerNodeId(const QString &nodeId);
 
     qreal zoom() const { return m_zoom; }
-    void setZoomPercent(int percent, const QPointF &anchorWidget = {});
+    // anchorWidget 不传 = 以画布中心为锚；传 (0,0) 是真锚左上角。
+    void setZoomPercent(int percent,
+                        const QPointF &anchorWidget = QPointF(-1, -1));
     void fitView();
     QPointF widgetToScene(const QPointF &widgetPos) const;
     QPointF sceneToWidget(const QPointF &scenePos) const;
@@ -163,6 +165,14 @@ private:
     bool tryConnect(const PortHit &from, const PortHit &to);
     bool rewireConnection(const QString &connectionId, bool moveFromEnd,
                           const PortHit &target);
+    // 折点该插在第几段：按点击点离哪段（端点/折点连成的折线）
+    // 最近算，不按整线百分比猜（Alt+点击/右键加折点共用）。
+    int waypointInsertIndex(const Connection &conn,
+                            const QPointF &scenePos) const;
+    // 运行锁守卫：公开的改图操作入口统一查，锁着就中文提示并
+    // 返回 true（调用方直接 return）。菜单/快捷键之外的调用方
+    // （主窗口、演示程序）也拦得住，不靠每个入口自觉。
+    bool guardEditingLocked();
     void bridgeAndDisconnectNode(const QString &nodeId);
     void finishNodeDragInsert(const QString &nodeId);
     void updateFrameMembershipOnDrop(const QStringList &nodeIds);
@@ -264,6 +274,12 @@ private:
     TextInput *m_renameEditor = nullptr;
     QString m_renameNodeId;
     QString m_renameFrameId;
+    bool m_renameCancelled = false; // Esc 取消后 editingFinished 不提交
+    // 缩放变小自动适配的防抖状态：记下排队时的缩放/平移，
+    // 250ms 内用户自己动过视角就不抢。
+    qreal m_resizeFitZoom = 1.0;
+    QPointF m_resizeFitPan;
+    bool m_resizeFitPending = false;
 };
 
 } // namespace mattebox::nodes

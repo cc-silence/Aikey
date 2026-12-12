@@ -80,16 +80,19 @@ def do_import_video(params):
                      if k not in ("start_frame", "end_frame")}
     # 原地应用：先写到旁边临时目录再换回来，避免边读边写同一批文件。
     staging = info["frame_dir"] + ".loader-%d" % _os.getpid()
-    applied = apply_loader(loader_params, source, staging,
-                           params.get("node_id", ""))
     import shutil as _shutil
-    for name in _os.listdir(info["frame_dir"]):
-        if name.startswith("frame_") and name.endswith(".png"):
-            _os.remove(_os.path.join(info["frame_dir"], name))
-    for name in _os.listdir(staging):
-        _shutil.move(_os.path.join(staging, name),
-                     _os.path.join(info["frame_dir"], name))
-    _shutil.rmtree(staging, ignore_errors=True)
+    try:
+        applied = apply_loader(loader_params, source, staging,
+                               params.get("node_id", ""))
+        for name in _os.listdir(info["frame_dir"]):
+            if name.startswith("frame_") and name.endswith(".png"):
+                _os.remove(_os.path.join(info["frame_dir"], name))
+        for name in _os.listdir(staging):
+            _shutil.move(_os.path.join(staging, name),
+                         _os.path.join(info["frame_dir"], name))
+    finally:
+        # 失败/被停也要清暂存区，别在素材旁边留 .loader-<pid> 垃圾。
+        _shutil.rmtree(staging, ignore_errors=True)
     info["frame_count"] = applied["frame_count"]
     info["frames"] = applied["frame_count"]
     info["first_frame"] = _os.path.join(info["frame_dir"], "frame_0000.png")
@@ -338,10 +341,14 @@ METHODS = {
 READONLY_METHODS = {"ping", "listModules", "getModelStatus", "getDefaults",
                     "listExrCompressions", "getDownloadStatus", "getErrorLog",
                     "loadProject"}
-# 控制请求（暂停/继续/停止/下载控制）：互相之间要保序（先暂停后继续
-# 不能乱序执行），用一把锁串行；但不挡只读请求——stopTask 等工作
-# 线程收尾最长 10 秒，这期间 getModelStatus 照样回。
-_control_lock = threading.Lock()
+# 控制请求（暂停/继续/停止/保存工程等）：互相之间要保序（先暂停
+# 后继续、连点保存→另存为不能乱序）。以前每请求一线程+一把锁，
+# 锁只互斥不保序，谁先抢到谁先跑（审计实测）。改单队列一个
+# 工作线程，dispatch 在主线程按收到顺序入队；不挡只读请求——
+# stopTask 等工作线程收尾最长 10 秒，这期间 getModelStatus 照样回。
+_control_queue = queue.Queue()
+_control_worker_started = False
+_control_worker_lock = threading.Lock()
 
 # 下载操作（开始/暂停/取消）必须按发出的顺序执行：第三轮实测，
 # downloadModel 以前走只读通道、pause/cancel 走控制锁，快速连点
@@ -351,8 +358,8 @@ _control_lock = threading.Lock()
 # downloadModel 算 sha256 的几秒不会挡住 stopTask。
 DOWNLOAD_METHODS = {"downloadModel", "pauseDownload", "cancelDownload"}
 _download_queue = queue.Queue()
-_download_worker_started = False
-_download_worker_lock = threading.Lock()
+_download_worker_started = [False]
+_control_worker_started_flag = [False]
 
 
 def _run_short(req_id, method, fn, params):
@@ -363,13 +370,23 @@ def _run_short(req_id, method, fn, params):
         _emit(_error_response(req_id, method, params, e))
 
 
-def _download_worker():
+def _queue_worker(work_queue):
     while True:
-        item = _download_queue.get()
+        item = work_queue.get()
         try:
             _run_short(*item)
         finally:
-            _download_queue.task_done()
+            work_queue.task_done()
+
+
+def _enqueue_ordered(work_queue, started_flag, item):
+    # started_flag 是 [bool]，两个队列共用这套启动逻辑。
+    with _control_worker_lock:
+        if not started_flag[0]:
+            started_flag[0] = True
+            threading.Thread(target=_queue_worker, args=(work_queue,),
+                             daemon=True, name="ordered-control").start()
+    work_queue.put(item)
 
 
 def _handle_short(req_id, method, fn, params):
@@ -378,18 +395,14 @@ def _handle_short(req_id, method, fn, params):
     （NDJSON 协议本来就带 id，C++ 侧按 id 收）。
     下载操作例外：进单队列保序（见 DOWNLOAD_METHODS 上面的说明）。"""
     if method in DOWNLOAD_METHODS:
-        global _download_worker_started
-        with _download_worker_lock:
-            if not _download_worker_started:
-                _download_worker_started = True
-                threading.Thread(target=_download_worker, daemon=True,
-                                 name="download-control").start()
-        _download_queue.put((req_id, method, fn, params))
+        _enqueue_ordered(_download_queue, _download_worker_started,
+                         (req_id, method, fn, params))
     elif method in READONLY_METHODS:
         _run_short(req_id, method, fn, params)
     else:
-        with _control_lock:
-            _run_short(req_id, method, fn, params)
+        _enqueue_ordered(_control_queue,
+                         _control_worker_started_flag,
+                         (req_id, method, fn, params))
 
 
 def dispatch_request(req):
@@ -448,13 +461,16 @@ def dispatch_request(req):
         task["thread"] = thread
         thread.start()
         return
-    # 短请求也放线程：downloadModel 校验已装模型要算 sha256（大文件
-    # 几秒）、stopTask 要等收尾（最长 10 秒），在主循环里跑会把
-    # 后面的 getModelStatus/getDownloadStatus 全挡住——模型管理
-    # 在任务中打不开就是这么来的。
-    threading.Thread(target=_handle_short,
-                     args=(req_id, method, fn, params),
-                     daemon=True).start()
+    # 短请求不在主循环里跑：downloadModel 校验已装模型要算
+    # sha256（大文件几秒）、stopTask 要等收尾（最长 10 秒），
+    # 会把后面的只读请求全挡住。保序类（下载/控制）在主线程
+    # 直接入队（入队顺序=收到顺序），只读类起线程立刻跑。
+    if method in READONLY_METHODS:
+        threading.Thread(target=_handle_short,
+                         args=(req_id, method, fn, params),
+                         daemon=True).start()
+    else:
+        _handle_short(req_id, method, fn, params)
 
 
 def main():

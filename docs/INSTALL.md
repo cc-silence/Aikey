@@ -86,7 +86,7 @@ cd MatAnyone2 && pip install -e .
 
 ## 模型（两个版本一样）
 
-模型权重不随代码发布。打开软件 → 左下角设置按钮 → 模型管理，按
+模型权重不随代码发布。打开软件 → 菜单「模型管理 → 打开模型管理」，按
 [MODEL_MANAGER.md](MODEL_MANAGER.md) 下载。只拷 `MatteBox.exe` + `core/`
 去联网电脑也能下（`core/` 是下模型用的小内核文件夹，不是发行包）。
 

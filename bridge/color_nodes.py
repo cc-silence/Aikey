@@ -24,7 +24,7 @@ from common import (
     BridgeError, _as_bool, _check_frame_numbers_match,
     _check_sequence_contiguous, _check_str, _expand_pattern,
     _merged_node_params)
-from node_outputs import build_outputs, require_out_dir
+from node_outputs import build_outputs, prepare_frame_out_dir, require_out_dir
 from task_control import _check_stop, _set_partial, emit_progress
 
 _BUILTIN_LOOKS = ("", "none", "aces_filmic", "aces_fitted")
@@ -52,8 +52,15 @@ def _input_files(params):
     pattern = params.get("input_pattern") or ""
     if not pattern and params.get("input_dir"):
         _check_str(params["input_dir"], "输入目录")
-        pattern = os.path.join(params["input_dir"],
-                               params.get("input_name", "frame_%04d.png"))
+        input_name = params.get("input_name", "frame_%04d.png")
+        _check_str(input_name, "输入帧文件名")
+        if (os.path.isabs(input_name) or "/" in input_name
+                or "\\" in input_name or input_name in (".", "..")):
+            raise BridgeError(
+                "PARAM_INVALID",
+                "输入帧文件名只能是文件名（比如 frame_%04d.png），"
+                "不能带目录：%s" % input_name)
+        pattern = os.path.join(params["input_dir"], input_name)
     _check_str(pattern, "输入序列")
     if not pattern:
         raise BridgeError(
@@ -197,7 +204,10 @@ def _run_sequence(params, label, transform, extra_result=None):
     masks = _effect_mask_files(params, files)
     out_dir = require_out_dir(params)
     node_id = params.get("node_id", "")
+    _check_str(node_id, "节点编号")
     size = _preflight_sizes(files, masks, label)
+    prepare_frame_out_dir(out_dir, list(files) + list(masks or []),
+                          len(files))
     written = []
     _set_partial(out_dir=out_dir, node_id=node_id,
                  written=0, total=len(files))
@@ -281,6 +291,17 @@ def _validate_corrector_params(params):
                         ("range_highlight_start", 0, 0.99)):
         if params.get(key) is not None:
             _as_float(params, key, 0.0, lo, hi, "调色参数 %s" % key)
+    if (params.get("level_black") is not None
+            or params.get("level_white") is not None):
+        from common import _as_float as _af
+        _black = _af(params, "level_black", 0.0, -0.5, 1, "调色参数 level_black")
+        _white = _af(params, "level_white", 1.0, 0, 2, "调色参数 level_white")
+        if _white <= _black:
+            raise BridgeError(
+                "PARAM_INVALID",
+                "色阶白点（level_white=%s）必须大于黑点"
+                "（level_black=%s），不然整幅图会被压成黑/白一片。"
+                % (_white, _black))
     for color in color_math.SUPPRESS_COLORS:
         key = "suppress_%s" % color
         if params.get(key) is not None:
@@ -367,9 +388,15 @@ def do_gamut(params):
             src_curve=p.get("source_curve") or None,
             dst_curve=p.get("output_curve") or None)
 
-    return _run_sequence(params, "色域转换", transform,
-                         {"source_space": src or "custom",
-                          "output_space": dst or "custom"})
+    try:
+        return _run_sequence(params, "色域转换", transform,
+                             {"source_space": src or "custom",
+                              "output_space": dst or "custom"})
+    finally:
+        # 自定义原色只对这一趟有效：以前注册后一直留在 SPACES 里，
+        # 后面的 OCIO/Loader 节点选 source_space=custom（没给原色）
+        # 会悄悄用上一次的原色转换，还以为是自己的参数。
+        color_math.SPACES.pop("custom", None)
 
 
 def _register_custom_space(custom):

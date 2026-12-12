@@ -77,14 +77,20 @@ private:
     QAction *m_paramPanelAction = nullptr;
     QString m_projectPath; // 空 = 还没存过的新工程
     bool m_modified = false;
+    // 修改代次：每次改图+1；保存只清发出时那一代，保存中又改
+    // 的不被回包误清未保存标记（审计实测）。
+    qint64 m_editGeneration = 0;
+    qint64 m_savedGeneration = 0;
     bool m_closeConfirmed = false;
     bool m_closeDialogOpen = false;
+    bool m_confirmDialogOpen = false; // 未保存确认框防叠开
     int m_modelsReqId = -1;
     // 工程存读请求（桥短查询）：id → 收尾动作。
     struct ProjectRequest {
         QString kind; // save / load / autosave
         QString path;
         std::function<void(bool)> done;
+        qint64 generation = 0; // 发出时的修改代次
     };
     QHash<int, ProjectRequest> m_projectRequests;
     QTimer *m_autosaveTimer = nullptr;

@@ -79,6 +79,8 @@ QHBoxLayout *labeledRow(const QString &label, QWidget *control,
     row->setContentsMargins(0, 3, 0, 3);
     auto *text = new QLabel(label);
     text->setToolTip(tooltip);
+    text->setWordWrap(true); // 窄面板长标签换行，不撑宽卡片
+    text->setMinimumWidth(0);
     control->setToolTip(tooltip);
     // 控件横向不撑宽面板：下拉/数值框的最小宽度是按最长条目算的
     // （如“1080p 画质（默认推荐）”），会把 280px 的参数面板撑宽，
@@ -86,7 +88,7 @@ QHBoxLayout *labeledRow(const QString &label, QWidget *control,
     // 窄了只截断自己的文字，不把整张卡撑出去。
     control->setSizePolicy(QSizePolicy::Ignored,
                            control->sizePolicy().verticalPolicy());
-    row->addWidget(text);
+    row->addWidget(text, 1);
     row->addWidget(control, 1);
     return row;
 }

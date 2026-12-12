@@ -8,7 +8,6 @@
 
 #include <QElapsedTimer>
 #include <QJsonArray>
-#include <QSettings>
 #include <algorithm>
 
 namespace mattebox::nodes {
@@ -50,7 +49,63 @@ void resolveOverlapsRight(GraphModel *model, const QStringList &fixedIds)
     }
 }
 
+// 复合操作一步撤销的 RAII 包裹：析构自动 end，提前 return
+// 也不会漏（漏了抑制计数不归零，后面所有操作都不记撤销）。
+struct UndoGroup {
+    explicit UndoGroup(GraphModel *model) : m_model(model)
+    {
+        if (m_model)
+            m_model->beginUndoGroup();
+    }
+    ~UndoGroup()
+    {
+        if (m_model)
+            m_model->endUndoGroup();
+    }
+    GraphModel *m_model;
+};
+
 } // namespace
+
+bool NodeCanvas::guardEditingLocked()
+{
+    if (!m_editingLocked)
+        return false;
+    showStatus(QStringLiteral("任务运行中：先暂停/取消或等它跑完，"
+                              "再改节点图。"));
+    return true;
+}
+
+int NodeCanvas::waypointInsertIndex(const Connection &conn,
+                                    const QPointF &scenePos) const
+{
+    const NodeInstance *from = m_model->node(conn.fromNode);
+    const NodeInstance *to = m_model->node(conn.toNode);
+    if (!from || !to)
+        return int(conn.waypoints.size());
+    QVector<QPointF> points;
+    points.append(geometry::portPos(*from, conn.fromPort, false));
+    points += conn.waypoints;
+    points.append(geometry::portPos(*to, conn.toPort, true));
+    int bestSegment = 0;
+    qreal bestDistance = 1e18;
+    for (int i = 1; i < points.size(); ++i) {
+        const QPointF a = points.at(i - 1);
+        const QPointF ab = points.at(i) - a;
+        const qreal length2 = QPointF::dotProduct(ab, ab);
+        qreal t = length2 > 0
+            ? QPointF::dotProduct(scenePos - a, ab) / length2
+            : 0;
+        t = qBound<qreal>(0, t, 1);
+        const qreal distance =
+            QLineF(scenePos, a + ab * t).length();
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            bestSegment = i - 1;
+        }
+    }
+    return bestSegment;
+}
 
 void NodeCanvas::notifyEdited()
 {
@@ -67,7 +122,7 @@ void NodeCanvas::showStatus(const QString &text, bool error)
 
 void NodeCanvas::beginPlacement(const QString &typeId)
 {
-    if (!findNodeType(typeId))
+    if (guardEditingLocked() || !findNodeType(typeId))
         return;
     m_placementType = typeId;
     m_placementConnectionId.clear();
@@ -93,6 +148,9 @@ QString NodeCanvas::placeNodeAt(const QString &typeId, const QPointF &scenePos)
     const QPointF topLeft = scenePos
         - QPointF(size.width() / 2, geometry::kTitleHeight / 2);
     const bool wasEmpty = m_model->nodes().isEmpty();
+    // 放置+插入/自动补导出+连线是一步撤销，不然撤销一次只
+    // 退掉一条自动连线，节点还留着对不上。
+    UndoGroup group(m_model);
     QString error;
     const QString nodeId = m_model->addNode(typeId, topLeft, &error);
     if (nodeId.isEmpty()) {
@@ -140,39 +198,63 @@ QString NodeCanvas::insertAfterNode(const QString &typeId,
 {
     const NodeInstance *after = m_model ? m_model->node(afterId) : nullptr;
     const NodeTypeDef *type = findNodeType(typeId);
-    if (!after || !type)
+    if (!after || !type || !after->type())
         return {};
     const QRectF afterRect = geometry::nodeRect(*after);
     const QPointF pos(afterRect.right() + 96, after->position.y());
+    // addNode 可能让 m_nodes 扩容，after 指针随即失效：先把
+    // 后面要用的名字/输出口抄出来，不再碰 after。
+    const QString afterName = after->name;
+    const QVector<PortDef> afterOutputs = after->type()->outputs;
+    UndoGroup group(m_model);
     QString error;
     const QString nodeId = m_model->addNode(typeId, pos, &error);
     if (nodeId.isEmpty()) {
         showStatus(error, true);
         return {};
     }
-    // 选中节点加新节点自动插入其后：after 有下游线就插进第一条，
-    // 没有就直接连 after 主输出→新节点主输入。
+    // 选中节点加新节点自动插入其后：after 有下游线就插进第一条
+    // （按输出口顺序找，不只看第一个输出口——抠像只有 Alpha
+    // 接了下游时也要能插），没有就按语义选口直接连
+    // （粗选蒙版→抠像蒙版口，不是素材口）。
     QString outgoingId;
-    if (after->type() && !after->type()->outputs.isEmpty()) {
+    for (const PortDef &port : afterOutputs) {
         for (const Connection &conn : m_model->connections())
-            if (conn.fromNode == afterId
-                && conn.fromPort == after->type()->outputs.first().id) {
+            if (conn.fromNode == afterId && conn.fromPort == port.id) {
                 outgoingId = conn.id;
                 break;
             }
+        if (!outgoingId.isEmpty())
+            break;
     }
     QString connectError;
     bool ok = false;
     if (!outgoingId.isEmpty()) {
         ok = m_model->insertNodeOnConnection(outgoingId, nodeId,
                                              &connectError);
-    } else if (after->type() && !after->type()->outputs.isEmpty()
-               && !type->inputs.isEmpty()) {
-        ok = !m_model->connectNodes(afterId,
-                                    after->type()->outputs.first().id,
-                                    nodeId, type->inputs.first().id,
-                                    &connectError)
-                  .isEmpty();
+    } else {
+        // 在所有输出×输入组合里挑语义分最高的兼容对。
+        QString bestOut, bestIn;
+        int bestScore = -1000;
+        for (const PortDef &out : afterOutputs)
+            for (const PortDef &in : type->inputs) {
+                const int score = autoInputPortScore(out.type, in)
+                    + autoOutputPortScore(out, in.type);
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestOut = out.id;
+                    bestIn = in.id;
+                }
+            }
+        if (bestScore <= -1000) {
+            connectError = QStringLiteral(
+                               "「%1」的输出接不上「%2」的任何输入口。")
+                               .arg(afterName, type->name);
+        } else {
+            ok = !m_model->connectNodes(afterId, bestOut, nodeId, bestIn,
+                                        &connectError)
+                      .isEmpty();
+        }
     }
     if (!ok && !connectError.isEmpty())
         showStatus(QStringLiteral("节点已添加，但没自动接上：%1")
@@ -193,6 +275,7 @@ QString NodeCanvas::insertOnConnectionAt(const QString &typeId,
     if (!type || !m_model)
         return {};
     const QSizeF size = geometry::nodeSize(*type);
+    UndoGroup group(m_model);
     QString error;
     const QString nodeId = m_model->addNode(
         typeId,
@@ -278,6 +361,7 @@ bool NodeCanvas::rewireConnection(const QString &connectionId,
         showStatus(QStringLiteral("这样改接会成环，旧线保留。"), true);
         return false;
     }
+    UndoGroup group(m_model);
     m_model->disconnect(connectionId);
     const QString newId = m_model->connectNodes(newFromNode, newFromPort,
                                                 newToNode, newToPort, &error);
@@ -315,6 +399,7 @@ void NodeCanvas::bridgeAndDisconnectNode(const QString &nodeId)
             toRemove.append(out.id);
     if (toRemove.isEmpty())
         return;
+    UndoGroup group(m_model);
     for (const QString &id : toRemove)
         m_model->disconnect(id);
     QStringList warnings;
@@ -341,6 +426,7 @@ void NodeCanvas::finishNodeDragInsert(const QString &nodeId)
         return;
     const QString connectionId = m_insertCandidateConnection;
     m_insertCandidateConnection.clear();
+    UndoGroup group(m_model);
     QString error;
     if (!m_model->insertNodeOnConnection(connectionId, nodeId, &error)) {
         showStatus(error, true);
@@ -370,6 +456,7 @@ void NodeCanvas::finishNodeDragInsert(const QString &nodeId)
 void NodeCanvas::updateFrameMembershipOnDrop(const QStringList &nodeIds)
 {
     // 拖节点入框：中心落进框里且还没入框的，加入该框（已入框不转移）。
+    UndoGroup group(m_model);
     for (const QString &nodeId : nodeIds) {
         const NodeInstance *node = m_model->node(nodeId);
         if (!node || !m_model->frameOfNode(nodeId).isEmpty())
@@ -379,7 +466,6 @@ void NodeCanvas::updateFrameMembershipOnDrop(const QStringList &nodeIds)
             if (geometry::frameRect(*m_model, frame).contains(center)) {
                 QStringList members = frame.nodeIds;
                 members.append(nodeId);
-                m_model->pushUndoSnapshot();
                 m_model->setFrameMembers(frame.id, members);
                 showStatus(QStringLiteral("已放入框「%1」。").arg(frame.name));
                 notifyEdited();
@@ -396,7 +482,7 @@ QPointF NodeCanvas::alignedDragPosition(const QString &nodeId,
                                         QVector<qreal> *guideY) const
 {
     const NodeInstance *node = m_model->node(nodeId);
-    if (!node)
+    if (!node || !node->type())
         return proposed;
     const GraphSettings &settings = m_model->settings();
     QPointF result = proposed;
@@ -498,7 +584,6 @@ void NodeCanvas::shakeCheck(const QPointF &scenePos)
                 continue;
             QStringList members = frame.nodeIds;
             members.removeAll(nodeId);
-            m_model->pushUndoSnapshot();
             m_model->setFrameMembers(frameId, members); // 空框自动删
             showStatus(QStringLiteral("已甩出框「%1」。").arg(frame.name));
             notifyEdited();
@@ -511,7 +596,7 @@ void NodeCanvas::shakeCheck(const QPointF &scenePos)
 
 void NodeCanvas::deleteSelection()
 {
-    if (!m_model)
+    if (!m_model || guardEditingLocked())
         return;
     if (m_selectedWaypoint.second >= 0
         && !m_selectedWaypoint.first.isEmpty()) {
@@ -519,8 +604,9 @@ void NodeCanvas::deleteSelection()
                                     m_selectedWaypoint.second)) {
             m_selectedWaypoint = {};
             notifyEdited();
+            return;
         }
-        return;
+        m_selectedWaypoint = {}; // 折点已不存在，清掉继续删别的选中
     }
     if (!m_selectedConnectionId.isEmpty()) {
         if (m_model->disconnect(m_selectedConnectionId)) {
@@ -538,6 +624,7 @@ void NodeCanvas::deleteSelection()
         return;
     }
     if (!m_selection.isEmpty()) {
+        UndoGroup group(m_model);
         QStringList warnings;
         if (m_model->removeNodes(m_selection, true, &warnings)) {
             // 删除后消重叠：桥接本身不挪节点，但插入时右移的
@@ -595,6 +682,8 @@ void NodeCanvas::copySelection()
                                         .toString()))
             connections.append(obj); // 只存内部连线，粘贴时恢复
     }
+    if (nodes.isEmpty())
+        return; // 选中的节点已不存在，别把剪贴板刷成空的
     m_clipboard = {{QStringLiteral("nodes"), nodes},
                    {QStringLiteral("connections"), connections}};
     m_clipboardOrigin = origin;
@@ -603,14 +692,15 @@ void NodeCanvas::copySelection()
 
 void NodeCanvas::cutSelection()
 {
+    if (guardEditingLocked() || m_selection.isEmpty())
+        return;
     copySelection();
-    if (!m_selection.isEmpty())
-        deleteSelection();
+    deleteSelection();
 }
 
 void NodeCanvas::pasteAtMouse()
 {
-    if (!m_model || m_clipboard.isEmpty())
+    if (!m_model || m_clipboard.isEmpty() || guardEditingLocked())
         return;
     const QPointF target = m_mouseInside
         ? m_mouseScene
@@ -651,8 +741,14 @@ void NodeCanvas::pasteAtMouse()
         obj.insert(QStringLiteral("y"),
                    obj.value(QStringLiteral("y")).toDouble() + offset.y());
         QString name = obj.value(QStringLiteral("name")).toString();
-        if (existingNames.contains(name))
-            name += QStringLiteral(" 副本");
+        if (existingNames.contains(name)) {
+            const QString base = name + QStringLiteral(" 副本");
+            name = base;
+            int suffix = 2;
+            while (existingNames.contains(name))
+                name = base + QString::number(suffix++);
+        }
+        existingNames.append(name);
         obj.insert(QStringLiteral("name"), name);
         obj.insert(QStringLiteral("state"), QStringLiteral("dirty"));
         obj.insert(QStringLiteral("outputs"), QJsonObject());
@@ -683,7 +779,9 @@ void NodeCanvas::pasteAtMouse()
     }
     graph.insert(QStringLiteral("nodes"), nodes);
     graph.insert(QStringLiteral("connections"), connections);
-    m_model->pushUndoSnapshot();
+    // 组内 fromJson 不清撤销历史（清历史只给打开工程），
+    // 整次粘贴一步撤销；失败时图没变，组自动撤掉空快照。
+    UndoGroup group(m_model);
     QString error;
     if (!m_model->fromJson(graph, &error)) {
         showStatus(QStringLiteral("粘贴失败：%1").arg(error), true);
@@ -695,7 +793,7 @@ void NodeCanvas::pasteAtMouse()
 
 void NodeCanvas::lineUpToGrid()
 {
-    if (!m_model)
+    if (!m_model || guardEditingLocked())
         return;
     const qreal step = m_model->settings().gridStep > 0
         ? m_model->settings().gridStep
@@ -723,16 +821,24 @@ void NodeCanvas::lineUpToGrid()
 
 void NodeCanvas::createFrameFromSelection()
 {
-    if (!m_model)
+    if (!m_model || guardEditingLocked())
         return;
     if (m_selection.isEmpty()) {
         showStatus(QStringLiteral("先选中要框起来的节点，再点画框。"), true);
         return;
     }
+    int suffix = int(m_model->frames().size()) + 1;
+    auto frameNameTaken = [this](const QString &candidate) {
+        for (const FrameBox &frame : m_model->frames())
+            if (frame.name == candidate)
+                return true;
+        return false;
+    };
+    while (frameNameTaken(QStringLiteral("框%1").arg(suffix)))
+        ++suffix;
     QString error;
     const QString frameId = m_model->addFrame(
-        m_selection,
-        QStringLiteral("框%1").arg(m_model->frames().size() + 1), &error);
+        m_selection, QStringLiteral("框%1").arg(suffix), &error);
     if (frameId.isEmpty()) {
         showStatus(error, true);
         return;
@@ -744,11 +850,12 @@ void NodeCanvas::createFrameFromSelection()
 
 void NodeCanvas::togglePassThroughSelection()
 {
-    if (!m_model || m_selection.isEmpty())
+    if (!m_model || m_selection.isEmpty() || guardEditingLocked())
         return;
     // Ctrl+P 禁用/启用（Pass Through）：以 active 节点状态为准统一切换。
     const NodeInstance *active = m_model->node(m_activeNodeId);
     const bool target = !(active && active->passThrough);
+    UndoGroup group(m_model);
     for (const QString &id : m_selection)
         m_model->setPassThrough(id, target);
     showStatus(target ? QStringLiteral("已禁用（Pass Through 直通，不算）。")

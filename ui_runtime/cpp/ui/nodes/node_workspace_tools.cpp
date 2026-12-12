@@ -369,6 +369,9 @@ void NodeWorkspace::onToolActivated(const QString &id)
                        true);
             return;
         }
+        // 这帧结果变了：精修和下游（导出）标脏，别还显已算完。
+        m_model.markDirtyFrom(m_selectedNodeId);
+        emit graphEdited();
         showStatus(QStringLiteral("已撤销这帧的精修。"));
         refreshViewer();
     } else if (id == QStringLiteral("reset")
@@ -478,17 +481,31 @@ void NodeWorkspace::onTrimapChanged()
     if (!node || (node->typeId != QStringLiteral("refine")
                   && node->typeId != QStringLiteral("matte")))
         return;
+    // 抠像节点画的笔存下游精修目录（执行器只读那里）；以前存
+    // 抠像自己目录，精修永远读不到，笔画静默不生效（审计实测）。
+    const QString trimapNode = trimapNodeIdFor(*node);
+    if (trimapNode.isEmpty()) {
+        showStatus(QStringLiteral(
+                       "这个抠像节点还没连精修节点，画笔没地方生效："
+                       "先把 Alpha 连到精修的蒙版口再画。"),
+                   true);
+        return;
+    }
     const QString dir =
-        QDir(m_runner->nodeOutDir(node->id))
+        QDir(m_runner->nodeOutDir(trimapNode))
             .filePath(QStringLiteral("trimap"));
     QDir().mkpath(dir);
     const QString path = QDir(dir).filePath(PageShared::frameFileName(
         QStringLiteral("trimap_overlay_%04d.png"), m_timeline->frame()));
-    if (!PageShared::saveTrimapOverlay(m_viewer->trimapOverlay(), path))
+    if (!PageShared::saveTrimapOverlay(m_viewer->trimapOverlay(), path)) {
         showStatus(QStringLiteral("画笔遮罩存不下来：%1").arg(path), true);
-    else
-        showStatus(QStringLiteral("画笔遮罩已存，精修这帧时叠到 "
-                                  "trimap 上。"));
+        return;
+    }
+    // 笔画变了：精修和下游结果过期，标脏别还显已算完。
+    m_model.markDirtyFrom(trimapNode);
+    emit graphEdited();
+    showStatus(QStringLiteral("画笔遮罩已存，精修这帧时叠到 "
+                              "trimap 上。"));
 }
 
 void NodeWorkspace::onFilesDropped(const QStringList &paths)

@@ -72,6 +72,12 @@ void MatteBoxToolBar::relayout() {
                 spacingDp = 4;
             }
         }
+        // 两列最小按钮还放不下（工具很多/画布极矮）：继续加列，
+        // 保证全部工具可见，不被画布底边裁掉。
+        while (columns < 4
+               && heightFor(columns, buttonDp, spacingDp) > m_maxHeight) {
+            ++columns;
+        }
     }
     const int rows = (count + columns - 1) / columns;
     const int widthDp = columns == 1
@@ -131,6 +137,10 @@ void MatteBoxToolBar::setTools(const QList<MatteBoxToolItem> &tools) {
         action->deleteLater();
     }
     m_actions.clear();
+    // 记住上次选中的工具：切节点重建工具栏时，同一工具还在
+    // 就保持选中（画笔切到另一个精修节点还是画笔），不要
+    // 每次都跳回第一项。
+    const QString previousId = m_currentId;
     m_currentId.clear();
 
     setVisible(!tools.isEmpty());
@@ -138,7 +148,12 @@ void MatteBoxToolBar::setTools(const QList<MatteBoxToolItem> &tools) {
         return;
     }
     // 宽高在 relayout 里按按钮数/可用高度定死（见 relayout 注释）。
+    QStringList seenIds;
     for (const auto &item : tools) {
+        if (seenIds.contains(item.id)) {
+            continue; // 重复 id 只留第一个，选中态不会两个一起亮
+        }
+        seenIds.append(item.id);
         auto *action = new QAction(this);
         action->setCheckable(item.checkable);
         action->setEnabled(item.enabled);
@@ -180,7 +195,7 @@ void MatteBoxToolBar::setTools(const QList<MatteBoxToolItem> &tools) {
             m_group->addAction(action);
         }
         connect(button, &ActionButton::clicked, this, [this, item] {
-            if (item.checkable) {
+            if (item.checkable && m_currentId != item.id) {
                 m_currentId = item.id;
                 syncSelection();
                 emit currentToolChanged(item.id);
@@ -189,11 +204,24 @@ void MatteBoxToolBar::setTools(const QList<MatteBoxToolItem> &tools) {
         });
     }
     relayout();
-    // 默认选中第一项可切换工具（参考图：画笔默认蓝色高亮）。
-    for (const auto &item : tools) {
-        if (item.checkable && item.enabled) {
-            setCurrentTool(item.id);
-            break;
+    // 上次的工具还在且可用就恢复它；不在才默认选中第一项
+    // 可切换工具（参考图：画笔默认蓝色高亮）。
+    bool restored = false;
+    if (!previousId.isEmpty()) {
+        for (const auto &item : tools) {
+            if (item.id == previousId && item.checkable && item.enabled) {
+                setCurrentTool(item.id);
+                restored = true;
+                break;
+            }
+        }
+    }
+    if (!restored) {
+        for (const auto &item : tools) {
+            if (item.checkable && item.enabled) {
+                setCurrentTool(item.id);
+                break;
+            }
         }
     }
 }

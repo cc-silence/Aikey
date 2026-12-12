@@ -30,6 +30,13 @@ KNOWN_NODE_TYPES = {
     "colorCorrector", "ocioColorSpace", "gamut", "colorSpace", "merge",
 }
 NODE_STATES = {"idle", "dirty", "running", "done", "failed", "paused"}
+# 规模上限：坏/恶意工程几十万节点会让界面建图卡死爆内存，
+# 正常工程远到不了这个量级，超限中文拒绝而不是硬开。
+MAX_NODES = 5000
+MAX_CONNECTIONS = 20000
+MAX_FRAMES = 1000
+MAX_OUTPUT_FILES = 200000
+MAX_PROJECT_BYTES = 64 * 1024 * 1024
 # 与 C++ node_types.h 注册表一致（docs/NODE_DESIGN.md 节点表）：
 # 类型 -> (输入口, 输出口)。桥侧兜底查假端口/方向反/重复输入口。
 NODE_PORTS = {
@@ -54,18 +61,25 @@ def _fail(message):
 def _check_finite(value, where):
     """工程里不许有 NaN/无穷大：json.dumps 默认会写出字面 NaN，
     存出来是坏工程（严格 JSON 解析器读不了）。保存前/打开后都查，
-    指明是哪个字段。"""
+    指明是哪个字段。迭代遍历+深度上限：手改工程嵌套几千层时
+    以前递归爆栈 RecursionError 冒泡成内部错误。"""
     import math
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            _fail("工程里有非有限数字（NaN/无穷大）：%s 是 %r。"
-                  "把这个参数改成正常数字再保存。" % (where, value))
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            _check_finite(item, "%s.%s" % (where, key))
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            _check_finite(item, "%s[%d]" % (where, index))
+    stack = [(value, where, 0)]
+    while stack:
+        item, at, depth = stack.pop()
+        if depth > 200:
+            _fail("工程嵌套太深（超过 200 层）：%s。文件可能损坏，"
+                  "正常工程不会嵌这么深。" % at)
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                _fail("工程里有非有限数字（NaN/无穷大）：%s 是 %r。"
+                      "把这个参数改成正常数字再保存。" % (at, item))
+        elif isinstance(item, dict):
+            for key, sub in item.items():
+                stack.append((sub, "%s.%s" % (at, key), depth + 1))
+        elif isinstance(item, list):
+            for index, sub in enumerate(item):
+                stack.append((sub, "%s[%d]" % (at, index), depth + 1))
 
 
 def validate_project(project):
@@ -79,6 +93,9 @@ def validate_project(project):
     version = project.get("version")
     if not isinstance(version, int) or isinstance(version, bool):
         _fail("工程文件缺少版本号（version），文件可能损坏或不是工程文件。")
+    if version < 1:
+        _fail("工程文件版本号不对（version=%d），文件可能损坏。只认 v1。"
+              % version)
     if version > PROJECT_VERSION:
         _fail("工程文件是新版本（v%d）存的，这个 MatteBox 只认到 v%d。"
               "升级 MatteBox 再打开，别用旧版硬开。" % (version, PROJECT_VERSION))
@@ -89,6 +106,10 @@ def validate_project(project):
     nodes = graph.get("nodes")
     if not isinstance(nodes, list):
         _fail("工程文件的 graph.nodes 必须是列表。")
+    if len(nodes) > MAX_NODES:
+        _fail("工程里有 %d 个节点，超过上限 %d 个。正常工程不会"
+              "有这么多节点，文件可能损坏，已拒绝打开。"
+              % (len(nodes), MAX_NODES))
     node_ids = set()
     node_types = {}
     for index, node in enumerate(nodes):
@@ -111,13 +132,33 @@ def validate_project(project):
                 and not isinstance(node["params"], dict):
             _fail("节点「%s」的参数（params）必须是对象。"
                   % (node.get("name") or node_id))
+        if node.get("outputs") is not None \
+                and not isinstance(node["outputs"], dict):
+            _fail("节点「%s」的结果（outputs）必须是对象。"
+                  % (node.get("name") or node_id))
+        outputs = node.get("outputs")
+        if isinstance(outputs, dict):
+            total_files = sum(
+                len(entry.get("files") or [])
+                for entry in outputs.values()
+                if isinstance(entry, dict)
+                and isinstance(entry.get("files"), list))
+            if total_files > MAX_OUTPUT_FILES:
+                _fail("节点「%s」记了 %d 个结果文件，超过上限 %d，"
+                      "工程文件可能损坏，已拒绝打开。"
+                      % (node.get("name") or node_id, total_files,
+                         MAX_OUTPUT_FILES))
         state = node.get("state", "idle")
         if state not in NODE_STATES:
             _fail("节点「%s」的状态不认识：%r。"
                   % (node.get("name") or node_id, state))
-    connections = graph.get("connections") or []
+    connections = graph.get("connections", [])
     if not isinstance(connections, list):
         _fail("工程文件的 graph.connections 必须是列表。")
+    if len(connections) > MAX_CONNECTIONS:
+        _fail("工程里有 %d 条连线，超过上限 %d 条，文件可能"
+              "损坏，已拒绝打开。" % (len(connections),
+                                      MAX_CONNECTIONS))
     for index, conn in enumerate(connections):
         if not isinstance(conn, dict):
             _fail("第 %d 条连线不是对象，工程文件损坏。" % (index + 1))
@@ -128,21 +169,30 @@ def validate_project(project):
         for side in ("from_port", "to_port"):
             if not isinstance(conn.get(side), str) or not conn.get(side):
                 _fail("第 %d 条连线缺 %s，工程文件损坏。" % (index + 1, side))
-        waypoints = conn.get("waypoints") or []
+        waypoints = conn.get("waypoints", [])
         if not isinstance(waypoints, list) or not all(
                 isinstance(w, dict)
                 and isinstance(w.get("x"), (int, float))
+                and not isinstance(w.get("x"), bool)
                 and isinstance(w.get("y"), (int, float))
+                and not isinstance(w.get("y"), bool)
                 for w in waypoints):
             _fail("第 %d 条连线的折点（waypoints）格式不对。" % (index + 1))
     _validate_connections(connections, node_types)
-    frames = graph.get("frames") or []
+    frames = graph.get("frames", [])
     if not isinstance(frames, list):
         _fail("工程文件的 graph.frames（框）必须是列表。")
+    if len(frames) > MAX_FRAMES:
+        _fail("工程里有 %d 个框，超过上限 %d 个，文件可能损坏，"
+              "已拒绝打开。" % (len(frames), MAX_FRAMES))
     for frame in frames:
         if not isinstance(frame, dict):
             _fail("工程文件里有一个框不是对象，文件损坏。")
-        for member in frame.get("node_ids") or []:
+        node_ids_in_frame = frame.get("node_ids", [])
+        if not isinstance(node_ids_in_frame, list):
+            _fail("框「%s」的 node_ids 必须是列表。"
+                  % (frame.get("name") or frame.get("id")))
+        for member in node_ids_in_frame:
             if member not in node_ids:
                 _fail("框「%s」里有不存在的节点：%r。"
                       % (frame.get("name") or frame.get("id"), member))
@@ -225,7 +275,14 @@ def _result_warnings(project):
     for node in project["graph"]["nodes"]:
         if node.get("state") != "done":
             continue
-        outputs = node.get("outputs") or {}
+        outputs = node.get("outputs")
+        if not isinstance(outputs, dict) or not outputs:
+            # done 却没记任何结果：以前直接放行，界面拿空槽当有结果。
+            node["state"] = "dirty"
+            warnings.append(
+                "节点「%s」标的是已完成，但工程里没记它的结果文件，"
+                "已标为需要重跑。" % (node.get("name") or node["id"]))
+            continue
         missing = []
         for route, entry in outputs.items():
             if not isinstance(entry, dict):
@@ -240,8 +297,7 @@ def _result_warnings(project):
             # 只查首帧不够：尾帧被删/帧数对不上时结果已经不完整，
             # 还标 done 会让下游拿半截序列跑。首尾+帧数都查。
             if (not files
-                    or not os.path.isfile(files[0])
-                    or not os.path.isfile(files[-1])
+                    or not all(os.path.isfile(f) for f in files)
                     or (isinstance(frame_count, int)
                         and not isinstance(frame_count, bool)
                         and frame_count != len(files))):
@@ -249,7 +305,7 @@ def _result_warnings(project):
         if missing:
             node["state"] = "dirty"
             warnings.append(
-                "节点「%s」的结果文件不完整（%s：首/尾帧缺失或帧数"
+                "节点「%s」的结果文件不完整（%s：有帧缺失或帧数"
                 "对不上），已标为需要重跑。"
                 % (node.get("name") or node["id"], "、".join(missing)))
     return warnings
@@ -263,15 +319,21 @@ def do_save_project(params):
                           "没给工程文件路径（path），不知道存哪。")
     project = validate_project(params.get("project"))
     directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
+    try:
+        os.makedirs(directory, exist_ok=True)
+    except OSError as e:
+        raise BridgeError("PROJECT_SAVE_FAILED",
+                          "工程没存上：保存目录建不了（%s）：%s。"
+                          "检查路径是不是指向了一个文件、目录"
+                          "能不能写。" % (directory, e))
     try:
         text = json.dumps(project, ensure_ascii=False, indent=2,
                           allow_nan=False)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise BridgeError(
             "PROJECT_INVALID",
-            "工程里有非有限数字（NaN/无穷大），存出来会是坏工程，"
-            "已取消保存。把参数改成正常数字再保存。")
+            "工程里有非有限数字（NaN/无穷大）或嵌套太深，存出来"
+            "会是坏工程，已取消保存。把参数改成正常数字再保存。")
     # 原子写：先写同目录临时文件，fsync 后改名覆盖。写一半断电/
     # 被杀，原工程还在。
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".mattebox-",
@@ -303,15 +365,23 @@ def do_load_project(params):
         raise BridgeError("FILE_NOT_FOUND",
                           "工程文件找不到：%s\n检查路径，或者它被"
                           "移动/改名了。" % path)
+    if os.path.getsize(path) > MAX_PROJECT_BYTES:
+        raise BridgeError(
+            "PROJECT_INVALID",
+            "工程文件有 %.0f MB，超过上限 %d MB。正常工程远没"
+            "这么大，文件可能损坏或选错了文件，已拒绝打开。"
+            % (os.path.getsize(path) / 1048576,
+               MAX_PROJECT_BYTES // 1048576))
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(path, "r", encoding="utf-8-sig") as handle:
             project = json.load(
                 handle,
                 parse_constant=lambda name: (_ for _ in ()).throw(
                     ValueError("工程里有非有限数字 %s" % name)))
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         raise BridgeError("PROJECT_INVALID",
-                          "工程文件不是合法 JSON，读不出来：%s\n%s\n"
+                          "工程文件不是合法 JSON（或嵌套太深），"
+                          "读不出来：%s\n%s\n"
                           "文件可能损坏；同目录下有 .autosave 自动"
                           "保存的话，可以试着打开那个。" % (path, e))
     except OSError as e:

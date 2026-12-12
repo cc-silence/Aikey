@@ -3,11 +3,12 @@
 #include "node_canvas.h"
 
 #include "node_geometry.h"
+#include "../controls/text_input.h"
+#include "../../runtime/runtime_paths.h"
 
 #include <QAction>
 #include <QElapsedTimer>
 #include <QMouseEvent>
-#include <QSettings>
 #include <algorithm>
 
 namespace mattebox::nodes {
@@ -19,9 +20,9 @@ NodeCanvas::NodeCanvas(QWidget *parent) : QWidget(parent)
     m_clock = new QElapsedTimer;
     m_clock->start();
     m_ownedModel = new GraphModel(this);
-    // 视图四开关持久化：先读上次的（QSettings），绑工程模型后以
+    // 视图四开关持久化：先读上次的（RuntimePaths 设置），绑工程模型后以
     // 工程 settings 为准（setModel 覆盖）；改开关时两边都写。
-    QSettings settings;
+    auto settings = RuntimePaths::settings();
     GraphSettings graphSettings = m_ownedModel->settings();
     graphSettings.autoAlign =
         settings.value(QStringLiteral("nodeCanvas/autoAlign"), true).toBool();
@@ -54,6 +55,19 @@ void NodeCanvas::setModel(GraphModel *model)
     m_selectedConnectionId.clear();
     m_selectedFrameId.clear();
     m_selectedWaypoint = {};
+    m_hoverNodeId.clear();
+    m_hoverConnectionId.clear();
+    m_hoverFrameId.clear();
+    m_hoverPort = {};
+    m_drag = DragMode::None;
+    m_insertCandidateConnection.clear();
+    m_dropFrameCandidate.clear();
+    if (m_renameEditor) {
+        m_renameEditor->deleteLater();
+        m_renameEditor = nullptr;
+        m_renameNodeId.clear();
+        m_renameFrameId.clear();
+    }
     cancelPlacement();
     if (m_model) {
         const GraphSettings &settings = m_model->settings();
@@ -74,6 +88,33 @@ void NodeCanvas::setModel(GraphModel *model)
             if (!m_selectedConnectionId.isEmpty()
                 && !m_model->connection(m_selectedConnectionId))
                 m_selectedConnectionId.clear();
+            // 框/折点/查看器/悬停指向已删对象时一并清：不清的话
+            // Delete 会先去删一个不存在的折点、什么都不发生，
+            // 框选中态也残留（撤销删框后最常见）。
+            if (!m_selectedFrameId.isEmpty()) {
+                bool frameExists = false;
+                for (const FrameBox &frame : m_model->frames())
+                    if (frame.id == m_selectedFrameId)
+                        frameExists = true;
+                if (!frameExists)
+                    m_selectedFrameId.clear();
+            }
+            if (!m_selectedWaypoint.first.isEmpty()) {
+                const Connection *conn =
+                    m_model->connection(m_selectedWaypoint.first);
+                if (!conn || m_selectedWaypoint.second < 0
+                    || m_selectedWaypoint.second
+                           >= conn->waypoints.size())
+                    m_selectedWaypoint = {};
+            }
+            if (!m_viewerNodeId.isEmpty()
+                && !m_model->node(m_viewerNodeId))
+                m_viewerNodeId.clear();
+            if (!m_hoverNodeId.isEmpty() && !m_model->node(m_hoverNodeId))
+                m_hoverNodeId.clear();
+            if (!m_hoverConnectionId.isEmpty()
+                && !m_model->connection(m_hoverConnectionId))
+                m_hoverConnectionId.clear();
             update();
         });
         connect(m_model, &GraphModel::nodeChanged, this,
@@ -130,7 +171,7 @@ QPointF NodeCanvas::sceneToWidget(const QPointF &scenePos) const
 void NodeCanvas::setZoomPercent(int percent, const QPointF &anchorWidget)
 {
     const qreal newZoom = qBound<qreal>(0.1, percent / 100.0, 4.0);
-    const QPointF anchor = anchorWidget.isNull()
+    const QPointF anchor = anchorWidget.x() < 0
         ? QPointF(width() / 2.0, height() / 2.0)
         : anchorWidget;
     const QPointF sceneAnchor = widgetToScene(anchor);
@@ -217,6 +258,11 @@ void NodeCanvas::syncChromeGeometry()
 void NodeCanvas::applySettingsToModel()
 {
     if (!m_model)
+        return;
+    // 没变不写：setSettings 会发 graphChanged，滚轮/拖缩放时
+    // 每一步都发会让监听方（撤销按钮同步等）白跑一遍。
+    if (qFuzzyCompare(m_model->settings().zoom, m_zoom)
+        && m_model->settings().pan == m_pan)
         return;
     GraphSettings settings = m_model->settings();
     settings.zoom = m_zoom;

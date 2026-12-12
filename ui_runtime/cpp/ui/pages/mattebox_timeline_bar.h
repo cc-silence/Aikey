@@ -33,6 +33,8 @@ public:
     // 渲染范围（in/out）：默认整段；播放在范围内循环（开了循环时），
     // 跳到开头/结尾跳的是范围两端；抠像/预览用这个范围。
     void setRange(int inFrame, int outFrame);
+    // 范围复位成整段（新建工程用；setFrames 不再自己重置范围）。
+    void resetRange();
     int inFrame() const { return m_in; }
     int outFrame() const { return m_out; }
     int totalFrames() const { return m_total; }
@@ -124,6 +126,7 @@ private:
     int m_total = 0;
     int m_in = 0;
     int m_out = 0;
+    bool m_hasRange = false;  // 用户/工程定过范围后 setFrames 只钳不重置
     double m_fps = 25.0;
     bool m_playing = false;
     int m_direction = 1;  // 1 正放，-1 倒放

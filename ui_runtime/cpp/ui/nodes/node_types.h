@@ -189,6 +189,77 @@ inline QJsonObject defaultParams(const NodeTypeDef &def)
     return params;
 }
 
+// 自动接线选口（插入连线 / 选中节点后添加）：不能无脑用第一个口——
+// 粗选的蒙版输出接抠像时第一个输入是素材口，蒙版喂素材口类型上
+// 虽然兼容（蒙版当图像），语义全错。按类型精确匹配优先、主口
+// 优先、效果蒙版/参考口最后打分，选语义最对的口；没有兼容口
+// 返回空，调用方报错不硬接。
+inline int autoInputPortScore(PortType fromType, const PortDef &port)
+{
+    if (!portsCompatible(fromType, port.type))
+        return -1000;
+    int score = fromType == port.type ? 40 : 10;
+    // 蒙版/Alpha 互喂比喂图像口更对味（粗选蒙版→抠像蒙版口）。
+    if ((fromType == PortType::Mask || fromType == PortType::Alpha)
+        && (port.type == PortType::Mask || port.type == PortType::Alpha))
+        score += 6;
+    if (port.role == QStringLiteral("background"))
+        score += 6;
+    else if (port.role == QStringLiteral("foreground"))
+        score += 4;
+    else if (port.role == QStringLiteral("reference"))
+        score -= 20;
+    else if (port.role == QStringLiteral("effectMask"))
+        score -= 30;
+    if (port.optional)
+        score -= 2;
+    return score;
+}
+
+inline int autoOutputPortScore(const PortDef &port, PortType toType)
+{
+    if (!portsCompatible(port.type, toType))
+        return -1000;
+    int score = port.type == toType ? 40 : 10;
+    if ((toType == PortType::Mask || toType == PortType::Alpha)
+        && (port.type == PortType::Mask || port.type == PortType::Alpha))
+        score += 6;
+    if ((toType == PortType::Image || toType == PortType::Fg)
+        && (port.type == PortType::Image || port.type == PortType::Fg))
+        score += 6;
+    return score;
+}
+
+// 给定上游输出类型，挑目标节点最合适的输入口 id（无兼容口回空）。
+inline QString bestInputPortId(PortType fromType, const NodeTypeDef &target)
+{
+    QString bestId;
+    int bestScore = -1000;
+    for (const PortDef &port : target.inputs) {
+        const int score = autoInputPortScore(fromType, port);
+        if (score > bestScore) {
+            bestScore = score;
+            bestId = port.id;
+        }
+    }
+    return bestScore <= -1000 ? QString() : bestId;
+}
+
+// 给定下游输入类型，挑源节点最合适的输出口 id（无兼容口回空）。
+inline QString bestOutputPortId(const NodeTypeDef &source, PortType toType)
+{
+    QString bestId;
+    int bestScore = -1000;
+    for (const PortDef &port : source.outputs) {
+        const int score = autoOutputPortScore(port, toType);
+        if (score > bestScore) {
+            bestScore = score;
+            bestId = port.id;
+        }
+    }
+    return bestScore <= -1000 ? QString() : bestId;
+}
+
 namespace detail {
 
 inline PortDef inPort(const char *id, const char *name, PortType type,

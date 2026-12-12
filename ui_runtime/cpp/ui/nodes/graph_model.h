@@ -173,6 +173,15 @@ public:
 
     // ---- 撤销重做（整图快照，40 步）----
     void pushUndoSnapshot();
+    // 复合操作（放置+自动补导出/插入/改接/桥接/多选禁用等）包成
+    // 一步撤销：begin 记一步快照，组内增删连不再各自记步；组内
+    // 最后图没变（改接失败恢复原线等）自动撤掉这步，不留空撤销。
+    // 必须成对调用；嵌套时只有最外层记步。
+    void beginUndoGroup();
+    void endUndoGroup();
+    // 清掉撤销/重做历史（新建工程建完默认图、程序刚启动时用，
+    // 免得撤销能一路退回上一个工程/默认图搭建过程）。
+    void clearUndoHistory();
     bool undo();
     bool redo();
     bool canUndo() const { return !m_undoStack.isEmpty(); }

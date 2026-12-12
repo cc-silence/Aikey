@@ -24,6 +24,9 @@ def main():
         print("输入必须是一个 JSON 对象，收到的是：%s" % type(payload).__name__,
               file=sys.stderr)
         sys.exit(1)
+    if payload.get("model_path") is not None and not isinstance(payload.get("model_path"), str):
+        print("model_path 必须是文字路径，收到的是：%r" % (payload.get("model_path"),), file=sys.stderr)
+        sys.exit(1)
     model_path = payload.get("model_path", "")
     if not os.path.isfile(model_path):
         print("RVM 权重不存在：%s\n去模型管理里下载对应模型再试。" % model_path,
