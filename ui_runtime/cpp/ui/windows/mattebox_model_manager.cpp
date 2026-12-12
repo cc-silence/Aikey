@@ -112,6 +112,7 @@ QString familyTitle(const QString &family) {
         {QStringLiteral("matanyone"), QStringLiteral("MatAnyone")},
         {QStringLiteral("videomama"), QStringLiteral("VideoMaMa")},
         {QStringLiteral("rvm"), QStringLiteral("RVM")},
+        {QStringLiteral("corridorkey"), QStringLiteral("CorridorKey")},
         {QStringLiteral("vitmatte"), QStringLiteral("ViTMatte")},
         {QStringLiteral("mematte"), QStringLiteral("MEMatte")},
         {QStringLiteral("birefnet"), QStringLiteral("BiRefNet")},
@@ -672,11 +673,13 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                          QMap<QString, QVBoxLayout *> groupBodies;
                          auto cardFor = [&cards](const QString &module) {
                              // 粗选卡：sam2（含 SAM3、EfficientTAM）；
-                             // 抠像卡：matanyone2 + rvm；精修卡：vitmatte。
+                             // 抠像卡：matanyone2 + rvm + corridorkey；
+                             // 精修卡：vitmatte。
                              if (module == QStringLiteral("sam2")) {
                                  return cards.at(0).content;
                              }
                              if (module == QStringLiteral("matanyone2") ||
+                                 module == QStringLiteral("corridorkey") ||
                                  module == QStringLiteral("rvm")) {
                                  return cards.at(1).content;
                              }
@@ -1031,7 +1034,15 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                                          .arg(familyTitle(family)),
                                      groupWidget);
                                  header->setFont(Theme::font(12, QFont::DemiBold));
-                                 header->setToolTip(familyTip());
+                                 // CorridorKey 绿/蓝同组无分隔线：
+                                 // 不是版本二选一，是按幕布颜色选一个。
+                                 header->setToolTip(
+                                     family == QStringLiteral("corridorkey")
+                                         ? QStringLiteral(
+                                               "绿幕下绿幕模型、蓝幕下蓝幕"
+                                               "模型，按幕布颜色选一个就行，"
+                                               "不用两个都下。")
+                                         : familyTip());
                                  groupLayout->addWidget(header);
                                  groupBody = new QVBoxLayout;
                                  groupBody->setContentsMargins(0, 0, 0, 0);

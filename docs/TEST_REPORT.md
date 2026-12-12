@@ -2432,3 +2432,35 @@ appearance/control/document_decoder/runtime_paths 与本次无关，临时绕过
   质量、真 OCIO config、EXR 真写出（本机无 OpenEXR）、真机
   鼠标手感。演示 125 项复跑全过 failures=0（慢机器全程约
   171 秒，演示总超时 150 秒会误报，已放宽到 300 秒有界兜底）。
+
+## 2026-12-12 CorridorKey 抠像节点接入
+
+- 新增节点 corridorkey（CorridorKey 抠像）：素材 + 粗蒙版提示
+  → 前景 fg + Alpha，桥方法 corridorKeyMatte，模块
+  modules/corridorkey/ + models/corridorkey/，模型管理抠像卡
+  新增 CorridorKey 绿幕/蓝幕两行（同组，绿幕推荐）。权重实测
+  绿/蓝各 398,849,256 字节（约 399MB），HF 官方直链 + hf-mirror
+  镜像，SHA256 已填。输出语义：fg 已去溢色、alpha 已去小岛
+  （与官方原始输出不同，参数真实生效）。时间线入/出点桥侧切
+  序列、输出重新编号。缺模块/缺权重/依赖没装都中文诚实报错。
+- 验证：Python 全量 323 过 3 跳过（基线 313 + 新增 10，含目录
+  两行/参数校验/缺模块缺模型错误码/假 runner/时间线切片/
+  despill 手算/despeckle 小岛/工程存读）；py_compile 过；
+  Qt 6.8.2 编译 MatteBox/图模型/画布/演示/CorridorKey 探针过
+  （存量 contract 门禁在原 HEAD 已失败，本地临时绕过已还原、
+  不进提交）；图模型 8/8、画布 14/14；演示 130 项全过
+  （含 corridorkey 参数面板最窄/默认/最宽无溢出、数字拖拽
+  2 个可拖）；CorridorKey 探针 10 项全过（导入真跑→粗选人工
+  mask→CorridorKey 缺权重中文报错→导出连线、模型管理打开）。
+  截图 docs/screenshots/corridorkey-node-graph.png、
+  corridorkey-model-manager.png、corridorkey-missing-model.png、
+  corridorkey-params-min.png、corridorkey-params-default.png
+  （1920×1080 放大核对：参数面板无裁切重叠、模型管理抠像卡
+  CorridorKey 绿/蓝两行首屏可见、工具栏通用三件）。截图中
+  节点页脚类型名显示为 CorridorKey …（标题条全名正常）。
+  注：本机系统重启后 GL/xcb 库缺失，临时补库后演示/探针在
+  全部检查通过后的退出阶段段错误（原有演示同样复现，属本机
+  环境问题，非本轮代码）；素材为真实照片序列。
+- 未验证：本机无 torch/timm，未下载权重，未做真实权重加载/
+  推理验证；5060 Ti 真推理与显存、真实绿/蓝幕素材质量、
+  Windows 编译与真暂停待 CC 实测（清单见 docs/TESTING.md）。

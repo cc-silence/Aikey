@@ -22,6 +22,14 @@ matanyone2:
   temporal_smooth_strength: 0.55
   deflicker_radius: 1   # 去闪烁半径 0/1/2
 
+corridorkey:
+  model: "corridorkey_green"  # 绿幕选绿、蓝幕选 corridorkey_blue
+  despill_strength: 0.5       # 去溢色强度 0-1
+  auto_despeckle: true        # 自动去小岛
+  despeckle_size: 400         # 去小岛面积（像素）
+  image_size: 2048            # 推理尺寸 512/1024/2048，显存不够降 1024
+  input_is_linear: false      # 输入是线性光才开
+
 vitmatte:
   model: "vitmatte_base"  # 只在有问题的关键帧用，不要全片跑
   threshold: 0.5

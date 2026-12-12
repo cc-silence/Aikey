@@ -1,7 +1,7 @@
 // 第1轮全面检查探针（界面与交互深挖）：真主窗口 + 真桥 + 真实照片素材。
 // 新角度：键盘焦点流/Tab 顺序、连点快速切换、拖拽中途改尺寸/切面板、
 // 右键菜单边缘翻转、tooltip、置灰控件、长中文标签、小窗口、
-// 极端面板宽度+节点面板高度组合。十节点三档宽度溢出、查看器/时间线/
+// 极端面板宽度+节点面板高度组合。十一节点三档宽度溢出、查看器/时间线/
 // 工具栏/菜单/弹窗/数字拖拽一并真点。打印 CHECK PASS/FAIL，失败退出码非 0。
 // 用法：MatteboxRound1Probe --material <序列文件夹> --shots <目录>
 //       --work <工程目录> [--app-dir <仓库根>]
@@ -167,10 +167,11 @@ int main(int argc, char *argv[])
     auto *timeline = window.findChild<PageShared::TimelineBar *>();
     check("viewer-timeline-exist", viewer && timeline);
 
-    // 凑齐十种节点并真跑导入（真实照片进查看器）。
+    // 凑齐十一种节点并真跑导入（真实照片进查看器）。
     const QStringList types = {
         QStringLiteral("loader"), QStringLiteral("select"),
-        QStringLiteral("matte"), QStringLiteral("refine"),
+        QStringLiteral("matte"), QStringLiteral("corridorkey"),
+        QStringLiteral("refine"),
         QStringLiteral("export"), QStringLiteral("colorCorrector"),
         QStringLiteral("ocioColorSpace"), QStringLiteral("gamut"),
         QStringLiteral("colorSpace"), QStringLiteral("merge")};
@@ -233,7 +234,7 @@ int main(int argc, char *argv[])
         return bad;
     };
 
-    // ---- 十节点 × 三档宽度：溢出检查 + 最窄逐个截图 ----
+    // ---- 十一节点 × 三档宽度：溢出检查 + 最窄逐个截图 ----
     const int minW = panel->minimumWidth();
     const int maxW = panel->maximumWidth();
     const int defaultW = Theme::dp(300);

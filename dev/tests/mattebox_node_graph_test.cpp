@@ -14,7 +14,8 @@ private slots:
     {
         const QStringList expected = {
             QStringLiteral("loader"), QStringLiteral("select"),
-            QStringLiteral("matte"), QStringLiteral("refine"),
+            QStringLiteral("matte"), QStringLiteral("corridorkey"),
+            QStringLiteral("refine"),
             QStringLiteral("export"), QStringLiteral("colorCorrector"),
             QStringLiteral("ocioColorSpace"), QStringLiteral("gamut"),
             QStringLiteral("colorSpace"), QStringLiteral("merge")};
@@ -40,6 +41,10 @@ private slots:
         // 画布不写死，全从注册表读。
         QCOMPARE(findNodeType(QStringLiteral("refine"))->inputs.size(), 3);
         QCOMPARE(findNodeType(QStringLiteral("matte"))->inputs.size(), 3);
+        QCOMPARE(findNodeType(QStringLiteral("corridorkey"))->inputs.size(), 3);
+        QCOMPARE(findNodeType(QStringLiteral("corridorkey"))->outputs.size(), 2);
+        QCOMPARE(findNodeType(QStringLiteral("corridorkey"))->bridgeMethod,
+                 QStringLiteral("corridorKeyMatte"));
         QCOMPARE(findNodeType(QStringLiteral("merge"))->inputs.size(), 3);
         QCOMPARE(findNodeType(QStringLiteral("colorCorrector"))
                      ->inputs.size(), 4);

@@ -41,7 +41,8 @@ from task_control import (
 )
 from matte_tasks import (
     _synth_matte_input_video,  # noqa: F401 (老测试直接调它)
-    do_matanyone2_matte, do_sam2_track, do_vitmatte_refine,
+    do_corridorkey_matte, do_matanyone2_matte, do_sam2_track,
+    do_vitmatte_refine,
 )
 from video_io import do_import_video as _do_import_video_raw
 from color_nodes import (
@@ -119,7 +120,7 @@ def do_ping(params):
 
 def do_list_modules(params):
     out = []
-    for module in ("sam2", "matanyone2", "vitmatte", "rvm"):
+    for module in ("sam2", "matanyone2", "corridorkey", "vitmatte", "rvm"):
         out.append({
             "module": module,
             "installed": module_installed(module),
@@ -158,7 +159,9 @@ def do_get_model_status(params):
 
 def do_get_defaults(params):
     return {"defaults": DEFAULTS, "presets": PRESETS,
-            "recommended": {m: recommended_id(m) for m in ("sam2", "matanyone2", "vitmatte")}}
+            "recommended": {m: recommended_id(m)
+                            for m in ("sam2", "matanyone2", "corridorkey",
+                                      "vitmatte")}}
 
 
 def do_list_exr_compressions(params):
@@ -328,6 +331,7 @@ METHODS = {
     "importVideo": do_import_video,
     "sam2Track": do_sam2_track,
     "matanyone2Matte": do_matanyone2_matte,
+    "corridorKeyMatte": do_corridorkey_matte,
     "vitmatteRefine": do_vitmatte_refine,
     "applyRefined": do_apply_refined,
     "export": do_export,

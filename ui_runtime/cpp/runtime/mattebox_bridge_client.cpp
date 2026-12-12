@@ -227,6 +227,7 @@ QString MatteboxBridgeClient::taskDescriptionForMethod(const QString &method) {
     if (method == QStringLiteral("importVideo")) return QStringLiteral("导入解帧");
     if (method == QStringLiteral("sam2Track")) return QStringLiteral("粗选跟踪");
     if (method == QStringLiteral("matanyone2Matte")) return QStringLiteral("抠像");
+    if (method == QStringLiteral("corridorKeyMatte")) return QStringLiteral("CorridorKey 抠像");
     if (method == QStringLiteral("vitmatteRefine")) return QStringLiteral("精修");
     if (method == QStringLiteral("applyRefined")) return QStringLiteral("应用精修到导出");
     if (method == QStringLiteral("export")) return QStringLiteral("导出");
@@ -406,7 +407,8 @@ void MatteboxBridgeClient::onStopTimeout() {
 bool MatteboxBridgeClient::isLongTaskMethod(const QString &method) {
     static const QStringList kLongTasks = {
         QStringLiteral("importVideo"), QStringLiteral("sam2Track"),
-        QStringLiteral("matanyone2Matte"), QStringLiteral("vitmatteRefine"),
+        QStringLiteral("matanyone2Matte"), QStringLiteral("corridorKeyMatte"),
+        QStringLiteral("vitmatteRefine"),
         QStringLiteral("applyRefined"), QStringLiteral("export"),
         // 节点化：导入/色彩/合成节点也是长任务（和桥 LONG_METHODS 一致），
         // 不然界面以为没任务在跑，重复点开始会撞桥的互斥。

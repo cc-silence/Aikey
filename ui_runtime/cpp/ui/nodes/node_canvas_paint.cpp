@@ -389,16 +389,34 @@ void NodeCanvas::paintNode(QPainter &painter, const NodeInstance &node) const
     painter.setPen(node.state == NodeState::Failed ? Theme::dangerColor()
                                                    : Theme::text);
     const QFontMetrics footerMetrics(painter.font());
+    // 类型名按实际宽度占位（CorridorKey 抠像比 80px 宽，写死
+    // 80 会把左边裁掉）；状态文字用剩下的宽度，太长省略号。
+    const int typeWidth = qMin(
+        footerMetrics.horizontalAdvance(type->name),
+        qMax(40, int(rect.width()) - 62));
+    const int stateWidth = qMax(
+        30, int(rect.width()) - 25 - typeWidth - 12);
     painter.drawText(
-        QRectF(rect.left() + 25, footerY, rect.width() - 95,
+        QRectF(rect.left() + 25, footerY, stateWidth,
                geometry::kFooterHeight - 4),
         Qt::AlignVCenter | Qt::AlignLeft,
         footerMetrics.elidedText(stateText(node), Qt::ElideRight,
-                                 int(rect.width()) - 95));
+                                 stateWidth));
     painter.setPen(Theme::secondaryTextColor());
+    // 长类型名（CorridorKey 抠像）缩一号字塞进页脚，不省略号。
+    QFont typeFont = painter.font();
+    QFontMetrics typeMetrics(typeFont);
+    while (typeFont.pixelSize() > 9
+           && typeMetrics.horizontalAdvance(type->name) > typeWidth) {
+        typeFont.setPixelSize(typeFont.pixelSize() - 1);
+        typeMetrics = QFontMetrics(typeFont);
+    }
+    painter.setFont(typeFont);
     painter.drawText(
-        QRectF(rect.right() - 92, footerY, 80, geometry::kFooterHeight - 4),
-        Qt::AlignVCenter | Qt::AlignRight, type->name);
+        QRectF(rect.right() - 12 - typeWidth, footerY, typeWidth,
+               geometry::kFooterHeight - 4),
+        Qt::AlignVCenter | Qt::AlignRight,
+        typeMetrics.elidedText(type->name, Qt::ElideRight, typeWidth));
     if (node.state == NodeState::Running
         || node.state == NodeState::Paused) {
         const QRectF track(rect.left() + 10, rect.bottom() - 7,

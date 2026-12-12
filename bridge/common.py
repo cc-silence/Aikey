@@ -50,6 +50,11 @@ DEFAULTS = {
         "anchor_every_n_frames": 48, "temporal_smooth": True,
         "temporal_smooth_strength": 0.55, "deflicker_radius": 1,
     },
+    "corridorkey": {
+        "model": "corridorkey_green", "despill_strength": 0.5,
+        "auto_despeckle": True, "despeckle_size": 400,
+        "image_size": 2048, "input_is_linear": False,
+    },
     "vitmatte": {
         "model": "vitmatte_base", "threshold": 0.5,
         "core_erode": 10, "outer_dilate": 10,
@@ -274,6 +279,8 @@ def _emit(obj):
 
 _RUNNABLE_FILES = {
     "vitmatte": {"vitmatte_s_dis.pth", "vitmatte_b_dis.pth"},
+    "corridorkey": {"corridorkey_v1.0.safetensors",
+                    "corridorkeyblue_1.0.safetensors"},
 }
 
 
@@ -281,6 +288,9 @@ def model_supported(model):
     """这个模型在 Phase 1 里能不能跑（不只是能不能下）。"""
     if model["module"] == "vitmatte":
         return model["file"].lower() in _RUNNABLE_FILES["vitmatte"]
+    if model["module"] == "corridorkey":
+        # 只认绿/蓝两份官方 safetensors；同模块塞别的权重不假装能跑。
+        return model["file"].lower() in _RUNNABLE_FILES["corridorkey"]
     if model["module"] == "sam2":
         return "efficienttam" not in model["id"] and "sam3" not in model["id"]
     if model["module"] == "rvm":

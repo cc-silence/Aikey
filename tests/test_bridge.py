@@ -64,7 +64,7 @@ class TestBridge(unittest.TestCase):
         self.assertTrue(r["ok"])
         mods = {m["module"]: m for m in r["result"]["modules"]}
         # 四个模块文件夹都在（只有 runner 文件，没有权重和依赖）
-        for mid in ("sam2", "matanyone2", "vitmatte", "rvm"):
+        for mid in ("sam2", "matanyone2", "corridorkey", "vitmatte", "rvm"):
             self.assertIn(mid, mods)
         # installed 指模块代码（runner.py）在不在，不是指权重；
         # runner 文件在，所以是 True。权重状态在 getModelStatus 里看。
@@ -77,7 +77,7 @@ class TestBridge(unittest.TestCase):
     def test_get_model_status(self):
         r = self.b.call("getModelStatus")
         self.assertTrue(r["ok"])
-        self.assertEqual(len(r["result"]["models"]), 17)
+        self.assertEqual(len(r["result"]["models"]), 19)
         by_id = {m["id"]: m for m in r["result"]["models"]}
         # 每个模型都有中文备注
         for m in r["result"]["models"]:

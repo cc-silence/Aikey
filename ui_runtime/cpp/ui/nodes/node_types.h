@@ -508,6 +508,41 @@ inline QVector<ParamDef> matteParams()
     };
 }
 
+inline QVector<ParamDef> corridorKeyParams()
+{
+    // 参数少，一页卡片分组（模型/抠像/清理），不分页签。
+    // 幕色由所选模型决定（绿模型去绿溢色、蓝模型去蓝溢色），
+    // 不再加 screen_color 参数，免得和模型下拉打架。
+    return {
+        pString("model", "模型（model）", "模型", "corridorkey_green",
+                "CorridorKey 模型：绿幕选绿幕模型、蓝幕选蓝幕模型，"
+                "幕色（去哪种溢色）由所选模型决定。没下载的模型"
+                "下拉里会提示去模型管理下载（各约399MB，非商用）。"),
+        pEnum("image_size", "推理尺寸（size）", "抠像", "2048",
+              {opt("512", "512（快，试效果）"),
+               opt("1024", "1024（平衡）"),
+               opt("2048", "2048（画质最好，默认）")},
+              "推理尺寸 image_size：固定正方形推理，画面拉伸到这个尺寸跑，再缩放回"
+              "原尺寸。2048 边缘最细、显存最吃；显存不够降 1024。"),
+        pBool("input_is_linear", "输入是线性光（linear）",
+              "抠像", false,
+              "input_is_linear：素材是线性光（linear）时打开：先在线性空间缩放，"
+              "再转 sRGB 喂模型。普通 sRGB/Rec709 素材关着。"),
+        pDouble("despill_strength", "去溢色强度（despill）",
+                "清理", 0.5, 0.0, 1.0, 0.01,
+                "despill_strength：亮度保持式去溢色强度，0.5 是默认，0 = 不去。"
+                "前景输出写的是已去溢色的 straight 前景。"),
+        pBool("auto_despeckle", "自动去小岛（despeckle）",
+              "清理", true,
+              "auto_despeckle：连通域去小岛，清掉跟踪标记、噪点这类小块。"
+              "Alpha 输出写的是已清理的 Alpha。"),
+        pInt("despeckle_size", "去小岛面积（px）",
+             "清理", 400, 0, 100000,
+             "despeckle_size：面积（像素数）小于这个值的连通块清掉，400 是默认；"
+             "主体被切成小块时调小，标记清不掉时调大。"),
+    };
+}
+
 inline QVector<ParamDef> refineParams()
 {
     return {
@@ -840,6 +875,24 @@ inline const QVector<NodeTypeDef> &nodeTypeRegistry()
          {outPort("fg", "前景", PortType::Fg, "抠出的前景序列。"),
           outPort("alpha", "Alpha", PortType::Alpha, "抠出的 alpha 序列。")},
          matteParams(), matteTabs()},
+        {QStringLiteral("corridorkey"), QStringLiteral("CorridorKey 抠像"),
+         QStringLiteral("抠像"),
+         QStringLiteral("CorridorKey 绿幕/蓝幕神经网络抠像：素材 + "
+                        "粗蒙版提示，出已去溢色前景 + 已清理 Alpha"
+                        "（非商用）。"),
+         QColor(0x0e, 0x7c, 0x61), QStringLiteral("corridorKeyMatte"),
+         {inPort("image", "素材", PortType::Image, "background", false,
+                 "橙口：绿幕/蓝幕原片素材序列（sRGB/Rec709）。"),
+          inPort("mask", "粗蒙版提示", PortType::Mask, "foreground",
+                 false,
+                 "绿口：粗蒙版提示（AlphaHint），粗选跟踪的 mask "
+                 "就行，粗糙/模糊过的也可以。"),
+          effectMaskPort()},
+         {outPort("fg", "前景", PortType::Fg,
+                  "已去溢色的 straight 前景序列。"),
+          outPort("alpha", "Alpha", PortType::Alpha,
+                  "已去小岛清理的 Alpha 序列。")},
+         corridorKeyParams()},
         {QStringLiteral("refine"), QStringLiteral("精修"),
          QStringLiteral("抠像"),
          QStringLiteral("ViTMatte 软 alpha 精修（素材 + 蒙版双输入）。"),

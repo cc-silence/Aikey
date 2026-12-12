@@ -26,7 +26,7 @@ PROJECT_VERSION = 1
 # 与 C++ node_types.h 注册表一致；加新节点类型时两边一起加
 # （设计文档「扩展新节点」清单里写了这一步）。
 KNOWN_NODE_TYPES = {
-    "loader", "select", "matte", "refine", "export",
+    "loader", "select", "matte", "corridorkey", "refine", "export",
     "colorCorrector", "ocioColorSpace", "gamut", "colorSpace", "merge",
 }
 NODE_STATES = {"idle", "dirty", "running", "done", "failed", "paused"}
@@ -43,6 +43,7 @@ NODE_PORTS = {
     "loader": ({"effect_mask"}, {"image", "alpha"}),
     "select": ({"image", "mask", "effect_mask"}, {"mask"}),
     "matte": ({"image", "mask", "effect_mask"}, {"fg", "alpha"}),
+    "corridorkey": ({"image", "mask", "effect_mask"}, {"fg", "alpha"}),
     "refine": ({"image", "mask", "effect_mask"}, {"fg", "alpha"}),
     "export": ({"fg", "alpha"}, {"image"}),
     "colorCorrector": ({"image", "match_reference", "effect_mask",

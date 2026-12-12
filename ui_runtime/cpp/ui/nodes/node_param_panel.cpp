@@ -53,6 +53,8 @@ QString modelModuleFor(const QString &typeId)
         return QStringLiteral("sam2");
     if (typeId == QStringLiteral("matte"))
         return QStringLiteral("matanyone2");
+    if (typeId == QStringLiteral("corridorkey"))
+        return QStringLiteral("corridorkey");
     if (typeId == QStringLiteral("refine"))
         return QStringLiteral("vitmatte");
     return QString();

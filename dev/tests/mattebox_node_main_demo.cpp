@@ -433,11 +433,12 @@ int main(int argc, char *argv[])
             step = 16;
             break;
         }
-        case 16: { // 参数页签截图：十种节点逐个选，逐页签截
+        case 16: { // 参数页签截图：十一种节点逐个选，逐页签截
             step = 17;
             const QStringList types = {
                 QStringLiteral("loader"), QStringLiteral("select"),
-                QStringLiteral("matte"), QStringLiteral("refine"),
+                QStringLiteral("matte"), QStringLiteral("corridorkey"),
+                QStringLiteral("refine"),
                 QStringLiteral("export"),
                 QStringLiteral("colorCorrector"),
                 QStringLiteral("ocioColorSpace"),
@@ -500,7 +501,7 @@ int main(int argc, char *argv[])
             break;
         }
         case 17: { // 宽度检查前重建默认图并真跑导入（截图带真实
-                   // 照片），再加其余五种节点凑齐十种
+                   // 照片），再加其余六种节点凑齐十一种
             step = 18;
             workspace->buildDefaultGraph();
             for (const NodeInstance &node : model->nodes())
@@ -508,6 +509,7 @@ int main(int argc, char *argv[])
                     loaderId = node.id;
             model->setParam(loaderId, QStringLiteral("path"), material);
             const QStringList extraTypes = {
+                QStringLiteral("corridorkey"),
                 QStringLiteral("colorCorrector"),
                 QStringLiteral("ocioColorSpace"),
                 QStringLiteral("gamut"),
@@ -536,7 +538,7 @@ int main(int argc, char *argv[])
             step = 19;
             break;
         case 19: { // 参数面板宽度可拖（CC 2026-12-12）：真拖分隔条、
-                   // 上下限、全屏藏把手、记住宽度、十节点三档截图
+                   // 上下限、全屏藏把手、记住宽度、十一节点三档截图
             step = 20;
             std::printf("window %dx%d pos %d,%d state=%d titlebar "
                         "visible=%d h=%d y=%d workspace y=%d h=%d "
@@ -659,10 +661,11 @@ int main(int argc, char *argv[])
             QApplication::processEvents();
             check("param-show-restore-width",
                   qAbs(panel->width() - Theme::dp(420)) <= 4);
-            // 十种节点 × 最窄/默认/最宽：截图+横向溢出检查。
+            // 十一种节点 × 最窄/默认/最宽：截图+横向溢出检查。
             const QStringList types = {
                 QStringLiteral("loader"), QStringLiteral("select"),
-                QStringLiteral("matte"), QStringLiteral("refine"),
+                QStringLiteral("matte"), QStringLiteral("corridorkey"),
+                QStringLiteral("refine"),
                 QStringLiteral("export"),
                 QStringLiteral("colorCorrector"),
                 QStringLiteral("ocioColorSpace"),
@@ -744,7 +747,7 @@ int main(int argc, char *argv[])
 
         case 20: { // 数字拖拽调整（CC 2026-12-12，Blender 式）：
                    // 按住数字左右拖、Shift 精细、Ctrl 吸附、
-                   // Esc 取消、单击打字、钳制、标脏、十节点抽查
+                   // Esc 取消、单击打字、钳制、标脏、十一节点抽查
             if (runner->isRunning())
                 break;
             step = 90;
@@ -1253,12 +1256,13 @@ int main(int argc, char *argv[])
                     check("panel-wheel-scrolls-not-slider", true);
                 }
             }
-            // 十种节点抽查：有数字参数的节点，参数面板里
+            // 十一种节点抽查：有数字参数的节点，参数面板里
             // 至少一个数字带左右箭头光标（可拖）；纯下拉/
             // 开关节点（OCIO/色域/通道模型）如实记 0。
             const QStringList types = {
                 QStringLiteral("loader"), QStringLiteral("select"),
-                QStringLiteral("matte"), QStringLiteral("refine"),
+                QStringLiteral("matte"), QStringLiteral("corridorkey"),
+                QStringLiteral("refine"),
                 QStringLiteral("export"),
                 QStringLiteral("colorCorrector"),
                 QStringLiteral("ocioColorSpace"),

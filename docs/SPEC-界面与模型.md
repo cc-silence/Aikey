@@ -17,10 +17,10 @@ DaVinci Resolve Magic Mask / 3D Keyer、SAM2 / MatAnyone2 / ViTMatte 官方文�
 
 - C++ 界面 + Python 后台，像 Win_box，QProcess + NDJSON 桥
 - UI 模板：cc-silence/CRoundedFrame-cc，用它已经有的效果，不新设计
-- 节点流程（无左导航）：导入素材 / 粗选跟踪 / 抠像 / 精修 / 导出 + 调色/OCIO/色域/通道模型/合成；模板演示菜单「窗口 → 模板演示」打开，只隐藏不删除
+- 节点流程（无左导航）：导入素材 / 粗选跟踪 / 抠像 / CorridorKey 抠像 / 精修 / 导出 + 调色/OCIO/色域/通道模型/合成；模板演示菜单「窗口 → 模板演示」打开，只隐藏不删除
 - 模块化：MatteBox.exe + core/ + runtime/common/ + modules/<模型>/ + models/<模型>/
 - 缺哪个文件夹，软件照常打开，跑到那个节点中文报错说清缺什么
-- 非商业：MatAnyone 2 是 NTU S-Lab 1.0，只能公益、YouTube 不开广告用
+- 非商业：MatAnyone 2 是 NTU S-Lab 1.0、CorridorKey 是 CORRIDOR KEY LICENCE 1.0（CC BY-NC-SA 4.0+附加），只能公益、YouTube 不开广告用
 
 ## 实现状态（节点版更正，2026-12-12；旧页说法读作节点）
 
@@ -74,6 +74,8 @@ DaVinci Resolve Magic Mask / 3D Keyer、SAM2 / MatAnyone2 / ViTMatte 官方文�
 |  | VideoMaMa | 扩散模型，另需 SVD 基础模型约 20GB，UNet 约 3GB，合计约 23GB，显存要求很高，5060 Ti 未验证，备选 |
 |  | RVM mobilenetv3 | 14MB，超轻，速度最快，画质差一点 |
 |  | RVM resnet50 | 约 100MB，比 mobilenet 画质好，备选 |
+| CorridorKey 抠像 | CorridorKey 绿幕 | 约399MB，绿幕专用，素材+粗蒙版提示出前景+Alpha，非商用 |
+|  | CorridorKey 蓝幕 | 约399MB，蓝幕专用，素材+粗蒙版提示出前景+Alpha，非商用 |
 | ViTMatte 精修 | vitmatte-small-composition-1k | 小版，快，修一般边缘够用 |
 |  | vitmatte-base-composition-1k | 大版，慢一点，头发丝更细，推荐 |
 |  | vitmatte_b_dis | DIS 高清版，文件更大，不常用 |
@@ -164,6 +166,28 @@ SAM2 官方就是：给一帧一个点/框/ mask，就能把分割传遍全片�
 
 官方 CLI 参数就是 warmup / erode / dilate / max-size / save-image，
 ComfyUI 节点还多了 memory frames / long-term memory / anchor frames。
+
+### 2.3.1 CorridorKey 抠像节点（绿幕 / 蓝幕）
+
+参考：CorridorKey 官方仓库 nikopueringer/CorridorKey v1（只接本体，
+不接 GVM / VideoMaMa 粗蒙版生成器）
+- 接法：素材口接导入（绿幕/蓝幕原片，sRGB/Rec709），粗蒙版口接粗选
+  跟踪的 mask 当 AlphaHint（粗糙/模糊过的也可以）；前景/Alpha 口
+  接导出或合成。效果蒙版口连了先中文拦（暂不支持）。
+- 模型下拉：绿幕选 CorridorKey 绿幕、蓝幕选蓝幕（各约399MB，
+  非商用），幕色由所选模型决定，没有单独幕色参数。
+- image_size（推理尺寸）：512 / 1024 / 2048，默认 2048；固定
+  正方形拉伸推理再缩放回原尺寸，显存不够降 1024。
+- input_is_linear（输入是线性光）：默认关；线性素材打开，先在
+  线性空间缩放再转 sRGB 喂模型。
+- despill_strength（去溢色强度）：默认 0.5，范围 0-1，亮度保持式。
+- auto_despeckle（自动去小岛）：默认开；despeckle_size（去小岛
+  面积）默认 400 像素，连通域小于这个面积的块清掉。
+- 输出语义：fg 写已去溢色的 straight 前景，alpha 写已去小岛清理
+  的 Alpha（和官方原始输出不同，参数真实生效）。
+- 时间线入/出点和抠像节点一致生效：桥切两路序列，输出从 0000
+  重新编号。
+- 工具栏：取色笔 / 手形 / 放大镜（通用三件，不做画笔 trimap）。
 
 ### 2.4 精修节点（ViTMatte）
 

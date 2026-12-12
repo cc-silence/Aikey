@@ -38,6 +38,8 @@
   RVM mobilenetv3_fp32.torchscript 实测 15.5MB → 16MB，rvm_resnet50_fp32.torchscript
   实测 108.1MB → 108MB（第 27 轮按十进制 MB 更正，之前写 14/100 是错的）。
   SAM3 sam3.pt 3.45GB，SAM3.1 sam3.1_multiplex.pt（facebook/sam3.1）。
+  CorridorKey 绿/蓝 safetensors 均实测 398,849,256 字节 ≈ 398.85MB
+  （2026-12-12 HF API blobs 核对，sha256 见下；官方 README 的 ~300MB 不准）。
 """
 from __future__ import annotations
 
@@ -168,6 +170,32 @@ MODELS = [
         "extra_mirror_urls": ["https://ghfast.top/https://github.com/pq-yang/MatAnyone2/releases/download/v1.0.0/matanyone2.pth"],
         "source_note": "国外官方源 GitHub release v1.0.0 的 matanyone2.pth；HF 官方仓库 PeiqingYang/MatAnyone2 只有 model.safetensors（格式不同，不能当 .pth），所以国内兜底走 GitHub 加速代理 gh-proxy.com，再兜底 ghfast.top。",
         "sha256": None, "gated": False, "recommended": True,
+    },
+    {
+        "id": "corridorkey_green", "module": "corridorkey",
+        "family": "corridorkey",
+        "name": "CorridorKey 绿幕",
+        "file": "CorridorKey_v1.0.safetensors", "size_mb": 398.85,
+        "remark": "约399MB，绿幕专用，出前景+Alpha，非商用",
+        "license": "CORRIDOR KEY LICENCE 1.0（CC BY-NC-SA 4.0+附加，非商业）",
+        "url": "https://huggingface.co/nikopueringer/CorridorKey_v1.0/resolve/main/CorridorKey_v1.0.safetensors",
+        "mirror_url": "https://hf-mirror.com/nikopueringer/CorridorKey_v1.0/resolve/main/CorridorKey_v1.0.safetensors",
+        "source_note": "国外官方源 HF nikopueringer/CorridorKey_v1.0 的 CorridorKey_v1.0.safetensors（实测 398,849,256 字节）；国内兜底 hf-mirror 同仓库同文件。权重由用户自己下载，不随安装包分发。",
+        "sha256": "74d614f7d92fc559a118c30a7deadedc3cacd8ef83dcb85a030d0bed7af8b20b",
+        "gated": False, "recommended": True,
+    },
+    {
+        "id": "corridorkey_blue", "module": "corridorkey",
+        "family": "corridorkey",
+        "name": "CorridorKey 蓝幕",
+        "file": "CorridorKeyBlue_1.0.safetensors", "size_mb": 398.85,
+        "remark": "约399MB，蓝幕专用，出前景+Alpha，非商用",
+        "license": "CORRIDOR KEY LICENCE 1.0（CC BY-NC-SA 4.0+附加，非商业）",
+        "url": "https://huggingface.co/nikopueringer/CorridorKeyBlue_1.0/resolve/main/CorridorKeyBlue_1.0.safetensors",
+        "mirror_url": "https://hf-mirror.com/nikopueringer/CorridorKeyBlue_1.0/resolve/main/CorridorKeyBlue_1.0.safetensors",
+        "source_note": "国外官方源 HF nikopueringer/CorridorKeyBlue_1.0 的 CorridorKeyBlue_1.0.safetensors（实测 398,849,256 字节）；国内兜底 hf-mirror 同仓库同文件。权重由用户自己下载，不随安装包分发。",
+        "sha256": "43bc5f6a08a9e5effe5d633d0d84bb0aff91037b35ab85d16cd812b38c5cac23",
+        "gated": False, "recommended": False,
     },
     {
         "id": "videomama", "module": "matanyone2",

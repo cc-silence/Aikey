@@ -26,6 +26,7 @@ const QMap<QString, QString> &windowNames() {
         {QStringLiteral("loader"), QStringLiteral("导入素材")},
         {QStringLiteral("select"), QStringLiteral("粗选跟踪")},
         {QStringLiteral("matte"), QStringLiteral("抠像")},
+        {QStringLiteral("corridorkey"), QStringLiteral("CorridorKey抠像")},
         {QStringLiteral("refine"), QStringLiteral("精修")},
         {QStringLiteral("export"), QStringLiteral("导出")},
         {QStringLiteral("colorCorrector"), QStringLiteral("调色")},

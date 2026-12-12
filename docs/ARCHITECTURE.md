@@ -14,10 +14,11 @@ core/                    基础内核（小，可拷去联网电脑）
 runtime/common/          公用环境：Python、PyTorch、CUDA、OpenCV、ffmpeg
 modules/sam2/            粗选模块的环境和代码
 modules/matanyone2/      抠像模块的环境和代码
+modules/corridorkey/     CorridorKey 绿幕/蓝幕抠像模块（本体）
 modules/vitmatte/        精修模块的环境和代码
 modules/rvm/             备用抠像模块（RVM）
 models/                  权重，只放权重，子文件夹按模块分
-  sam2/  matanyone2/  vitmatte/  rvm/
+  sam2/  matanyone2/  corridorkey/  vitmatte/  rvm/
 bridge/                  桥 + 模型目录 + 下载器 + trimap + 导出（见下“文件分工表”，
                        2026-12-10 已按职责拆开，不再是一个 1809 行的大文件）
 ui_runtime/              C++ 界面
@@ -61,7 +62,7 @@ C++ 文件以模板 1500 行上限为准，超了先拆。
 | `error_log.py` | 按窗口分的错误日志：记错、读错、截尾、打不开和空文件分开报 |
 | `video_io.py` | 视频进出：ffprobe 读信息、抽帧、首帧预览 |
 | `loader_nodes.py` | 导入节点：序列/视频帧映射 Trim/Hold/Loop/Reverse/Global/缺帧策略/Alpha/去曲线，总帧数上限 |
-| `matte_tasks.py` | 跑模型：SAM2 跟踪、MatAnyone2 抠像、ViTMatte 精修 |
+| `matte_tasks.py` | 跑模型：SAM2 跟踪、MatAnyone2 抠像、CorridorKey 抠像、ViTMatte 精修 |
 | `color_nodes.py` + `color_math.py` | 调色/OCIO/色域/通道模型节点 + 色彩纯数学（曲线/原色矩阵/ACES 近似） |
 | `merge_nodes.py` | 合成节点（前景 over 背景等算子、效果蒙版） |
 | `node_outputs.py` | 每节点 outputs 回包归一化（dir/pattern/files/frame_count） |
@@ -69,7 +70,7 @@ C++ 文件以模板 1500 行上限为准，超了先拆。
 | `export_validation.py` | 导出参数校验 + 错误码 + 帧号连续性校验 |
 | `apply_refined.py` | 精修合并：精修 alpha 盖进序列、去溢色前景合并、过期精修判失效 |
 | `exporters.py` | 真正写文件：PNG/EXR 序列、ProRes、MP4 预览、EXR 压缩列表 |
-| `models_catalog.py` | 模型目录：17 个模型的大小、地址、门控、能不能跑 |
+| `models_catalog.py` | 模型目录：19 个模型的大小、地址、门控、能不能跑 |
 | `download_manager.py` | 模型下载：并行、断点续传、暂停/取消、进度事件、镜像重试 |
 | `trimap.py` | trimap 生成：阈值、腐蚀/膨胀、Pillow/numpy 兜底 |
 
@@ -79,6 +80,7 @@ C++ 文件以模板 1500 行上限为准，超了先拆。
 |---|---|
 | `modules/sam2/runner.py` | SAM2 跟踪：打点 → 第一帧 mask |
 | `modules/matanyone2/runner.py` | MatAnyone 2 时间抠像：视频 + 首帧 mask → 前景 + alpha |
+| `modules/corridorkey/runner.py` | CorridorKey 绿幕/蓝幕抠像：素材序列 + 粗蒙版提示序列 → 已去溢色前景 + 已清理 alpha（架构/后处理在同目录 corridorkey_model.py / corridorkey_post.py） |
 | `modules/vitmatte/runner.py` | ViTMatte 精修：关键帧 + mask → 细 alpha |
 | `modules/rvm/runner.py` | RVM 占位：Phase 2 未接通，直接报 RVM_NOT_IMPLEMENTED |
 
@@ -86,7 +88,7 @@ C++ 文件以模板 1500 行上限为准，超了先拆。
 
 | 文件 | 只干什么事 |
 |---|---|
-| `ui/nodes/node_types.h` | 节点注册表：10 种节点类型/端口（顺序规矩）/参数 schema 唯一来源 |
+| `ui/nodes/node_types.h` | 节点注册表：11 种节点类型/端口（顺序规矩）/参数 schema 唯一来源 |
 | `ui/nodes/graph_model.h/.cpp` | 图模型：节点/连线/框/校验/脏标记/撤销快照/JSON 往返 |
 | `ui/nodes/node_geometry.*` | 节点尺寸/端口位置/连线路径/框包围盒 |
 | `ui/nodes/node_canvas.*` + `_paint/_input/_ops/_menus` | 节点画布：绘制、命中/拖动/快捷键、放置/插入/桥接/复制、菜单/悬浮栏 |
@@ -109,7 +111,7 @@ C++ 文件以模板 1500 行上限为准，超了先拆。
 
 | 文件 | 只干什么事 |
 |---|---|
-| `tests/test_bridge.py` 等 15 个 test_*.py | 桥协议/节点/色彩/导入工程/导出/下载/停止/暂停/trimap + 异常路径轮次回归（test_round2/3、test_audit_fix_group1 等）+ 1000 行回归断言；全量 `python3 tests/run_tests.py` |
+| `tests/test_bridge.py` 等 19 个 test_*.py | 桥协议/节点/色彩/导入工程/导出/下载/停止/暂停/trimap/CorridorKey + 异常路径轮次回归（test_round2/3、test_audit_fix_group1 等）+ 1000 行回归断言；全量 `python3 tests/run_tests.py` |
 
 
 ### 模板原样的文件（列出来，不动它们）
@@ -158,13 +160,14 @@ MatteBox 自己的桥那条已在拆分后删掉）：
 ```
 
 方法一览：ping、listModules、getModelStatus、getDefaults、listExrCompressions、
-importVideo、loaderNode、sam2Track、matanyone2Matte、vitmatteRefine、
+importVideo、loaderNode、sam2Track、matanyone2Matte、corridorKeyMatte、
+vitmatteRefine、
 applyRefined、export、colorCorrector、ocioColorSpace、gamut、colorSpace、
 merge、saveProject、loadProject、downloadModel、getDownloadStatus、
 pauseDownload、cancelDownload、stopTask、pauseTask、resumeTask、getErrorLog。
 
 事件一览（桥主动推）：downloadProgress（下载进度/完成/失败）、
-taskProgress（任务进度：SAM2 逐帧报，MatAnyone2 只报开始/结束）。
+taskProgress（任务进度：SAM2 / CorridorKey 逐帧报，MatAnyone2 只报开始/结束）。
 
 注意：`listModules` 只看模块文件夹在不在（`installed`），不看权重；
 权重状态是 `getModelStatus` 的事（`installed`/`supported`/`path`）。
@@ -271,7 +274,7 @@ trimap 的 erode/dilate 0 会报错 PARAM_INVALID，见 bridge 实现）。
 
 ## 按窗口分的错误日志
 
-每个窗口一个文件：`logs/<窗口>.log`（导入素材 / 粗选跟踪 / 抠像 / 精修 /
+每个窗口一个文件：`logs/<窗口>.log`（导入素材 / 粗选跟踪 / 抠像 / CorridorKey抠像 / 精修 /
 导出 / 色彩合成节点 / 模板演示 / 模型管理，键由 MatteBoxErrorLog::windowName(typeId) 统一），和桥写的是同一个目录、同一个格式：
 `[2026-12-10 15:00:00] [抠像] [开始抠像] 错码=RUNNER_FAILED | 原因=……`
 只记出错的（error / 失败 / 出错相关的警告），成功的 info 不记，

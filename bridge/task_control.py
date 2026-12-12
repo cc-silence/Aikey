@@ -38,6 +38,7 @@ _current_task = None
 _current_proc = None  # 正在跑的任意长任务子进程（runner / ffmpeg）
 _current_proc_lock = threading.Lock()
 LONG_METHODS = {"importVideo", "sam2Track", "matanyone2Matte",
+                "corridorKeyMatte",
                 "vitmatteRefine", "applyRefined", "export",
                 # 节点化（第一阶段）：导入节点 + 四个色彩节点也是长任务，
                 # 同样互斥/可停/可暂停，进度带 node_id。
@@ -443,6 +444,7 @@ def run_runner(module, payload):
     # 输出列表必须真有文件：以前 masks="x" 这种非列表、或列表里
     # 指着不存在的文件，也能当成功，下游才炸/拿空序列跑。
     routes = {"sam2": ("masks",), "matanyone2": ("fg", "alpha"),
+              "corridorkey": ("fg", "alpha"),
               "rvm": ("fg", "alpha"), "vitmatte": ("alpha",)}.get(module, ())
     route_files = {}
     for route in routes:

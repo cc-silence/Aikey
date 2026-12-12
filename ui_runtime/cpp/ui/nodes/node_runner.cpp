@@ -466,6 +466,31 @@ bool NodeRunner::buildParams(const NodeInstance &node,
         p[QStringLiteral("end_frame")] = endFrame;
         if (!p.contains(QStringLiteral("fps")))
             p[QStringLiteral("fps")] = 25.0;
+    } else if (node.typeId == QStringLiteral("corridorkey")) {
+        if (input("effect_mask").connected)
+            return unsupported(QStringLiteral("效果蒙版口"));
+        const Upstream image = input("image");
+        const Upstream mask = input("mask");
+        p[QStringLiteral("image_pattern")] = image.pattern;
+        p[QStringLiteral("mask_pattern")] = mask.pattern;
+        // 时间线入/出点和抠像节点一致生效：桥按 start/end 切
+        // 两路序列再逐帧配对，输出从 0000 重新编号，帧号对齐。
+        int startFrame = 0;
+        int endFrame = image.files.size() - 1;
+        if (m_timelineHasRange) {
+            if (m_timelineIn > image.files.size() - 1) {
+                *error = QStringLiteral(
+                             "时间线入点 %1 超出素材范围：上游共 "
+                             "%2 帧。把入点往前挪再跑抠像。")
+                             .arg(m_timelineIn)
+                             .arg(image.files.size());
+                return false;
+            }
+            startFrame = qBound(0, m_timelineIn, endFrame);
+            endFrame = qBound(startFrame, m_timelineOut, endFrame);
+        }
+        p[QStringLiteral("start_frame")] = startFrame;
+        p[QStringLiteral("end_frame")] = endFrame;
     } else if (node.typeId == QStringLiteral("refine")) {
         if (input("effect_mask").connected)
             return unsupported(QStringLiteral("效果蒙版口"));

@@ -106,7 +106,7 @@ Fusion 9.0.2 的节点语义 + WiKey 字典窗口的画布交互（节点样式�
 - 框选相交选中、Ctrl/Shift 追加、撤销重做整图快照 40 步
   （图模型已实现）。
 
-## 节点类型清单（第一阶段注册表，10 种）
+## 节点类型清单（注册表，11 种）
 
 多端口原则（CC 2026-12-12 补充）：节点可有多个输入端口，每个端口
 连不同素材/上游结果；端口有名字、用途 tooltip、Fusion 颜色
@@ -128,6 +128,7 @@ Fusion 9.0.2 的节点语义 + WiKey 字典窗口的画布交互（节点样式�
 | loader | 导入素材 | 输入 | 1 个：effect_mask 效果蒙版（蓝，可选，Fusion Loader 式） | image 图像 / alpha（2 个） | loaderNode |
 | select | 粗选跟踪 | 抠像 | 3 个：image 素材（橙）+ mask 初始蒙版（绿，可选）+ effect_mask（蓝，可选） | mask 蒙版（1 个） | sam2Track |
 | matte | 抠像 | 抠像 | 3 个：image 素材（橙）+ mask 粗选蒙版（绿）+ effect_mask（蓝，可选） | fg 前景 / alpha（2 个） | matanyone2Matte |
+| corridorkey | CorridorKey 抠像 | 抠像 | 3 个：image 素材（橙）+ mask 粗蒙版提示 AlphaHint（绿）+ effect_mask（蓝，可选，连了先中文拦） | fg 前景（已去溢色）/ alpha（已去小岛，2 个） | corridorKeyMatte |
 | refine | 精修 | 抠像 | 3 个：image 素材（橙）+ mask 蒙版（绿）双主输入 + effect_mask（蓝，可选） | fg 前景 / alpha（2 个） | vitmatteRefine |
 | export | 导出 | 输出 | 2 个：fg 前景（橙）+ alpha（绿）双输入 | image 图像（1 个） | export |
 | colorCorrector | 调色 | 色彩 | 4 个：image（橙）+ match_reference Match 参考（紫，可选）+ effect_mask（蓝，可选）+ match_mask Match 蒙版（蓝，可选），照 Fusion ColorCorrector，效果蒙版排最后 | image（1 个） | colorCorrector |
@@ -153,6 +154,14 @@ Fusion 9.0.2 的节点语义 + WiKey 字典窗口的画布交互（节点样式�
 - matte：preset、model、warmup、erode、dilate、max_size、
   memory_frames、long_term_memory、anchor_every_n_frames、
   temporal_smooth(_strength)、deflicker_radius。
+- corridorkey：model（corridorkey_green/corridorkey_blue 绿/蓝幕二选一，幕色由
+  模型决定，无 screen_color 参数）、image_size（512/1024/2048，
+  默认 2048，固定正方形拉伸推理）、input_is_linear、
+  despill_strength（默认 0.5）、auto_despeckle（默认开）、
+  despeckle_size（默认 400）。参数少不分页签（模型/抠像/清理
+  三组卡片）。fg 写已去溢色 straight 前景、alpha 写已清理
+  Alpha（与官方原始输出不同，参数真实生效）；时间线入/出点
+  桥侧切两路序列、输出从 0000 重编号，和 matte 一致生效。
 - refine：model、frame 关键帧、threshold、core_erode、outer_dilate、
   despill(_strength)、feather、blur_radius、shrink_expand、
   apply_to_sequence。

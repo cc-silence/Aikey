@@ -547,3 +547,182 @@ def do_vitmatte_refine(params):
     return run_runner("vitmatte", payload)
 
 
+def do_corridorkey_matte(params):
+    """CorridorKey 抠像：素材序列 + 粗蒙版提示序列 → 前景 + Alpha。
+
+    和 MatAnyone2 不同，这里逐帧吃两路序列（image_pattern /
+    mask_pattern），粗蒙版就是官方说的 AlphaHint（粗糙即可）。
+    输出语义（和官方原始输出不同，参数要真实生效）：fg 是已按
+    despill_strength 去溢色的 straight 前景，alpha 是已 despeckle
+    清理的 Alpha。时间线入/出点在这里切序列（start_frame /
+    end_frame 是两路文件列表的下标），输出从 fg_0000 重新编号，
+    和抠像节点截取段的口径一致，帧号不会错位。
+    """
+    model_id = params.get("model", "corridorkey_green")
+    if not isinstance(model_id, str):
+        raise BridgeError("MODEL_UNKNOWN", "不认识这个模型：%r" % (model_id,))
+    # 参数校验放 require_module / require_model 前面：参数错先报参数错，
+    # 别让“缺模块/缺模型”把它盖住（和其它抠像方法同一规矩）。
+    despill_strength = _as_float(
+        params, "despill_strength", 0.5, 0.0, 1.0, "去溢色强度")
+    despeckle_size = _as_int(
+        params, "despeckle_size", 400, 0, 1000000, "去小岛面积")
+    auto_despeckle = _as_bool(params, "auto_despeckle", True, "自动去小岛开关") \
+        if params.get("auto_despeckle") is not None else True
+    input_is_linear = _as_bool(params, "input_is_linear", False, "输入是线性光开关") \
+        if params.get("input_is_linear") is not None else False
+    # image_size 在界面是枚举（字符串 "512"/"1024"/"2048"），桥也认整数；
+    # 其它值直接报，别悄悄当 2048 跑（显存和画质都差很多）。
+    _raw_size = params.get("image_size", 2048)
+    if isinstance(_raw_size, str) and _raw_size.strip().isdigit():
+        _raw_size = int(_raw_size.strip())
+    if isinstance(_raw_size, bool) or _raw_size not in (512, 1024, 2048):
+        raise BridgeError(
+            "PARAM_INVALID",
+            "参数 推理尺寸（image_size）只能是 512、1024、2048，"
+            "收到的是：%r。" % (params.get("image_size"),))
+    image_size = int(_raw_size)
+    for _k, _label in (("image_pattern", "素材序列"),
+                       ("mask_pattern", "粗蒙版序列"),
+                       ("out_dir", "输出目录")):
+        if params.get(_k) is not None:
+            _check_str(params.get(_k), _label)
+    if params.get("effect_mask_pattern"):
+        raise BridgeError(
+            "PARAM_INVALID",
+            "CorridorKey 节点的效果蒙版口暂时不支持：先断开这条线再跑，"
+            "免得以为生效了其实没生效。")
+    start_frame = _as_int(params, "start_frame", 0, 0, 10 ** 9, "起始帧")
+    end_frame = _as_int(params, "end_frame", -1, -1, 10 ** 9, "结束帧")
+    if end_frame >= 0 and end_frame < start_frame:
+        raise BridgeError("PARAM_INVALID",
+                          "帧范围不对：结束帧 %d 比起始帧 %d 还小。"
+                          % (end_frame, start_frame))
+    require_module("corridorkey")
+    # 模块归属校验：下拉只列 corridorkey 的绿/蓝两行，但工程文件/
+    # 调用方可能塞别的模型 id 进来——塞错就讲清楚，别拿 MatAnyone2
+    # 的权重喂 CorridorKey runner 炸英文错。
+    from common import by_id as _by_id
+    _known = _by_id(model_id)
+    if _known is not None and _known["module"] != "corridorkey":
+        raise BridgeError(
+            "MODEL_UNSUPPORTED",
+            "模型 %s 不是 CorridorKey 的模型（它属于 %s 模块）。"
+            "CorridorKey 节点只能选绿幕/蓝幕两个模型，按幕布颜色选一个。"
+            % (_known["name"], _known["module"]))
+    model, path = require_model(model_id)
+    image_pattern = params.get("image_pattern", "")
+    mask_pattern = params.get("mask_pattern", "")
+    out_dir = params.get("out_dir", "")
+    if not image_pattern:
+        raise BridgeError(
+            "PARAM_INVALID",
+            "没给素材序列（image_pattern）：把导入/粗选上游的图像口"
+            "接到 CorridorKey 的素材口，再点开始。")
+    if not mask_pattern:
+        raise BridgeError(
+            "PARAM_INVALID",
+            "没给粗蒙版序列（mask_pattern）：CorridorKey 要粗蒙版提示"
+            "（AlphaHint），把粗选跟踪的蒙版口接到粗蒙版口，再点开始。")
+    if not out_dir:
+        raise BridgeError("PARAM_INVALID", "没给输出目录（out_dir）。")
+    image_files = _expand_pattern(image_pattern)
+    mask_files = _expand_pattern(mask_pattern)
+    if not image_files:
+        raise BridgeError(
+            "FILE_NOT_FOUND",
+            "素材序列一帧都找不到：%s\n先跑上游导入节点，再来抠像；"
+            "旧结果没有动。" % image_pattern)
+    if not mask_files:
+        raise BridgeError(
+            "FILE_NOT_FOUND",
+            "粗蒙版序列一帧都找不到：%s\n先跑粗选跟踪出粗蒙版，"
+            "再来抠像；旧结果没有动。" % mask_pattern)
+    if len(image_files) != len(mask_files):
+        raise BridgeError(
+            "SEQUENCE_FRAME_MISMATCH",
+            "素材 %d 帧、粗蒙版 %d 帧，帧数对不上，不能逐帧配对抠像。\n"
+            "检查两个口接的是不是同一段素材（Trim/Global 范围对齐）；"
+            "旧结果没有动。" % (len(image_files), len(mask_files)))
+    # 帧号也要对上：帧数一样但整体错位一帧（素材 0000-0002、
+    # 蒙版 0001-0003）同样是错的，还不报错最坑。
+    from common import _check_frame_numbers_match
+    _check_frame_numbers_match([
+        ("素材序列", image_files, image_pattern),
+        ("粗蒙版序列", mask_files, mask_pattern)])
+    # 时间线入/出点切序列：下标超出就报清楚，不静默钳到整段。
+    if start_frame >= len(image_files):
+        raise BridgeError(
+            "PARAM_INVALID",
+            "起始帧 %d 超出范围：素材共 %d 帧（0 到 %d）。"
+            % (start_frame, len(image_files), len(image_files) - 1))
+    if end_frame >= len(image_files):
+        raise BridgeError(
+            "PARAM_INVALID",
+            "结束帧 %d 超出范围：素材共 %d 帧（0 到 %d）。"
+            % (end_frame, len(image_files), len(image_files) - 1))
+    last = end_frame if end_frame >= 0 else len(image_files) - 1
+    image_files = image_files[start_frame:last + 1]
+    mask_files = mask_files[start_frame:last + 1]
+    # 两路逐帧尺寸一致才跑：尺寸错配时模型拉伸到方形照样出图，
+    # 但粗蒙版和素材对不齐，抠出来边缘全错还不报错。
+    try:
+        from PIL import Image
+    except ImportError:
+        Image = None
+    if Image is not None:
+        for i, (img_path, mask_path) in enumerate(
+                zip(image_files, mask_files)):
+            try:
+                with Image.open(img_path) as _img:
+                    img_size = _img.size
+                with Image.open(mask_path) as _mask_img:
+                    mask_size = _mask_img.size
+            except Exception as e:  # noqa: BLE001 - 读不出要讲清哪帧
+                raise BridgeError(
+                    "FILE_NOT_FOUND",
+                    "第 %d 帧读不出来（素材 %s / 粗蒙版 %s）：%s\n"
+                    "先重跑上游节点把这一段补出来；旧结果没有动。"
+                    % (i, img_path, mask_path, e))
+            if img_size != mask_size:
+                raise BridgeError(
+                    "MASK_VIDEO_SIZE_MISMATCH",
+                    "第 %d 帧尺寸对不上：素材 %dx%d，粗蒙版 %dx%d。\n"
+                    "一般是导入用了代理模式或接错了序列；旧结果没有动。"
+                    % (i, img_size[0], img_size[1],
+                       mask_size[0], mask_size[1]))
+    # 清旧 fg/alpha 之前先确认输入都在（上面已确认），且绝不删
+    # 正好叫 fg_/alpha_ 帧名的输入文件（和 MatAnyone2 同一保护）。
+    _protected = {os.path.normcase(os.path.realpath(p))
+                  for p in image_files + mask_files}
+    for _old in (_expand_pattern(os.path.join(out_dir, "fg_%04d.png"))
+                 + _expand_pattern(os.path.join(out_dir, "alpha_%04d.png"))):
+        if os.path.normcase(os.path.realpath(_old)) in _protected:
+            continue
+        try:
+            os.remove(_old)
+        except OSError as e:
+            raise BridgeError(
+                "PARAM_INVALID",
+                "清不掉输出目录里的旧前景/alpha 帧：%s\n%s\n"
+                "文件可能被别的程序占住了，关掉再抠；不清掉旧"
+                "尾巴会混进这次结果。" % (_old, e))
+    _set_partial(out_dir=out_dir)
+    payload = dict(params)
+    payload.update({
+        "model": model_id,
+        "model_path": path,
+        "module": "corridorkey",
+        # 幕色由所选模型决定：绿模型 screen_channel=1，蓝模型=2，
+        # 不再单独给 screen_color 参数，免得和模型下拉打架。
+        "screen_channel": 2 if model_id == "corridorkey_blue" else 1,
+        "despill_strength": despill_strength,
+        "auto_despeckle": auto_despeckle,
+        "despeckle_size": despeckle_size,
+        "image_size": image_size,
+        "input_is_linear": input_is_linear,
+        "image_files": image_files,
+        "mask_files": mask_files,
+        "out_dir": out_dir,
+    })
+    return run_runner("corridorkey", payload)

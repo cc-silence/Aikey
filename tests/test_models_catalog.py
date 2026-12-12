@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""模型目录测试：17 个模型都在，字段齐全，URL 不是空的，没写错的大小。
+"""模型目录测试：19 个模型都在，字段齐全，URL 不是空的，没写错的大小。
 
 注意：id 用的是仓库里的真实 id（sam2.1_hiera_tiny，不是 sam2_tiny）；
 mematte_vitb 只有 Google Drive 手动下载，没有 URL，是设计如此，不是缺失。
@@ -14,7 +14,7 @@ from models_catalog import MODELS, by_id, by_module, recommended_id
 
 class TestCatalog(unittest.TestCase):
     def test_count(self):
-        self.assertEqual(len(MODELS), 17)
+        self.assertEqual(len(MODELS), 19)
 
     def test_fields(self):
         for m in MODELS:
@@ -52,12 +52,14 @@ class TestCatalog(unittest.TestCase):
         self.assertEqual(recommended_id("matanyone2"), "matanyone2")
         self.assertEqual(recommended_id("vitmatte"), "vitmatte_base")
         self.assertEqual(recommended_id("rvm"), "rvm_mobilenetv3")
+        self.assertEqual(recommended_id("corridorkey"), "corridorkey_green")
 
     def test_by_module(self):
         self.assertEqual(len(by_module("sam2")), 7)
         self.assertEqual(len(by_module("matanyone2")), 3)
         self.assertEqual(len(by_module("vitmatte")), 5)
         self.assertEqual(len(by_module("rvm")), 2)
+        self.assertEqual(len(by_module("corridorkey")), 2)
 
     def test_gated_models_have_flag(self):
         self.assertTrue(by_id("sam3")["gated"])
