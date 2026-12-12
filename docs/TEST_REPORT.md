@@ -2375,3 +2375,60 @@ appearance/control/document_decoder/runtime_paths 与本次无关，临时绕过
   权重未跑（无权重报错与假 runner 已验）；Windows 编译与
   真暂停、5060 Ti、真实素材质量同前未验证。本轮无界面
   改动，未拍截图。
+
+## 三轮全面检查第3轮：异常路径+历轮修复回归+稳定性（2026-12-12，基于 cb48388）
+
+- 查了什么（换手法：异常注入+反复操作，不只看 ok:true）：
+  坏工程（截断/空/成环/自连/假端口/假节点/重复输入口/重复 id/
+  未知类型/未来版本/NaN/Inf/代理字符/70MB 超限/running 状态）、
+  极值参数（调色 gain 1e308/NaN/gamma 0、色阶黑>白、Gamut 自定义
+  原色退化/NaN/超大、合成 gain/offset、Loader trim/hold/fps、
+  导出 fps/入出点）、连点开始/暂停/继续/取消（桥侧+界面侧）、
+  任务中改图入口（撤销/Delete 键）、目录误选（输出=源/符号链接
+  指回源/含无关帧/只读 /proc/输出是文件）、磁盘满（ulimit 模拟
+  + /tmp 真写满实测）、桥坏包（非法 UTF-8/深嵌套 5000 层/超大
+  整数/字符串 id/列表 method）、桥进程被杀（空闲杀自动重起、
+  任务中杀解锁、手动 start 恢复）、模型权重损坏（空/截断/网页/
+  目录冒充）、下载源全挂（404/拒连/重定向环/中途断开换源）、
+  PNG 炸弹头（60000×60000）。稳定性：模型管理开关×10、模板
+  演示×6、快捷键设置×5、快速切节点×100、主题切换×20、窗口
+  缩放/面板显隐×10、节点增删连线撤销重做×30、复制删除×10、
+  工程保存×10（界面）+存读×50（桥）、播放 3 秒+scrub×100、
+  桥 ping×1000、调色连跑×20；查内存 RSS、桥进程数、临时文件
+  残留。历轮修复回归抽查：运行锁、误标脏（running 状态打开
+  标脏+warning）、确认框防叠开（round1 探针）、入出点、删节点
+  桥接（图模型测试）、滚轮劫持/快捷键焦点（round1 探针）、
+  删 mask/无关帧（导出含无关帧不删、输出=源不覆盖）、下载
+  卡死/断点（暂停取消连点后重启下完、SHA 对）、trimap 核/
+  直方图/YUV（第2轮数值测试全量复跑）。
+- 发现并修复：
+  1. 磁盘满类写失败英文冒泡：EFBIG（FAT32 单文件 4GB 上限等）
+     /EPERM/EBUSY 以前不在桥 errno 映射表里，导出/调色写失败
+     回英文 INTERNAL_ERROR。补映射：EFBIG→DISK_FULL（中文说明
+     +FAT32 提示），EPERM/EBUSY→NO_WRITE_PERMISSION。真 ENOSPC
+     本轮 /tmp 写满时实测中文报错正确。
+  2. 坏工程图报错误导+坐标极值：nodes 是字符串时 C++ fromJson
+     静默变空图、最后报“连线连到不存在的节点”；改先查
+     nodes/connections 是不是列表，中文说清哪段坏。节点坐标/
+     pan/折点 x=1e300 不钳制会飞到无穷远找不回，钳到 ±1e6、
+     非有限回 0。
+  3. 其余异常路径全部中文拒绝或安全归一，未发现假成功/删源/
+     挂死：坏工程 20 余种、极值参数、下载全挂逐源列失败原因、
+     权重损坏不认已装、PNG 炸弹被限幅拒绝（附带英文 PIL 原文，
+     主消息中文）、输出=源/符号链接指回源不覆盖输入帧。
+- 验证：新增 tests/test_round3_stability.py 11 项 +
+  dev/tests/mattebox_round3_probe.cpp（MatteboxRound3Probe，
+  34 项断言，Xvfb 1920×1080 真实照片素材）全过；round1 探针
+  90 项复跑全过；图模型 8/8、画布 14/14；Python 全量 313 过
+  3 跳过（基线 302+新增 11）。稳定性：RSS 81→265MB（查看器
+  缓存，界内）、桥进程始终 1 个、退出无残留、临时文件无残留。
+  Qt 6.8.2 编译通过（存量门禁 appearance/control/
+  document_decoder 失败与本次无关，本地临时绕过已还原，
+  提交无绕过；未跟踪 media-generation-*/color_wheel.png/
+  window_shadow.png 未动）。截图 docs/screenshots/
+  round3-overview.png、round3-paused.png、round3-final.png
+  （真实照片，放大核对无裁切/重叠）。
+- 未验证：Windows 编译与真暂停、5060 Ti 推理、真实素材抠像
+  质量、真 OCIO config、EXR 真写出（本机无 OpenEXR）、真机
+  鼠标手感。演示 125 项复跑全过 failures=0（慢机器全程约
+  171 秒，演示总超时 150 秒会误报，已放宽到 300 秒有界兜底）。

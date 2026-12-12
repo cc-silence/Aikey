@@ -1315,8 +1315,10 @@ int main(int argc, char *argv[])
         }
     });
     QTimer::singleShot(600, timer, [timer] { timer->start(); });
-    // 总超时兜底：90 秒没走完就失败退出，不挂死。
-    QTimer::singleShot(150000, &app, [&] {
+    // 总超时兜底：没走完就失败退出，不挂死。第3轮实测慢机器
+    // （共享 CPU）125 项全过也要约 157 秒，150 秒上限会误报
+    // timeout；放宽到 300 秒，仍是有界兜底。
+    QTimer::singleShot(300000, &app, [&] {
         std::printf("FAILED timeout step=%d\n", step);
         bridge.stop();
         app.exit(1);

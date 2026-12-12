@@ -19,8 +19,13 @@ QJsonObject pointToJson(const QPointF &point)
 QPointF pointFromJson(const QJsonValue &value)
 {
     const QJsonObject obj = value.toObject();
-    return {obj.value(QStringLiteral("x")).toDouble(),
-            obj.value(QStringLiteral("y")).toDouble()};
+    // 坐标钳回画布能承受的范围：第3轮实测手改工程 x=1e300
+    // 节点飞到无穷远，适配视图/平移换算跟着失控，节点找不回。
+    auto clampCoord = [](double v) {
+        return std::isfinite(v) ? qBound(-1e6, v, 1e6) : 0.0;
+    };
+    return {clampCoord(obj.value(QStringLiteral("x")).toDouble()),
+            clampCoord(obj.value(QStringLiteral("y")).toDouble())};
 }
 } // namespace
 
@@ -966,6 +971,15 @@ bool GraphModel::fromJson(const QJsonObject &graph, QString *error)
             *error = message;
         return false;
     };
+    // nodes/connections 类型不对时说清是哪段坏了：第3轮实测
+    // nodes 是字符串时 toArray() 静默变空，最后报“连线连到
+    // 不存在的节点”，误导排查方向。
+    if (!graph.value(QStringLiteral("nodes")).isArray()
+        || !graph.value(QStringLiteral("connections")).isArray())
+        return fail(QStringLiteral(
+            "工程文件损坏：节点/连线段不是列表，工程没打开，"
+            "当前图不受影响。检查是不是选错了文件，"
+            "或打开同目录的 .autosave 自动保存。"));
     QVector<NodeInstance> nodes;
     QHash<QString, bool> seen;
     for (const QJsonValue &value : graph.value(QStringLiteral("nodes"))
@@ -984,8 +998,7 @@ bool GraphModel::fromJson(const QJsonObject &graph, QString *error)
                                        "工程，升级 MatteBox 再打开）")
                             .arg(instance.typeId));
         instance.name = obj.value(QStringLiteral("name")).toString(def->name);
-        instance.position = {obj.value(QStringLiteral("x")).toDouble(),
-                             obj.value(QStringLiteral("y")).toDouble()};
+        instance.position = pointFromJson(obj);
         // 参数先铺默认值再盖工程里的：新版加了参数，旧工程打开不缺键。
         instance.params = defaultParams(*def);
         const QJsonObject saved = obj.value(QStringLiteral("params"))

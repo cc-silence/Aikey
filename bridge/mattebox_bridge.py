@@ -251,11 +251,16 @@ def _error_response(req_id, method, params, e, task=None):
         if e.code == "TASK_STOPPED" and task is not None:
             payload["partial"] = dict(task["partial"])
         return {"id": req_id, "ok": False, "error": payload}
-    if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+    if isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EFBIG):
+        # EFBIG：文件太大写不下（FAT32 单文件 4GB 上限等），
+        # 第3轮磁盘满模拟实测以前冒泡成英文 INTERNAL_ERROR。
         code, message = "DISK_FULL", (
-            "磁盘满了，写不进去了：%s\n"
-            "腾点地方再试（解帧、导出都要几百 MB 到几 GB）。" % e)
-    elif isinstance(e, OSError) and e.errno == errno.EACCES:
+            "磁盘满了/文件太大，写不进去了：%s\n"
+            "腾点地方再试（解帧、导出都要几百 MB 到几 GB）；"
+            "U 盘/移动硬盘如果是 FAT32，单个文件不能超过 4GB，"
+            "换 NTFS/exFAT 的盘再试。" % e)
+    elif isinstance(e, OSError) and e.errno in (
+            errno.EACCES, errno.EPERM, errno.EBUSY):
         code, message = "NO_WRITE_PERMISSION", (
             "没有写入权限，写不进去：%s\n"
             "换个能写的地方（比如换个输出目录），或者右键文件夹看"
