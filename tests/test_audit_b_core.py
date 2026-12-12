@@ -41,6 +41,8 @@ class TestNodeOutDir(unittest.TestCase):
         src, out = self.tmp + "/src", self.tmp + "/out"
         mkframes(src, [0, 1, 2])
         mkframes(out, [0, 1, 2, 3, 4])
+        # 上次节点输出带标记才清尾巴；无标记一律拒绝（防误删素材）
+        open(out + "/.mattebox-node-output", "w").write("x")
         result = color_nodes.do_color_corrector(
             {"input_pattern": src + "/frame_%04d.png", "out_dir": out})
         self.assertEqual(result["frame_count"], 3)
@@ -54,6 +56,7 @@ class TestNodeOutDir(unittest.TestCase):
         mkframes(bg, [0, 1])
         mkframes(fg, [0, 1])
         mkframes(out, [0, 1, 2, 3])
+        open(out + "/.mattebox-node-output", "w").write("x")
         merge_nodes.do_merge(
             {"background_pattern": bg + "/frame_%04d.png",
              "foreground_pattern": fg + "/frame_%04d.png",

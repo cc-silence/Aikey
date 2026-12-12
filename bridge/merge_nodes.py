@@ -216,6 +216,7 @@ def _merge_frames(params, bg_files, fg_files, mask_files, out_dir,
                   node_id, size, written, operator, gain, offset_x,
                   offset_y, invert_mask):
     clipped_total = 0.0
+    fg_size = None
     for index in range(len(bg_files)):
         _check_stop("合成")
         bg_rgb, bg_alpha = _read_frame(bg_files[index])
@@ -227,6 +228,17 @@ def _merge_frames(params, bg_files, fg_files, mask_files, out_dir,
                 "%dx%d。检查背景口接的素材。"
                 % (index, bg_rgb.shape[1], bg_rgb.shape[0],
                    size[1], size[0]))
+        # 前景和背景尺寸不同是合成语义（贴画布），但前景自己
+        # 中途变尺寸是混入错帧，以前静默接受（第2轮实测）。
+        if fg_size is None:
+            fg_size = fg_rgb.shape[:2]
+        elif fg_rgb.shape[:2] != fg_size:
+            raise BridgeError(
+                "SEQUENCE_FRAME_MISMATCH",
+                "前景序列帧尺寸不一致：第 %d 帧是 %dx%d，前面的是 "
+                "%dx%d。检查前景口接的素材。"
+                % (index, fg_rgb.shape[1], fg_rgb.shape[0],
+                   fg_size[1], fg_size[0]))
         placed_rgb, placed_alpha = _place(fg_rgb, fg_alpha, size,
                                           offset_x, offset_y)
         out_rgb, out_alpha = composite(bg_rgb, bg_alpha, placed_rgb,

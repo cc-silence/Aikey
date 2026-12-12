@@ -166,3 +166,31 @@ class TestRound2Abnormal(unittest.TestCase):
                                        "frame_count": 7}}}]}}
             project_io._result_warnings(proj)
             self.assertEqual(proj["graph"]["nodes"][0]["state"], "dirty")
+
+
+class TestRound2Leftover(unittest.TestCase):
+    def test_color_input_sorted_by_frame_no(self):
+        import color_nodes
+        with tempfile.TemporaryDirectory() as d:
+            files = []
+            for n in range(3):
+                p = os.path.join(d, "frame_%04d.png" % n)
+                Image.new("RGB", (4, 4)).save(p)
+                files.append(p)
+            got = color_nodes._input_files(
+                {"input_files": list(reversed(files))})
+            self.assertEqual([os.path.basename(x) for x in got],
+                             ["frame_0000.png", "frame_0001.png",
+                              "frame_0002.png"])
+
+    def test_no_marker_dir_frames_not_cleared(self):
+        import node_outputs
+        from common import BridgeError
+        with tempfile.TemporaryDirectory() as d:
+            for n in range(2):
+                Image.new("RGB", (4, 4)).save(
+                    os.path.join(d, "frame_%04d.png" % n))
+            with self.assertRaises(BridgeError):
+                node_outputs.prepare_frame_out_dir(d, [], 2)
+            self.assertTrue(os.path.exists(
+                os.path.join(d, "frame_0000.png")))

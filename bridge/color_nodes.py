@@ -48,6 +48,14 @@ def _input_files(params):
             raise BridgeError("FILE_NOT_FOUND",
                               "输入序列里有文件找不到：%s" % missing[0])
         _check_sequence_contiguous(list(files), "输入序列")
+        # 列表逆序/乱序按帧号排正：以前原样接受，输出整段
+        # 倒序还报成功（第2轮实测）。无帧号的保持原序。
+        import re as _re
+        def _no(p):
+            m = _re.search(r"(\d+)\.[^.]+$", os.path.basename(p))
+            return int(m.group(1)) if m else None
+        if all(_no(p) is not None for p in files):
+            return sorted(files, key=_no)
         return list(files)
     pattern = params.get("input_pattern") or ""
     if not pattern and params.get("input_dir"):

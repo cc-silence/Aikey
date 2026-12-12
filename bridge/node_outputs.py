@@ -81,12 +81,10 @@ def prepare_frame_out_dir(out_dir, input_files, frame_count):
     frame_names = [n for n in names
                    if re.fullmatch(r"frame_\d+\.png", n)]
     if NODE_OUTPUT_MARKER not in names and frame_names:
-        numbers = sorted(int(re.search(r"(\d+)", n).group(1))
-                         for n in frame_names)
-        # 无标记又有帧文件：可能是用户误选了自己的素材目录。
-        # 只有从 0 连续编号才像旧版节点输出、可以清尾巴；
-        # frame_9999.png 这种无关帧绝不能删，整趟拒绝清理。
-        if numbers != list(range(len(numbers))):
+        # 无标记又有帧文件：一律拒绝清理。从 0 连续编号也可能
+        # 是用户自己的素材（out_dir 误选素材目录时实测被删），
+        # 不能靠编号形状猜是不是节点结果。
+        if True:
             raise BridgeError(
                 "PARAM_INVALID",
                 "节点输出目录里已有不像节点结果的帧文件（比如 %s），"
