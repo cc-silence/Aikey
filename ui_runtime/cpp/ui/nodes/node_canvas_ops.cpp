@@ -12,6 +12,45 @@
 #include <algorithm>
 
 namespace mattebox::nodes {
+namespace {
+
+// 插入/删除后简单避让：以 fixedIds 的节点为起点，凡是和已
+// 避让链重叠（横向留 24、纵向留 8）的节点整排右移到链尾
+// 右边 48 处，被挪的节点再进链继续推它的下游——级联右移，
+// 不然插入只挪直接下游、它又和再下游重叠（审计实测）。
+// 只推同一行带里真重叠的，别行/故意摆开的节点不动。
+void resolveOverlapsRight(GraphModel *model, const QStringList &fixedIds)
+{
+    QStringList chain = fixedIds;
+    for (int guard = 0; guard < 64; ++guard) {
+        bool moved = false;
+        for (const NodeInstance &node : model->nodes()) {
+            if (chain.contains(node.id))
+                continue;
+            const QRectF rect = geometry::nodeRect(node);
+            qreal shiftTo = rect.left();
+            for (const QString &fixedId : chain) {
+                const NodeInstance *fixed = model->node(fixedId);
+                if (!fixed)
+                    continue;
+                const QRectF fixedRect = geometry::nodeRect(*fixed);
+                if (rect.intersects(fixedRect.adjusted(0, -8, 24, 8)))
+                    shiftTo = qMax(shiftTo, fixedRect.right() + 48);
+            }
+            if (shiftTo > rect.left()) {
+                model->moveNode(node.id,
+                                node.position
+                                    + QPointF(shiftTo - rect.left(), 0));
+                chain.append(node.id);
+                moved = true;
+            }
+        }
+        if (!moved)
+            break;
+    }
+}
+
+} // namespace
 
 void NodeCanvas::notifyEdited()
 {
@@ -67,6 +106,7 @@ QString NodeCanvas::placeNodeAt(const QString &typeId, const QPointF &scenePos)
                                              &insertError))
             showStatus(insertError, true);
         m_placementConnectionId.clear();
+        resolveOverlapsRight(m_model, {nodeId});
     } else if (wasEmpty && typeId != QStringLiteral("export")) {
         // 空画布自动补输出节点（照 WiKey）：导出接在新节点右边。
         // 按端口类型接（不按下标，端口显示顺序改了也不接错）：
@@ -126,24 +166,6 @@ QString NodeCanvas::insertAfterNode(const QString &typeId,
     if (!outgoingId.isEmpty()) {
         ok = m_model->insertNodeOnConnection(outgoingId, nodeId,
                                              &connectError);
-        // 空间不足：右侧节点右移让位。
-        if (ok) {
-            const QRectF newRect =
-                geometry::nodeRect(*m_model->node(nodeId));
-            for (const NodeInstance &other : m_model->nodes()) {
-                if (other.id == nodeId || other.id == afterId)
-                    continue;
-                const QRectF otherRect = geometry::nodeRect(other);
-                if (otherRect.intersects(newRect.adjusted(0, -8, 24, 8))
-                    && otherRect.left() > afterRect.left())
-                    m_model->moveNode(
-                        other.id,
-                        other.position
-                            + QPointF(newRect.right() + 48
-                                          - otherRect.left(),
-                                      0));
-            }
-        }
     } else if (after->type() && !after->type()->outputs.isEmpty()
                && !type->inputs.isEmpty()) {
         ok = !m_model->connectNodes(afterId,
@@ -156,6 +178,8 @@ QString NodeCanvas::insertAfterNode(const QString &typeId,
         showStatus(QStringLiteral("节点已添加，但没自动接上：%1")
                        .arg(connectError),
                    true);
+    // 下游级联右移让位，不和新节点/彼此重叠。
+    resolveOverlapsRight(m_model, {afterId, nodeId});
     setSelection({nodeId}, nodeId);
     notifyEdited();
     return nodeId;
@@ -181,6 +205,7 @@ QString NodeCanvas::insertOnConnectionAt(const QString &typeId,
     QString insertError;
     if (!m_model->insertNodeOnConnection(connectionId, nodeId, &insertError))
         showStatus(insertError, true);
+    resolveOverlapsRight(m_model, {nodeId});
     setSelection({nodeId}, nodeId);
     notifyEdited();
     return nodeId;
@@ -515,6 +540,27 @@ void NodeCanvas::deleteSelection()
     if (!m_selection.isEmpty()) {
         QStringList warnings;
         if (m_model->removeNodes(m_selection, true, &warnings)) {
+            // 删除后消重叠：桥接本身不挪节点，但插入时右移的
+            // 链条删掉中间节点后可能仍叠着。种子 = 不和任何
+            // 更靠左节点重叠的节点，重叠的被级联推开。
+            QStringList seeds;
+            for (const NodeInstance &node : m_model->nodes()) {
+                const QRectF rect = geometry::nodeRect(node);
+                bool overlapped = false;
+                for (const NodeInstance &other : m_model->nodes()) {
+                    if (other.id == node.id)
+                        continue;
+                    const QRectF otherRect = geometry::nodeRect(other);
+                    if (otherRect.left() < rect.left()
+                        && rect.intersects(
+                               otherRect.adjusted(0, -8, 24, 8)))
+                        overlapped = true;
+                }
+                if (!overlapped)
+                    seeds.append(node.id);
+            }
+            if (!seeds.isEmpty())
+                resolveOverlapsRight(m_model, seeds);
             setSelection({}, {});
             if (!warnings.isEmpty())
                 showStatus(warnings.join(QStringLiteral("；")), true);

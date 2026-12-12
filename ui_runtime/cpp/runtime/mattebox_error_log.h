@@ -22,9 +22,10 @@ class QWidget;
 
 namespace MatteBoxErrorLog {
 
-// 窗口键名（文件用这个名，logs/<键名>.log）。中文名是界面上显示的。
-// 注意：桥的 window 参数传的是中文名，C++ 这边 record 时传同样的
-// 中文名，两边才能写进同一个文件。
+// 窗口键名 → 中文名（文件用中文名，logs/<中文名>.log）。
+// 注意：桥的 window 参数传 windowName(键名) 这个中文名，C++ 这边
+// record/export 传键名，两边靠这张映射写进/读出同一个文件。
+// 节点日志键名就是节点 typeId（如 matte → 抠像）。
 QString windowName(const QString &key);
 // D-15：keyForName() 是死代码（没人调），已删掉。
 

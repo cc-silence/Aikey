@@ -96,6 +96,17 @@ NodeWorkspace::NodeWorkspace(MatteboxBridgeClient *bridge, QWidget *parent)
                 if (nodeId == m_selectedNodeId)
                     m_paramPanel->showNode(nodeId);
             });
+    // 被查看的节点被删/撤销没了、但选中没变时，上面选择信号不发：
+    // 这里兜底清查看器+时间轴，不留残影。
+    connect(&m_model, &GraphModel::graphChanged, this, [this] {
+        if (!m_viewerNodeId.isEmpty() && !m_model.node(m_viewerNodeId)) {
+            m_viewerNodeId.clear();
+            m_canvas->setViewerNodeId(QString());
+            m_frame = 0;
+            refreshTimeline();
+            refreshViewer();
+        }
+    });
 
     // ---- 参数面板 ----
     connect(m_paramPanel, &NodeParamPanel::paramEdited, this,
@@ -177,7 +188,8 @@ NodeWorkspace::NodeWorkspace(MatteboxBridgeClient *bridge, QWidget *parent)
                 // 套索转框选存进粗选节点（桥 sam2Track 只接点/框，
                 // 不假装套索形状生效）。
                 const QRect rect = polygon.boundingRect();
-                onMarqueeSelected(rect);
+                if (!onMarqueeSelected(rect))
+                    return; // 运行守卫/零面积已提示，不报假成功
                 showStatus(
                     QStringLiteral("套索已按外接框存为框选（跟踪只接"
                                    "点/框）：(%1, %2) 到 (%3, %4)")
@@ -411,8 +423,17 @@ void NodeWorkspace::onSelectionChanged(const QStringList &nodeIds)
     m_paramPanel->showNode(m_selectedNodeId);
     const NodeInstance *node = m_model.node(m_selectedNodeId);
     setupToolsForNode(node);
-    if (!m_selectedNodeId.isEmpty())
+    if (!m_selectedNodeId.isEmpty()) {
         viewNode(m_selectedNodeId);
+    } else {
+        // 选中为空（删了被看的节点/点空白清选）：查看器和时间轴
+        // 一起复位，别留着已删节点的画面和入出点。
+        m_viewerNodeId.clear();
+        m_canvas->setViewerNodeId(QString());
+        m_frame = 0;
+        refreshTimeline(); // 无节点：总帧 0、入出点复位
+        refreshViewer();   // 空状态文案
+    }
 }
 
 void NodeWorkspace::viewNode(const QString &nodeId)
@@ -481,6 +502,9 @@ void NodeWorkspace::onFrameChanged(int frame)
 {
     m_frame = frame;
     refreshViewer();
+    // 运行中拖时间线只预览，不写打点帧/关键帧参数（改参守卫）。
+    if (m_runner->isRunning())
+        return;
     // 粗选打点帧/精修关键帧跟时间线走（选中那类节点时）。
     const NodeInstance *node = m_model.node(m_selectedNodeId);
     if (node && node->typeId == QStringLiteral("select")
@@ -558,14 +582,30 @@ void NodeWorkspace::refreshViewer()
     const QSize imageSize = !aPix.isNull() ? aPix.size() : bPix.size();
     m_viewer->setImageSize(imageSize);
     if (aPix.isNull() && bPix.isNull()) {
-        m_viewer->setEmptyText(
-            node->typeId == QStringLiteral("loader")
-                ? QStringLiteral("「%1」还没跑：右边选素材文件，"
-                                 "点节点上的开始导入。")
-                      .arg(node->name)
-                : QStringLiteral("「%1」还没跑过：先跑上游，再点这个"
-                                 "节点上的开始。")
-                      .arg(node->name));
+        // 分清“真没跑”和“跑完了但当前预览路没图”：导入节点切
+        // Alpha 时它没有 Alpha 输出，不能误报还没跑。
+        if (node->hasResult() && view == 2) {
+            m_viewer->setEmptyText(
+                QStringLiteral("「%1」已跑完，但它没有 Alpha/蒙版"
+                               "输出。切到原片或前景看结果。")
+                    .arg(node->name));
+        } else if (node->hasResult()) {
+            m_viewer->setEmptyText(
+                QStringLiteral("「%1」已跑完，但当前预览这一路没有"
+                               "图。换个预览（原片/前景/Alpha）看。")
+                    .arg(node->name));
+        } else {
+            m_viewer->setEmptyText(
+                node->typeId == QStringLiteral("loader")
+                    ? QStringLiteral("「%1」还没跑：右边选素材文件，"
+                                     "点节点上的开始导入。")
+                          .arg(node->name)
+                    : QStringLiteral("「%1」还没跑过：先跑上游，再点"
+                                     "这个节点上的开始。")
+                          .arg(node->name));
+        }
+    } else {
+        m_viewer->setEmptyText(QString()); // 有图就清旧空状态文案
     }
     m_viewer->setFrameText(
         QStringLiteral("%1 · 第 %2 帧").arg(node->name).arg(frame));

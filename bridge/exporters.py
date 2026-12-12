@@ -447,6 +447,61 @@ def _first_frame_number(pattern, files):
     return int(m.group()) if m else 0
 
 
+def _pattern_frame_numbers(pattern, files):
+    import re
+    stem = os.path.splitext(os.path.basename(pattern))[0]
+    prefix = stem.split("%")[0]
+    numbers = []
+    for path in files:
+        name = os.path.splitext(os.path.basename(path))[0]
+        digits = name[len(prefix):] if name.startswith(prefix) else ""
+        match = re.match(r"\d+", digits)
+        numbers.append(int(match.group()) if match else None)
+    return numbers
+
+
+def _check_export_sequences(fg_pattern, fg_files, alpha_pattern,
+                            alpha_files, label):
+    """两路帧号必须连续且一致：中间缺一帧 ffmpeg 会在缺口处停，
+    成品悄悄少帧；两路起始帧号不同则整体错位。先拦下说清缺哪帧。"""
+    all_numbers = []
+    for name, pattern, files in (("前景", fg_pattern, fg_files),
+                                 ("alpha", alpha_pattern, alpha_files)):
+        numbers = _pattern_frame_numbers(pattern, files)
+        if any(n is None for n in numbers):
+            all_numbers.append(None)
+            continue
+        seen = set(numbers)
+        missing = [n for n in range(min(numbers), max(numbers) + 1)
+                   if n not in seen]
+        if missing:
+            raise RuntimeError(
+                "%s失败：%s序列缺帧：缺第 %s 帧（共缺 %d 帧），"
+                "导出来会少帧/错位。补齐缺帧或重新跑上游再导出。"
+                % (label, name,
+                   "、".join("%04d" % n for n in missing[:10]),
+                   len(missing)))
+        all_numbers.append(numbers)
+    if all_numbers[0] is not None and all_numbers[1] is not None \
+            and all_numbers[0] != all_numbers[1]:
+        raise RuntimeError(
+            "%s失败：前景和 alpha 帧号对不上：前景是第 %04d–%04d 帧，"
+            "alpha 是第 %04d–%04d 帧，逐帧配对会错位。"
+            % (label, all_numbers[0][0], all_numbers[0][-1],
+               all_numbers[1][0], all_numbers[1][-1]))
+
+
+def _check_fps(fps, label):
+    try:
+        value = float(fps)
+    except (TypeError, ValueError, OverflowError):
+        raise RuntimeError("%s失败：帧率不是数字：%r" % (label, fps))
+    if value != value or abs(value) == float("inf") or value <= 0:
+        raise RuntimeError("%s失败：帧率必须是正的有限数字，收到的是：%r"
+                           % (label, fps))
+    return value
+
+
 def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25,
                        stop_event=None, pause_check=None,
                        in_frame=0, out_frame=-1):
@@ -473,6 +528,9 @@ def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25,
         raise RuntimeError(
             "MP4 预览失败：前景和 alpha 帧数不一样：前景 %d 帧，alpha %d 帧，"
             "先检查抠像输出。" % (len(first_files), len(alpha_files)))
+    fps = _check_fps(fps, "MP4 预览")
+    _check_export_sequences(fg_pattern, first_files, alpha_pattern,
+                            alpha_files, "MP4 预览")
     try:
         with Image.open(first_files[0]) as _first:
             w, h = _first.size
@@ -485,12 +543,24 @@ def export_mp4_preview(fg_pattern, alpha_pattern, out_path, fps=25,
            "-start_number", str(_first_frame_number(alpha_pattern, alpha_files) + in_frame),
            "-framerate", _fps_str(fps), "-i", alpha_pattern,
             "-filter_complex",
+            # color 源默认 25fps：不写 r= 时 overlay 按 25fps 时间基
+            # 采样，29.97 的输入会被抽帧成 25fps 还少帧。黑底帧率和
+            # 成品帧率（下面的 -r）都钉死成参数 fps。注意别加 fps
+            # 滤镜：它按时间戳取整会把最后一帧吞掉（实测 12→11）。
             "[0:v][1:v]alphamerge[fg];"
-            "color=black:s=%dx%d[bg];"
-            "[bg][fg]overlay=shortest=1,pad=ceil(iw/2)*2:ceil(ih/2)*2[out]" % (w, h),
+            "color=black:s=%dx%d:r=%s[bg];"
+            "[bg][fg]overlay=shortest=1,"
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2[out]"
+            % (w, h, _fps_str(fps)),
             "-map", "[out]"]
-    if out_frame >= 0 and out_frame >= in_frame:
-        cmd += ["-frames:v", str(out_frame - in_frame + 1)]
+    expected = (out_frame - in_frame + 1
+                if out_frame >= 0 and out_frame >= in_frame
+                else len(first_files) - in_frame)
+    if expected <= 0:
+        raise RuntimeError(
+            "MP4 预览失败：入点第 %d 帧超出序列（共 %d 帧）。"
+            % (in_frame, len(first_files)))
+    cmd += ["-frames:v", str(expected), "-r", _fps_str(fps)]
     cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p",
             out_path,
             ]
@@ -535,6 +605,14 @@ def export_prores4444(fg_pattern, alpha_pattern, out_path, fps=25,
         if not files:
             raise RuntimeError("ProRes 导出失败：没找到%s序列文件：%s" % (name, pattern))
         seq_files[name] = files
+    fps = _check_fps(fps, "ProRes 导出")
+    if len(seq_files["前景"]) != len(seq_files["alpha"]):
+        raise RuntimeError(
+            "ProRes 导出失败：前景和 alpha 帧数不一样：前景 %d 帧，"
+            "alpha %d 帧，先检查抠像输出。"
+            % (len(seq_files["前景"]), len(seq_files["alpha"])))
+    _check_export_sequences(fg_pattern, seq_files["前景"], alpha_pattern,
+                            seq_files["alpha"], "ProRes 导出")
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
         "-start_number", str(_first_frame_number(fg_pattern, seq_files["前景"]) + in_frame),
@@ -543,8 +621,14 @@ def export_prores4444(fg_pattern, alpha_pattern, out_path, fps=25,
         "-framerate", _fps_str(fps), "-i", alpha_pattern,
             "-filter_complex", "[0:v][1:v]alphamerge[out]",
             "-map", "[out]"]
-    if out_frame >= 0 and out_frame >= in_frame:
-        cmd += ["-frames:v", str(out_frame - in_frame + 1)]
+    expected = (out_frame - in_frame + 1
+                if out_frame >= 0 and out_frame >= in_frame
+                else len(seq_files["前景"]) - in_frame)
+    if expected <= 0:
+        raise RuntimeError(
+            "ProRes 导出失败：入点第 %d 帧超出序列（共 %d 帧）。"
+            % (in_frame, len(seq_files["前景"])))
+    cmd += ["-frames:v", str(expected), "-r", _fps_str(fps)]
     cmd += ["-c:v", "prores_ks", "-profile:v", "4444",
             "-pix_fmt", "yuva444p10le",
             out_path,

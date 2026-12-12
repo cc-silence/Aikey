@@ -20,23 +20,20 @@ import os
 import numpy as np
 
 import color_math
-from common import BridgeError, _as_bool, _check_str, _expand_pattern
+from common import (
+    BridgeError, _as_bool, _check_frame_numbers_match,
+    _check_sequence_contiguous, _check_str, _expand_pattern,
+    _merged_node_params)
 from node_outputs import build_outputs, require_out_dir
-from task_control import _check_stop, emit_progress
+from task_control import _check_stop, _set_partial, emit_progress
 
 _BUILTIN_LOOKS = ("", "none", "aces_filmic", "aces_fitted")
 
 
 def _merged_params(params):
-    """节点参数可以平铺，也可以放在 node_params 里（工程文件原样透传）。"""
-    merged = {}
-    nested = params.get("node_params")
-    if isinstance(nested, dict):
-        merged.update(nested)
-    for key, value in params.items():
-        if key != "node_params":
-            merged[key] = value
-    return merged
+    """节点参数可以平铺，也可以放在 node_params 里（工程文件原样透传）。
+    node_params 不是对象就报错，不静默忽略（见 common）。"""
+    return _merged_node_params(params)
 
 
 def _input_files(params):
@@ -50,6 +47,7 @@ def _input_files(params):
         if missing:
             raise BridgeError("FILE_NOT_FOUND",
                               "输入序列里有文件找不到：%s" % missing[0])
+        _check_sequence_contiguous(list(files), "输入序列")
         return list(files)
     pattern = params.get("input_pattern") or ""
     if not pattern and params.get("input_dir"):
@@ -68,21 +66,27 @@ def _input_files(params):
             "FILE_NOT_FOUND",
             "输入序列一帧都找不到：%s\n上游节点的结果可能被删了，"
             "重新跑一遍上游节点。" % pattern)
+    # 中间缺号不能静默重编号：缺 0002 后面全错位一帧还假成功。
+    _check_sequence_contiguous(files, "输入序列", pattern)
     return files
 
 
-def _effect_mask_files(params, count):
+def _effect_mask_files(params, input_files):
     pattern = params.get("effect_mask_pattern") or ""
     if not pattern:
         return None
     _check_str(pattern, "效果蒙版序列")
     files = _expand_pattern(pattern)
+    count = len(input_files)
     if len(files) != count:
         raise BridgeError(
             "PARAM_INVALID",
             "效果蒙版有 %d 帧，输入有 %d 帧，帧数对不上，"
             "没法逐帧混合。检查蓝口接的是不是同一段素材。"
             % (len(files), count))
+    _check_frame_numbers_match(
+        [("输入序列", input_files, None),
+         ("效果蒙版序列", files, pattern)])
     return files
 
 
@@ -111,6 +115,12 @@ def _read_frame(path):
 def _write_frame(path, rgb, alpha):
     """写一帧 PNG（8 位）。返回被限幅的像素比例（>1 或 <0 的通道占比）。"""
     from PIL import Image
+    if not np.all(np.isfinite(rgb)) or (
+            alpha is not None and not np.all(np.isfinite(alpha))):
+        raise BridgeError(
+            "PARAM_INVALID",
+            "变换结果里有非有限数值（NaN/无穷大），写出来会是黑帧。"
+            "检查自定义原色/调色参数是不是退化或过头了。")
     clipped = float(np.mean((rgb > 1.0) | (rgb < 0.0))) if rgb.size else 0.0
     data = np.clip(np.round(rgb * 255.0), 0, 255).astype(np.uint8)
     if alpha is not None:
@@ -136,22 +146,83 @@ def _pre_post(rgb, alpha, params, transform):
     return out
 
 
+def _preflight_sizes(files, masks, label):
+    """写之前先把每帧尺寸对一遍（只读头+verify）：中途变尺寸/
+    蒙版尺寸不符要在动笔前中文报错，不能写一半才炸英文广播错、
+    留半截输出。返回输入尺寸 (h, w)。"""
+    from PIL import Image
+    size = None
+    for index, src in enumerate(files):
+        try:
+            with Image.open(src) as img:
+                wh = img.size
+                img.verify()
+        except Exception as e:
+            raise BridgeError(
+                "SEQUENCE_FRAME_CORRUPT",
+                "%s的第 %d 帧图片读不出来，文件可能坏了：%s\n%s"
+                % (label, index, src, e))
+        if size is None:
+            size = (wh[1], wh[0])
+        elif (wh[1], wh[0]) != size:
+            raise BridgeError(
+                "SEQUENCE_FRAME_MISMATCH",
+                "输入序列帧尺寸不一致：第 %d 帧是 %dx%d，前面的是 "
+                "%dx%d。检查上游输出，别把不同尺寸的帧混在一个序列里。"
+                % (index, wh[0], wh[1], size[1], size[0]))
+        if masks is not None:
+            try:
+                with Image.open(masks[index]) as img:
+                    mask_wh = img.size
+                    img.verify()
+            except Exception as e:
+                raise BridgeError(
+                    "SEQUENCE_FRAME_CORRUPT",
+                    "效果蒙版第 %d 帧图片读不出来，文件可能坏了：%s\n%s"
+                    % (index, masks[index], e))
+            if mask_wh != (size[1], size[0]):
+                raise BridgeError(
+                    "SEQUENCE_FRAME_MISMATCH",
+                    "效果蒙版尺寸和输入对不上：第 %d 帧蒙版是 %dx%d，"
+                    "输入是 %dx%d，没法逐帧混合。检查蓝口接的是不是"
+                    "同一段素材、尺寸是不是一致。"
+                    % (index, mask_wh[0], mask_wh[1], size[1], size[0]))
+    return size
+
+
 def _run_sequence(params, label, transform, extra_result=None):
     """四节点共用管线。transform(rgb, params, index) → 新 rgb。"""
     params = _merged_params(params)
     files = _input_files(params)
-    masks = _effect_mask_files(params, len(files))
+    masks = _effect_mask_files(params, files)
     out_dir = require_out_dir(params)
     node_id = params.get("node_id", "")
+    size = _preflight_sizes(files, masks, label)
     written = []
+    _set_partial(out_dir=out_dir, node_id=node_id,
+                 written=0, total=len(files))
+    try:
+        return _run_sequence_frames(
+            params, label, transform, extra_result, files, masks,
+            out_dir, node_id, size, written)
+    except BridgeError as e:
+        if e.code == "SEQUENCE_FRAME_MISMATCH":
+            # 尺寸错不留半截输出（取消则保留并靠 partial 指位置）。
+            for path in written:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        raise
+
+
+def _run_sequence_frames(params, label, transform, extra_result, files,
+                         masks, out_dir, node_id, size, written):
     clipped_total = 0.0
-    size = None
     for index, src in enumerate(files):
         _check_stop(label)
         rgb, alpha = _read_frame(src)
-        if size is None:
-            size = rgb.shape[:2]
-        elif rgb.shape[:2] != size:
+        if rgb.shape[:2] != size:
             raise BridgeError(
                 "SEQUENCE_FRAME_MISMATCH",
                 "输入序列帧尺寸不一致：第 %d 帧是 %dx%d，前面的是 %dx%d。"
@@ -160,11 +231,20 @@ def _run_sequence(params, label, transform, extra_result=None):
                         lambda work, i=index: transform(work, params, i))
         if masks is not None:
             mask_rgb, _ = _read_frame(masks[index])
+            if mask_rgb.shape[:2] != size:
+                raise BridgeError(
+                    "SEQUENCE_FRAME_MISMATCH",
+                    "效果蒙版尺寸和输入对不上：第 %d 帧蒙版是 %dx%d，"
+                    "输入是 %dx%d，没法逐帧混合。"
+                    % (index, mask_rgb.shape[1], mask_rgb.shape[0],
+                       size[1], size[0]))
             weight = (mask_rgb @ np.array([0.2126, 0.7152, 0.0722]))[..., None]
             out = rgb + (out - rgb) * np.clip(weight, 0.0, 1.0)
         dest = os.path.join(out_dir, "frame_%04d.png" % index)
         clipped_total += _write_frame(dest, out, alpha)
         written.append(dest)
+        _set_partial(out_dir=out_dir, node_id=node_id,
+                     written=len(written), total=len(files))
         emit_progress(label, index + 1, len(files), node_id)
     result = {
         "node_id": node_id, "out_dir": out_dir,
@@ -293,20 +373,56 @@ def do_gamut(params):
 
 
 def _register_custom_space(custom):
-    """自定义原色注册成临时空间（进程内）：[rx,ry,gx,gy,bx,by,wx,wy]。"""
+    """自定义原色注册成临时空间（进程内）：[rx,ry,gx,gy,bx,by,wx,wy]。
+    先验有限性/退化再注册：NaN/Inf 以前能注册进去，转换出黑帧还
+    假成功；全 0 原色除零炸英文 INTERNAL_ERROR。坏空间不进 SPACES。"""
+    def fail(reason):
+        color_math.SPACES.pop("custom", None)
+        raise BridgeError(
+            "PARAM_INVALID",
+            "自定义原色 custom_primaries 不对：%s。\n"
+            "必须是 8 个有限数字 [红x,红y,绿x,绿y,蓝x,蓝y,白x,白y]，"
+            "三原色不能共线/重合，白点要在色域内，y 不能为 0。"
+            "收到的是：%r" % (reason, custom))
     if (not isinstance(custom, list) or len(custom) != 8
             or not all(isinstance(v, (int, float))
                        and not isinstance(v, bool) for v in custom)):
-        raise BridgeError(
-            "PARAM_INVALID",
-            "自定义原色 custom_primaries 必须是 8 个数字："
-            "[红x,红y,绿x,绿y,蓝x,蓝y,白x,白y]，收到的是：%r" % (custom,))
+        fail("不是 8 个数字")
     values = [float(v) for v in custom]
+    if not all(np.isfinite(values)):
+        fail("里面有 NaN 或无穷大")
+    pairs = [(values[0], values[1]), (values[2], values[3]),
+             (values[4], values[5]), (values[6], values[7])]
+    labels = ("红原色", "绿原色", "蓝原色", "白点")
+    for (x, y), name in zip(pairs, labels):
+        if abs(y) < 1e-4:
+            fail("%s的 y 太接近 0" % name)
+        if not (-1.0 <= x <= 2.0 and -1.0 <= y <= 2.0):
+            fail("%s的 xy 超出合理范围" % name)
+    try:
+        cols = np.column_stack(
+            [color_math._xy_to_xyz(x, y) for x, y in pairs[:3]])
+        white = color_math._xy_to_xyz(*pairs[3])
+        if not np.all(np.isfinite(cols)) or not np.all(np.isfinite(white)):
+            fail("换算出的 XYZ 不是有限数字")
+        if abs(np.linalg.det(cols)) < 1e-9:
+            fail("三原色共线或重合（退化色域）")
+        scale = np.linalg.solve(cols, white)
+        matrix = cols * scale
+        if (not np.all(np.isfinite(scale))
+                or np.any(np.abs(scale) < 1e-9)
+                or np.any(np.abs(scale) > 1e4)
+                or not np.all(np.isfinite(matrix))
+                or np.linalg.cond(matrix) > 1e6):
+            fail("原色/白点组合退化，算不出稳定的转换矩阵")
+        np.linalg.inv(matrix)
+    except BridgeError:
+        raise
+    except Exception:
+        fail("原色/白点组合退化，算不出稳定的转换矩阵")
     color_math.SPACES["custom"] = {
-        "primaries": ((values[0], values[1]), (values[2], values[3]),
-                      (values[4], values[5])),
-        "white": (values[6], values[7]), "curve": "linear"}
-
+        "primaries": tuple(pairs[:3]),
+        "white": pairs[3], "curve": "linear"}
 
 def do_color_space(params):
     """通道模型节点（Fusion ColorSpace）：none / to_color / to_rgb。"""

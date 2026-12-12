@@ -9,6 +9,7 @@
 
 #include "../controls/action_button.h"
 #include "../controls/app_menu.h"
+#include "../controls/app_tool_tip.h"
 #include "../controls/check_box.h"
 #include "../controls/number_input.h"
 #include "../controls/popup_surface.h"
@@ -18,8 +19,12 @@
 #include "../theme/theme.h"
 
 #include <QAction>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QScreen>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QSettings>
 #include <QVBoxLayout>
 
@@ -57,6 +62,21 @@ void tightenFloatingBar(Surface *surface, QHBoxLayout *row)
     surface->setContentSpacing(0);
     row->setContentsMargins(0, 0, 0, 4);
     row->setSpacing(2);
+}
+
+// 菜单高度钳到锚点所在屏幕的可用高度内：菜单比屏幕还高时
+// AppMenu 的锚点定位只能把顶边钳到屏幕顶，底边照样溢出被裁
+// （添加节点菜单/右键菜单审计实测）。钳高后配合可滚动内容/
+// 菜单自身滚动，底部项完整可见。靠右边缘时 AppMenu 的
+// anchoredPosition 会自动向左翻，钳高不影响它。
+void clampMenuHeight(AppMenu *menu, const QPoint &anchorGlobal)
+{
+    QScreen *screen = QGuiApplication::screenAt(anchorGlobal);
+    if (!screen)
+        screen = QGuiApplication::primaryScreen();
+    if (screen)
+        menu->setMaximumHeight(
+            qMax(200, screen->availableGeometry().height() - 16));
 }
 
 } // namespace
@@ -140,23 +160,49 @@ void NodeCanvas::buildChrome()
 void NodeCanvas::fillAddNodeMenu(
     AppMenu *menu, const std::function<void(const QString &)> &chosen)
 {
-    // 扁平分组：分类标题（禁用项）+ 节点项，注册表分类驱动。
+    // 扁平分组：分类标题 + 节点项，注册表分类驱动。内容放进模板
+    // AppMenu 的可滚动区：15 行全展开 630 多高，锚点靠下时底部
+    // 被屏幕裁掉（审计实测）；可滚动区把高度钳到屏幕可用高度内，
+    // 底部项滚一下就完整可见，滑条常驻提示还能滚。
     // 注意 WiKey 右键添加菜单装配 bug（菜单没挂上）不要照搬：
     // 这里每项都 connect triggered，菜单真能用。
+    auto *content = new QWidget(menu);
+    auto *layout = new QVBoxLayout(content);
+    layout->setContentsMargins(4, 4, 4, 4);
+    layout->setSpacing(2);
     for (const QString &category : nodeCategories()) {
-        QAction *header = menu->addAction(category);
-        header->setEnabled(false);
+        auto *header = new QLabel(category, content);
+        header->setProperty("themeTextRole", QStringLiteral("secondary"));
+        header->setContentsMargins(8, 6, 0, 2);
+        layout->addWidget(header);
         for (const NodeTypeDef &def : nodeTypeRegistry()) {
             if (def.category != category)
                 continue;
-            QAction *action = menu->addAction(
-                QStringLiteral("    %1").arg(def.name));
-            action->setToolTip(def.description);
+            auto *button = makeButton(content,
+                                      QStringLiteral("    %1").arg(def.name),
+                                      QString(), def.description);
+            button->setLeadingAligned(true);
+            button->setFlexibleWidth(true);
+            layout->addWidget(button);
             const QString typeId = def.id;
-            connect(action, &QAction::triggered, this,
-                    [chosen, typeId] { chosen(typeId); });
+            connect(actionOf(button), &QAction::triggered, this,
+                    [menu, chosen, typeId] {
+                        // 先关整条菜单链（子菜单时连父菜单一起关），
+                        // 再执行选择（跟手放置要接管鼠标）。
+                        AppMenu *root = menu;
+                        while (root->parentMenu())
+                            root = root->parentMenu();
+                        root->close();
+                        chosen(typeId);
+                    });
         }
     }
+    layout->addStretch();
+    QScrollArea *viewport = menu->addScrollableContent(
+        content, 250, AppMenu::ContentLayout::Rows);
+    viewport->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+    viewport->verticalScrollBar()->setProperty("scrollPersistent", true);
+    viewport->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
 }
 
 void NodeCanvas::showAddNodeMenu(const QPoint &globalPos)
@@ -169,6 +215,7 @@ void NodeCanvas::showAddNodeMenu(const QPoint &globalPos)
         else
             beginPlacement(typeId);
     });
+    clampMenuHeight(&menu, globalPos);
     menu.exec(globalPos);
 }
 
@@ -342,6 +389,7 @@ void NodeCanvas::showContextMenu(const QPoint &globalPos,
         connect(settings, &QAction::triggered, this,
                 [this] { showViewSettingsCard(); });
     }
+    clampMenuHeight(&menu, globalPos);
     menu.exec(globalPos);
 }
 
@@ -392,9 +440,21 @@ void NodeCanvas::showFrameStyleCard(const QString &frameId)
     }
     layout->addLayout(colorRow);
     layout->addWidget(new QLabel(QStringLiteral("底色亮度"), card));
-    auto *brightness = new ScaleSlider(card);
+    // Palette 细滑条（默认 UiScale 是界面缩放专用，带刻度数字，
+    // 用在这里会画一排无关的数）；气泡在下面接真实百分比。
+    auto *brightness = new ScaleSlider(card, ScaleSlider::Purpose::Palette);
     brightness->setRange(20, 250);
     brightness->setValue(qRound(frame->brightness * 100));
+    connect(brightness, &QSlider::valueChanged, brightness,
+            [brightness](int value) {
+                // Palette 气泡默认按 value/10 显示（调色板约定），
+                // 这里 value 本身就是百分比，盖回真实值。
+                brightness->setToolTip(QStringLiteral("底色亮度 %1%")
+                                           .arg(value));
+                if (brightness->isSliderDown())
+                    AppToolTip::show(brightness,
+                                     QStringLiteral("%1%").arg(value));
+            });
     layout->addWidget(brightness);
     connect(brightness, &QSlider::sliderReleased, this,
             [this, frameId, brightness] {
@@ -502,9 +562,53 @@ void NodeCanvas::showSearchAddNode()
     auto *input = new TextInput(card);
     input->setPlaceholderText(QStringLiteral("搜节点名，回车添加第一个"));
     layout->addWidget(input);
-    auto *listLayout = new QVBoxLayout;
-    layout->addLayout(listLayout);
-    auto rebuild = [this, card, listLayout, input](const QString &filter) {
+    // 列表进滚动区并钳高：10 个节点全列出来 460 多高，画布靠
+    // 屏幕下半时卡片底部被屏幕裁掉（审计实测）。滚动区最高
+    // 420dp 或屏幕可用高度的六成，取小者；滑条常驻提示能滚。
+    auto *scroll = new QScrollArea(card);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setWidgetResizable(true);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+    scroll->verticalScrollBar()->setProperty("scrollPersistent", true);
+    scroll->setAutoFillBackground(false);
+    scroll->viewport()->setAutoFillBackground(false);
+    auto *listWidget = new QWidget(scroll);
+    listWidget->setAutoFillBackground(false);
+    auto *listLayout = new QVBoxLayout(listWidget);
+    listLayout->setContentsMargins(0, 0, 0, 0);
+    listLayout->setSpacing(2);
+    scroll->setWidget(listWidget);
+    layout->addWidget(scroll);
+    auto fitCard = [this, card, scroll, listLayout] {
+        QScreen *screen = QGuiApplication::screenAt(
+            mapToGlobal(QPoint(width() / 2, 64)));
+        if (!screen)
+            screen = QGuiApplication::primaryScreen();
+        const int availH = screen ? screen->availableGeometry().height()
+                                  : 800;
+        const int listH = qMin(listLayout->sizeHint().height(),
+                               qMin(Theme::dp(420), availH * 3 / 5));
+        scroll->setFixedHeight(qMax(Theme::dp(80), listH));
+        scroll->setFixedWidth(
+            qMax(Theme::dp(260), listLayout->sizeHint().width()));
+        card->resize(card->sizeHint());
+        // 位置钳进屏幕可用区：左右/上下都不出界。
+        QPoint pos = mapToGlobal(
+            QPoint(width() / 2 - card->width() / 2, 64));
+        if (screen) {
+            const QRect avail = screen->availableGeometry();
+            pos.setX(qBound(avail.left() + 8, pos.x(),
+                            qMax(avail.left() + 8,
+                                 avail.right() - card->width() - 8)));
+            pos.setY(qBound(avail.top() + 8, pos.y(),
+                            qMax(avail.top() + 8,
+                                 avail.bottom() - card->height() - 8)));
+        }
+        card->move(pos);
+    };
+    auto rebuild = [this, card, listLayout, listWidget,
+                    fitCard](const QString &filter) {
         while (QLayoutItem *item = listLayout->takeAt(0)) {
             if (item->widget())
                 item->widget()->deleteLater();
@@ -516,9 +620,11 @@ void NodeCanvas::showSearchAddNode()
                 && !def.category.contains(filter))
                 continue;
             auto *button = makeButton(
-                card,
+                listWidget,
                 QStringLiteral("%1（%2）").arg(def.name, def.category),
                 QStringLiteral("plus"), def.description);
+            button->setLeadingAligned(true);
+            button->setFlexibleWidth(true);
             listLayout->addWidget(button);
             const QString typeId = def.id;
             connect(actionOf(button), &QAction::triggered, this,
@@ -530,7 +636,7 @@ void NodeCanvas::showSearchAddNode()
                             beginPlacement(typeId);
                     });
         }
-        card->resize(card->sizeHint());
+        fitCard();
     };
     rebuild(QString());
     connect(input, &QLineEdit::textChanged, card, rebuild);
@@ -548,8 +654,7 @@ void NodeCanvas::showSearchAddNode()
             }
         }
     });
-    card->resize(card->sizeHint());
-    card->move(mapToGlobal(QPoint(width() / 2 - card->width() / 2, 64)));
+    fitCard();
     card->show();
     input->setFocus();
 }

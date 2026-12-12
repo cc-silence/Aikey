@@ -131,6 +131,17 @@ def do_sam2_track(params):
     frame_idx = _as_int(params, "frame_idx", 0, 0, 10 ** 9, "起始帧号")
     _as_int(params, "obj_id", 1, 1, 10 ** 9, "目标编号")
     _as_float(params, "threshold", 0.0, -10.0, 10.0, "mask 阈值")
+    # fill_hole="banana" 以前不校验、进 runner 被当真值静默生效。
+    if params.get("fill_hole") is not None:
+        _as_bool(params, "fill_hole", True, "填洞开关")
+    if params.get("non_overlap_masks") is not None:
+        _as_bool(params, "non_overlap_masks", True, "多目标不重叠开关")
+    if params.get("track_direction") is not None and \
+            params["track_direction"] not in ("both", "forward", "backward"):
+        raise BridgeError(
+            "PARAM_INVALID",
+            "跟踪方向只能是 both / forward / backward，收到的是：%r。"
+            % (params["track_direction"],))
     # R13-1：打点帧超出范围在这里拦——以前直接进 runner，SAM2 在
     # add_new_points_or_box 里炸，报的是英文 traceback，用户看不懂。
     # 界面现在也会拦（粗选页 onTrackClicked），这里是最后一道。
@@ -340,15 +351,7 @@ def do_matanyone2_matte(params):
     _as_int(params, "warmup", 10, 0, 60, "预热帧数")
     _as_int(params, "erode", 10, 0, 64, "腐蚀")
     _as_int(params, "dilate", 10, 0, 64, "膨胀")
-    max_size = params.get("max_size", 1080)
-    if isinstance(max_size, bool) or (
-            isinstance(max_size, float) and not max_size.is_integer()):
-        raise BridgeError("PARAM_INVALID",
-                          "参数 最大边 必须是整数，收到的是：%r。" % (max_size,))
-    try:
-        max_size = int(max_size)
-    except (TypeError, ValueError, OverflowError):
-        raise BridgeError("PARAM_INVALID", "参数 最大边 不是数字：%r。" % (max_size,))
+    max_size = _as_int(params, "max_size", 1080, -1, 16384, "最大边")
     if max_size != -1 and not 64 <= max_size <= 16384:
         raise BridgeError("PARAM_INVALID",
                           "参数 最大边 超出范围：%d，只能是 -1（不限）或 64 到 16384 之间。"

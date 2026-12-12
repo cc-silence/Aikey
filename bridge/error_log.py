@@ -65,41 +65,40 @@ def _log_error(window, method, code, message):
         pass  # 日志写不进去不能把正事也拦下来
 
 
-def _log_error_lines(window):
+def _log_path(window):
     name = _safe_window(window)
     name = "".join(c if c not in _WINDOW_FILE_SAFE else "_" for c in name)
-    path = os.path.join(LOG_DIR, name + ".log")
+    return os.path.join(LOG_DIR, name + ".log")
+
+
+def _log_error_lines(window):
+    lines, _unreadable = _read_log(window)
+    return lines
+
+
+def _read_log(window):
+    """读日志行，返回 (lines, unreadable)。
+    路径是目录/没权限/被占住都算 unreadable——以前路径是目录时
+    isfile 为假、直接回 count:0，假装这个窗口没出过错。
+    文件真不存在（还没记过错）才回空且 unreadable=False。"""
+    path = _log_path(window)
     try:
         # D-11：日志里可能混进非法 UTF-8（别的程序写坏的），
         # errors="replace" 别让它变成 UnicodeDecodeError 冒泡成 INTERNAL_ERROR。
         with open(path, "r", encoding="utf-8", errors="replace") as f:
-            return [ln.rstrip("\n") for ln in f if ln.strip()]
+            return [ln.rstrip("\n") for ln in f if ln.strip()], False
+    except FileNotFoundError:
+        return [], False
     except OSError:
-        return []
+        return [], True
 
 
 def do_get_error_log(params):
     """读某个窗口的出错日志（给界面导出用，也给测试用）。
     只回这个窗口的、出错的那些行，不回别的窗口、不回 info。
-    文件在但读不出来（被别的程序占住了）时回 unreadable:true，
-    别回 count:0 让人以为没出过错——C++ 侧同理。"""
+    文件在但读不出来（是目录、被别的程序占住了）时回
+    unreadable:true，别回 count:0 让人以为没出过错。"""
     window = params.get("window", "")
-    lines = _log_error_lines(window)
-    name = _safe_window(window)
-    name = "".join(c if c not in _WINDOW_FILE_SAFE else "_" for c in name)
-    path = os.path.join(LOG_DIR, name + ".log")
-    # 空文件不是“打不开”：文件在、能打开、没行 = 这个窗口真没出过错。
-    # 以前只要文件在就报 unreadable，空日志导出会说“打不开”，是错的。
-    # 只有打开真的失败（权限、被占住）才报 unreadable；文件正好在
-    # 两次检查之间被删掉不算打不开（FileNotFoundError 单独排除）。
-    unreadable = False
-    if not lines and os.path.isfile(path):
-        try:
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                f.read(1)
-        except FileNotFoundError:
-            unreadable = False
-        except OSError:
-            unreadable = True
-    return {"window": _safe_window(window), "lines": lines, "count": len(lines),
-            "unreadable": unreadable}
+    lines, unreadable = _read_log(window)
+    return {"window": _safe_window(window), "lines": lines,
+            "count": len(lines), "unreadable": unreadable}

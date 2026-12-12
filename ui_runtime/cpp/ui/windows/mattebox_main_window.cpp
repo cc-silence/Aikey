@@ -110,15 +110,27 @@ void MatteBoxMainWindow::buildMenus()
             item->setToolTip(tip);
         return item;
     };
+    // 菜单项带快捷键提示：标签后加制表符+键名，菜单行把键名
+    // 显示在右侧（和节点画布右键菜单同一写法）。键名从快捷键
+    // 登记表读，用户改过键这里跟着变；清空了就不显示。
+    const auto withShortcut = [](const QString &label,
+                                 const char *shortcutId) {
+        const QKeySequence seq = MatteboxShortcuts::sequence(
+            QString::fromLatin1(shortcutId));
+        return seq.isEmpty()
+            ? label
+            : label + QLatin1Char('\t')
+                  + seq.toString(QKeySequence::NativeText);
+    };
     // 文件：工程存读（Fusion 式 Ctrl+N/O/S）+ 退出。
     auto *newProjectAction = menuAction(
-        "newProject", tr("新建工程"),
+        "newProject", withShortcut(tr("新建工程"), "new_project"),
         tr("新建默认节点流程（导入→粗选→抠像→精修→导出）。Ctrl+N"));
     auto *openProjectAction = menuAction(
-        "openProject", tr("打开工程…"),
+        "openProject", withShortcut(tr("打开工程…"), "open"),
         tr("打开 .mattebox.json 工程文件，恢复节点图/参数/结果状态。Ctrl+O"));
     auto *saveProjectAction = menuAction(
-        "saveProject", tr("保存工程"),
+        "saveProject", withShortcut(tr("保存工程"), "save"),
         tr("保存节点图/参数/结果状态。Ctrl+S"));
     auto *saveAsAction = menuAction("saveProjectAs", tr("另存为…"));
     auto *quitApp = menuAction("quitApp", tr("退出"));
@@ -137,10 +149,10 @@ void MatteBoxMainWindow::buildMenus()
 
     // 编辑：节点图撤销/重做 + 快捷键设置。
     auto *undoAction = menuAction(
-        "undoGraph", tr("撤销"),
+        "undoGraph", withShortcut(tr("撤销"), "undo"),
         tr("撤销上一步改图（节点面板里 Ctrl+Z）。"));
     auto *redoAction = menuAction(
-        "redoGraph", tr("重做"),
+        "redoGraph", withShortcut(tr("重做"), "redo"),
         tr("重做（节点面板里 Ctrl+Y）。"));
     auto *shortcutSettings =
         menuAction("shortcutSettings", tr("快捷键设置…"));
@@ -164,19 +176,30 @@ void MatteBoxMainWindow::buildMenus()
     });
     connect(shortcutSettings, &QAction::triggered, this,
             &MatteBoxMainWindow::openShortcutSettingsWindow);
+    // 撤销/重做禁用外观：没得撤销/重做时真禁用（模板禁用灰），
+    // 不再永远亮着点了才说“没有可撤销的了”。图一变就同步。
+    const auto syncUndoRedo = [this, undoAction, redoAction] {
+        undoAction->setEnabled(m_workspace->model()->canUndo());
+        redoAction->setEnabled(m_workspace->model()->canRedo());
+    };
+    connect(m_workspace->model(),
+            &mattebox::nodes::GraphModel::graphChanged, this,
+            syncUndoRedo);
+    connect(m_workspace, &NodeWorkspace::graphEdited, this, syncUndoRedo);
+    syncUndoRedo();
 
     // 视图：全屏/面板显隐。
     m_fullscreenAction = menuAction(
-        "toggleFullscreen", tr("全屏查看"),
+        "toggleFullscreen", withShortcut(tr("全屏查看"), "toggle_views"),
         tr("隐藏参数面板和节点面板，只留视频和时间线。F4"));
     m_fullscreenAction->setCheckable(true);
     m_nodePanelAction = menuAction(
-        "toggleNodePanel", tr("节点面板"),
+        "toggleNodePanel", withShortcut(tr("节点面板"), "flow_view"),
         tr("显示/隐藏查看器下方的节点面板。F5"));
     m_nodePanelAction->setCheckable(true);
     m_nodePanelAction->setChecked(true);
     m_paramPanelAction = menuAction(
-        "toggleParamPanel", tr("参数面板"),
+        "toggleParamPanel", withShortcut(tr("参数面板"), "tool_controls"),
         tr("显示/隐藏右侧参数面板。F10"));
     m_paramPanelAction->setCheckable(true);
     m_paramPanelAction->setChecked(true);

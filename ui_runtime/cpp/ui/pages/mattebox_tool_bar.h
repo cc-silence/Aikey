@@ -22,7 +22,7 @@
 #include <QWidget>
 
 class ActionButton;
-class QVBoxLayout;
+class QGridLayout;
 
 // 竖工具栏里的一项。id 是唯一键（各页按 id 认工具）；iconName 是模板
 // 图标名（见 Icons::names()）；shortcutText 只显示在 tooltip 里，
@@ -50,6 +50,10 @@ public:
     void setCurrentTool(const QString &id);
     QString currentTool() const { return m_currentId; }
     void setToolEnabled(const QString &id, bool enabled);
+    // 可用高度（挂它的查看器按画布高度给）：单列放不下时自动改
+    // 两列、再放不下缩小按钮，保证全部工具可见、不被画布底边裁掉
+    // （精修 10 个工具单列 586dp，画布矮时后 4 个曾被裁）。0 = 不限。
+    void fitToHeight(int maxHeight);
 
 signals:
     // 点了工具（一次性动作和切换都发）；切换类工具还会再发 currentToolChanged。
@@ -63,8 +67,11 @@ protected:
 
 private:
     void syncSelection();
+    // 按 m_maxHeight 决定列数/按钮大小并重排按钮、定死宽高。
+    void relayout();
 
-    QVBoxLayout *m_layout = nullptr;
+    QGridLayout *m_layout = nullptr;
+    int m_maxHeight = 0;  // fitToHeight 给的可用高度，0 = 不限
     QActionGroup *m_group = nullptr;
     QList<QAction *> m_actions;
     QList<ActionButton *> m_buttons;

@@ -13,9 +13,9 @@
 #include "../controls/action_button.h"
 #include "../theme/pixel_paint.h"
 #include "../theme/theme.h"
+#include <QGridLayout>
 #include <QPainter>
 #include <QPaintEvent>
-#include <QVBoxLayout>
 
 namespace {
 constexpr int kBarWidthDp = 60;
@@ -29,13 +29,73 @@ MatteBoxToolBar::MatteBoxToolBar(QWidget *parent) : QWidget(parent) {
     // 不设 WA_TranslucentBackground（模板门禁只允许 PopupSurface 用它）：
     // 本组件不设 autoFillBackground，paintEvent 只画胶囊本身，
     // 四个角外不画，画布就从角外透出来。
-    m_layout = new QVBoxLayout(this);
-    m_layout->setContentsMargins(0, Theme::dp(kPaddingDp), 0,
-                                  Theme::dp(kPaddingDp));
-    m_layout->setSpacing(Theme::dp(kSpacingDp));
+    m_layout = new QGridLayout(this);
     m_layout->setAlignment(Qt::AlignTop | Qt::AlignHCenter);
     m_group = new QActionGroup(this);
     m_group->setExclusive(true);
+}
+
+void MatteBoxToolBar::fitToHeight(int maxHeight) {
+    if (m_maxHeight == maxHeight) {
+        return;
+    }
+    m_maxHeight = maxHeight;
+    relayout();
+}
+
+// 列数/按钮大小：先单列 48dp；高度不够改两列；两列还不够逐档
+// 缩小按钮（最低 28dp，图标跟着缩）并收紧间距，直到全部放得下。
+// 宽高定死：sizeHint 在新按钮还没 polish 时会算出塌掉的高度，
+// 查看器按它 resize 就把胶囊压成一条（节点界面按选中节点频繁
+// 换工具时实测）。定死后 sizeHint 就是对的。
+void MatteBoxToolBar::relayout() {
+    const int count = int(m_buttons.size());
+    if (count == 0) {
+        return;
+    }
+    int columns = 1;
+    int buttonDp = kButtonSizeDp;
+    int spacingDp = kSpacingDp;
+    auto heightFor = [&](int cols, int btn, int spacing) {
+        const int rows = (count + cols - 1) / cols;
+        return Theme::dp(kPaddingDp * 2 + rows * btn
+                         + qMax(0, rows - 1) * spacing);
+    };
+    if (m_maxHeight > 0
+        && heightFor(1, buttonDp, spacingDp) > m_maxHeight) {
+        columns = 2;
+        spacingDp = 6;
+        while (buttonDp > 28
+               && heightFor(columns, buttonDp, spacingDp) > m_maxHeight) {
+            buttonDp -= 4;
+            if (buttonDp <= 36) {
+                spacingDp = 4;
+            }
+        }
+    }
+    const int rows = (count + columns - 1) / columns;
+    const int widthDp = columns == 1
+        ? kBarWidthDp
+        : columns * buttonDp + (columns - 1) * spacingDp + kPaddingDp * 2;
+    setFixedSize(Theme::dp(widthDp), heightFor(columns, buttonDp, spacingDp));
+    m_layout->setContentsMargins(0, Theme::dp(kPaddingDp), 0,
+                                  Theme::dp(kPaddingDp));
+    m_layout->setHorizontalSpacing(Theme::dp(spacingDp));
+    m_layout->setVerticalSpacing(Theme::dp(spacingDp));
+    for (int i = 0; i < count; ++i) {
+        ActionButton *button = m_buttons.at(i);
+        m_layout->removeWidget(button);
+        button->setDesignHeight(buttonDp);
+        button->setFixedSize(Theme::dp(buttonDp), Theme::dp(buttonDp));
+        // 图标随按钮等比：48dp 时 140（约 28dp），缩小时同比例。
+        button->setGlyphScale(qMax(70, 140 * buttonDp / kButtonSizeDp));
+        // 两列时按列排（先填满左列再右列），顺序和单列一致，
+        // 眼睛从上往下扫左列再扫右列，不用左右跳。
+        const int column = columns == 1 ? 0 : i / rows;
+        const int row = columns == 1 ? i : i % rows;
+        m_layout->addWidget(button, row, column, Qt::AlignCenter);
+    }
+    update();
 }
 
 void MatteBoxToolBar::paintEvent(QPaintEvent *) {
@@ -46,8 +106,11 @@ void MatteBoxToolBar::paintEvent(QPaintEvent *) {
     // 圆角，不占布局宽度。颜色走 Theme 角色，不写死数值。
     QColor fill = Theme::surface;
     fill.setAlpha(215);
-    PixelPaint::roundedSurface(painter, QRectF(rect()), width() / 2.0,
-                               fill, Theme::surfaceOutlineColor());
+    // 圆角单列时是半圆（宽/2）；两列时封顶 30dp，不然整条变椭圆。
+    PixelPaint::roundedSurface(
+        painter, QRectF(rect()),
+        qMin(width() / 2.0, double(Theme::dp(kBarWidthDp / 2))), fill,
+        Theme::surfaceOutlineColor());
 }
 
 void MatteBoxToolBar::setTools(const QList<MatteBoxToolItem> &tools) {
@@ -74,12 +137,7 @@ void MatteBoxToolBar::setTools(const QList<MatteBoxToolItem> &tools) {
     if (tools.isEmpty()) {
         return;
     }
-    // 高度按按钮数算死：sizeHint 在新按钮还没 polish 时会算出
-    // 塌掉的高度，查看器按它 resize 就把胶囊压成一条（节点界面
-    // 按选中节点频繁换工具时实测）。定高后 sizeHint 就是对的。
-    setFixedHeight(Theme::dp(kPaddingDp * 2
-                             + int(tools.size()) * kButtonSizeDp
-                             + (int(tools.size()) - 1) * kSpacingDp));
+    // 宽高在 relayout 里按按钮数/可用高度定死（见 relayout 注释）。
     for (const auto &item : tools) {
         auto *action = new QAction(this);
         action->setCheckable(item.checkable);
@@ -116,7 +174,6 @@ void MatteBoxToolBar::setTools(const QList<MatteBoxToolItem> &tools) {
         button->setDesignHeight(kButtonSizeDp);
         button->setGlyphScale(140);  // 图标约 28dp：48dp 按钮里的字形放大
         button->setToolTip(tip);
-        m_layout->addWidget(button);
         m_buttons.append(button);
         m_actions.append(action);
         if (item.checkable) {
@@ -131,6 +188,7 @@ void MatteBoxToolBar::setTools(const QList<MatteBoxToolItem> &tools) {
             emit toolActivated(item.id);
         });
     }
+    relayout();
     // 默认选中第一项可切换工具（参考图：画笔默认蓝色高亮）。
     for (const auto &item : tools) {
         if (item.checkable && item.enabled) {

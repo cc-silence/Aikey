@@ -14,18 +14,41 @@ namespace MatteBoxErrorLog {
 
 namespace {
 
-// 窗口键名 → 中文名。键名同时是日志文件名，改了键名就分不清旧日志了。
+// 窗口键名 → 中文名。中文名同时是日志文件名（logs/<中文名>.log），
+// 桥按请求里的 window 中文名写、C++ 按键名映射到同一中文名读，
+// 两边必须一致：节点执行器发 window=windowName(typeId)，导出按
+// typeId 找，靠这张表对齐（以前桥写节点名如“抠像1.log”、导出按
+// typeId 找“抠像.log”，永远对不上）。中文名不带 / 等文件名禁用
+// 字符（色域/转线性写成色域转线性），和桥的净化规则一致。
 const QMap<QString, QString> &windowNames() {
     static const QMap<QString, QString> names = {
         {QStringLiteral("import"), QStringLiteral("导入")},
-        {QStringLiteral("select"), QStringLiteral("粗选")},
+        {QStringLiteral("loader"), QStringLiteral("导入素材")},
+        {QStringLiteral("select"), QStringLiteral("粗选跟踪")},
         {QStringLiteral("matte"), QStringLiteral("抠像")},
         {QStringLiteral("refine"), QStringLiteral("精修")},
         {QStringLiteral("export"), QStringLiteral("导出")},
+        {QStringLiteral("colorCorrector"), QStringLiteral("调色")},
+        {QStringLiteral("ocioColorSpace"), QStringLiteral("OCIO色彩转换")},
+        {QStringLiteral("gamut"), QStringLiteral("色域转线性")},
+        {QStringLiteral("colorSpace"), QStringLiteral("通道模型")},
+        {QStringLiteral("merge"), QStringLiteral("合成")},
+        {QStringLiteral("nodes"), QStringLiteral("节点")},
         {QStringLiteral("template"), QStringLiteral("模板演示")},
         {QStringLiteral("model"), QStringLiteral("模型管理")},
     };
     return names;
+}
+
+// 旧版日志文件名（统一键之前写的）：导出时一并读进来，不丢旧错。
+// 旧桥按节点名写（导入素材1.log/粗选跟踪1.log…，序号不定，靠
+// 前缀扫），旧 C++ 按旧映射写（导入.log/粗选.log/loader.log）。
+QStringList legacyLogNames(const QString &windowKey) {
+    if (windowKey == QStringLiteral("loader"))
+        return {QStringLiteral("导入"), QStringLiteral("loader")};
+    if (windowKey == QStringLiteral("select"))
+        return {QStringLiteral("粗选")};
+    return {};
 }
 
 // 日志目录：和桥写的是同一个（appDir/logs）。桥的 APP_DIR 是
@@ -37,9 +60,27 @@ QString logDir() {
 
 QString logFilePath(const QString &windowKey) {
     // 文件名用中文窗口名（和桥写的文件名一致）：logs/抠像.log。
-    // 中文名里没有 / \ : * ? " < > |，不用再处理。
-    return QDir(logDir()).filePath(windowName(windowKey)
-                                   + QStringLiteral(".log"));
+    // 净化规则和桥 error_log.py 一致：/ \ : * ? " < > | 换成 _，
+    // 万一中文名带了禁用字符，两边还是同一个文件。
+    QString name = windowName(windowKey);
+    for (QChar &c : name)
+        if (QStringLiteral("/\\:*?\"<>|").contains(c))
+            c = QLatin1Char('_');
+    return QDir(logDir()).filePath(name + QStringLiteral(".log"));
+}
+
+QStringList readLines(const QString &path) {
+    QStringList lines;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+        return lines;
+    for (const QString &raw :
+         QString::fromUtf8(file.readAll()).split('\n')) {
+        const QString line = raw.trimmed();
+        if (!line.isEmpty())
+            lines.append(line);
+    }
+    return lines;
 }
 
 }  // namespace
@@ -114,18 +155,29 @@ int errorCount(const QString &windowKey) {
 }
 
 QStringList errorLines(const QString &windowKey) {
+    // 主文件（统一键）+ 旧版文件（节点名/旧映射名）合并读，
+    // 按行去重。旧文件只读不写，新错都进主文件。
+    QStringList paths{logFilePath(windowKey)};
+    for (const QString &legacy : legacyLogNames(windowKey)) {
+        const QString path =
+            QDir(logDir()).filePath(legacy + QStringLiteral(".log"));
+        if (!paths.contains(path))
+            paths.append(path);
+    }
+    // 旧桥按节点名写：<中文类型名><序号>.log，如抠像1.log。
+    const QString prefix = windowName(windowKey);
+    const QStringList siblings = QDir(logDir()).entryList(
+        {prefix + QStringLiteral("*.log")}, QDir::Files, QDir::Name);
+    for (const QString &sibling : siblings) {
+        const QString path = QDir(logDir()).filePath(sibling);
+        if (!paths.contains(path))
+            paths.append(path);
+    }
     QStringList lines;
-    QFile file(logFilePath(windowKey));
-    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        return lines;
-    }
-    const QString text = QString::fromUtf8(file.readAll());
-    for (const QString &raw : text.split('\n')) {
-        const QString line = raw.trimmed();
-        if (!line.isEmpty()) {
-            lines.append(line);
-        }
-    }
+    for (const QString &path : paths)
+        for (const QString &line : readLines(path))
+            if (!lines.contains(line))
+                lines.append(line);
     return lines;
 }
 

@@ -35,11 +35,17 @@ import shutil
 import numpy as np
 
 import color_math
-from common import BridgeError, _as_bool, _as_float, _as_int, _check_str
+from common import (
+    BridgeError, _as_bool, _as_float, _as_int, _check_str,
+    _merged_node_params)
 from node_outputs import build_outputs, require_out_dir
-from task_control import _check_stop, emit_progress
+from task_control import _check_stop, _set_partial, emit_progress
 
 MISSING_MODES = ("fail", "hold_previous", "output_black", "wait")
+# 总帧数上限：100 万帧约 11 小时@25fps，正常素材远用不到。
+# 没有上限时 Global 填 1e8 会拼 1 亿长的列表卡死、停止也打不断
+# （映射阶段没有停止检查点）。超了当场中文报错，不硬拼。
+MAX_TOTAL_FRAMES = 1000000
 LOADER_KEYS = ("trim_in", "trim_out", "global_in", "global_out",
                "hold_first", "hold_last", "loop", "reverse",
                "missing_frames", "make_alpha_solid", "invert_alpha",
@@ -56,7 +62,13 @@ def has_loader_params(params):
                 "missing_frames": "fail", "make_alpha_solid": False,
                 "invert_alpha": False, "post_multiply": False,
                 "remove_curve": False, "pixel_aspect": 1.0, "depth": 8}
-    nested = params.get("node_params") or {}
+    nested = params.get("node_params")
+    if nested is not None and not isinstance(nested, dict):
+        raise BridgeError(
+            "PARAM_INVALID",
+            "node_params 必须是参数对象，收到的是：%r。"
+            "检查工程文件/调用方传参。" % (nested,))
+    nested = nested or {}
     for key, default in defaults.items():
         value = params.get(key, nested.get(key, default))
         if value != default:
@@ -65,13 +77,7 @@ def has_loader_params(params):
 
 
 def _merged(params):
-    merged = {}
-    if isinstance(params.get("node_params"), dict):
-        merged.update(params["node_params"])
-    for key, value in params.items():
-        if key != "node_params":
-            merged[key] = value
-    return merged
+    return _merged_node_params(params)
 
 
 def parse_loader_params(params):
@@ -118,6 +124,21 @@ def parse_loader_params(params):
         raise BridgeError("PARAM_INVALID",
                           "Global 结束帧 %d 比起始帧 %d 还小。"
                           % (out["global_out"], out["global_in"]))
+    if out["global_out"] >= 0 and (
+            out["global_out"] - out["global_in"] + 1 > MAX_TOTAL_FRAMES):
+        raise BridgeError(
+            "PARAM_INVALID",
+            "Global 范围太长：要 %d 帧，超过上限 %d 帧"
+            "（约 11 小时@25fps）。检查 Global 起始/结束帧是不是填错了，"
+            "缩短范围再跑。"
+            % (out["global_out"] - out["global_in"] + 1,
+               MAX_TOTAL_FRAMES))
+    if out["hold_first"] + out["hold_last"] > MAX_TOTAL_FRAMES:
+        raise BridgeError(
+            "PARAM_INVALID",
+            "定格首尾帧太多：首 %d + 尾 %d，超过总帧数上限 %d 帧。"
+            "检查 Hold First/Last 是不是填错了。"
+            % (out["hold_first"], out["hold_last"], MAX_TOTAL_FRAMES))
     if out["depth"] not in (8, 16, 32):
         raise BridgeError("PARAM_INVALID",
                           "位深只能是 8 / 16 / 32，收到的是：%d" % out["depth"])
@@ -139,6 +160,12 @@ def map_frame_indices(source_count, lp):
     （段不够长时）；源文件缺号由调用方按同一策略处理。"""
     if source_count <= 0:
         raise BridgeError("NO_FRAME_DIR", "源序列一帧都没有，没法导入。")
+    if source_count > MAX_TOTAL_FRAMES:
+        raise BridgeError(
+            "PARAM_INVALID",
+            "源序列有 %d 帧，超过上限 %d 帧。检查素材/帧号范围"
+            "是不是选错了（比如帧号从 0 跳到一亿）。"
+            % (source_count, MAX_TOTAL_FRAMES))
     trim_in = lp["trim_in"]
     if trim_in >= source_count:
         raise BridgeError("PARAM_INVALID",
@@ -147,21 +174,41 @@ def map_frame_indices(source_count, lp):
     trim_out = lp["trim_out"]
     if trim_out < 0 or trim_out >= source_count:
         trim_out = source_count - 1
+    segment_len = trim_out - trim_in + 1
+    total_wanted = (lp["global_out"] - lp["global_in"] + 1
+                    if lp["global_in"] >= 0 else None)
+    # 先算总量再拼列表：段+定格（或 Global 总长）超上限当场拦，
+    # 别拼到一半卡死。Global 截断时实际输出以 Global 为准。
+    planned = total_wanted if total_wanted is not None else (
+        segment_len + lp["hold_first"] + lp["hold_last"])
+    if planned > MAX_TOTAL_FRAMES:
+        raise BridgeError(
+            "PARAM_INVALID",
+            "导入总帧数太多：要输出 %d 帧，超过上限 %d 帧"
+            "（约 11 小时@25fps）。检查 Trim/Global/Hold "
+            "是不是填错了，缩短范围再跑。"
+            % (planned, MAX_TOTAL_FRAMES))
+    _check_stop("导入素材")
     segment = list(range(trim_in, trim_out + 1))
     if lp["reverse"]:
         segment.reverse()
-    sequence = [segment[0]] * lp["hold_first"] + segment \
-        + [segment[-1]] * lp["hold_last"]
+    # Global 截断时只拼需要的头：Hold 填一亿、Global 只要 10 帧，
+    # 也不能先拼一亿长的定格列表再截。
+    limit = total_wanted if total_wanted is not None else planned
+    sequence = [segment[0]] * min(lp["hold_first"], limit)
+    if len(sequence) < limit:
+        sequence += segment[:limit - len(sequence)]
+    if len(sequence) < limit:
+        sequence += [segment[-1]] * min(
+            lp["hold_last"], limit - len(sequence))
     if lp["global_in"] >= 0:
         total = lp["global_out"] - lp["global_in"] + 1
         if len(sequence) > total:
             sequence = sequence[:total]
         elif len(sequence) < total:
             if lp["loop"]:
-                base = sequence[:]
-                while len(sequence) < total:
-                    sequence.extend(base)
-                sequence = sequence[:total]
+                repeats = (total + len(sequence) - 1) // len(sequence)
+                sequence = (sequence * repeats)[:total]
             elif lp["missing_frames"] == "hold_previous":
                 sequence += [sequence[-1]] * (total - len(sequence))
             elif lp["missing_frames"] == "output_black":
@@ -226,6 +273,13 @@ def _expand_with_gaps(pattern):
     if not by_number:
         return []
     lo, hi = min(by_number), max(by_number)
+    if hi - lo + 1 > MAX_TOTAL_FRAMES:
+        raise BridgeError(
+            "PARAM_INVALID",
+            "输入序列帧号跨度太大：第 %d 帧到第 %d 帧共 %d 帧，"
+            "超过上限 %d 帧。中间大段缺号没法补，检查素材文件夹"
+            "是不是混进了帧号离谱的文件。"
+            % (lo, hi, hi - lo + 1, MAX_TOTAL_FRAMES))
     return [by_number.get(n) for n in range(lo, hi + 1)]
 
 
@@ -234,7 +288,9 @@ def _resolve_missing(sequence, source_files, lp):
     返回 [(源文件或 None=黑帧), ...]。"""
     resolved = []
     last_good = None
-    for src_index in sequence:
+    for pos, src_index in enumerate(sequence):
+        if pos % 4096 == 0:
+            _check_stop("导入素材")
         if src_index is None:
             resolved.append(None)
             continue
@@ -263,7 +319,22 @@ def _resolve_missing(sequence, source_files, lp):
     return resolved
 
 
-def _transform_frame(src, dest, lp, black_size):
+def _verify_frame(path):
+    """验一帧完整性（真解码一遍）：坏帧不能无变换直接 copyfile
+    直通假成功，下游才炸。返回尺寸。"""
+    try:
+        from PIL import Image
+        with Image.open(path) as img:
+            img.load()
+            return img.size
+    except Exception as e:
+        raise BridgeError(
+            "SEQUENCE_FRAME_CORRUPT",
+            "这帧图片读不出来，文件可能坏了：%s\n%s\n"
+            "重新导入素材，或把坏帧补齐再跑。" % (path, e))
+
+
+def _transform_frame(src, dest, lp, black_size, verified=False):
     """拷/变换一帧到 dest。无变换时直接拷文件（快、无损）；
     有 Alpha/曲线/像素比变换时走 PIL+numpy。返回 clipped 比例。"""
     needs_pixels = (lp["make_alpha_solid"] or lp["invert_alpha"]
@@ -275,6 +346,8 @@ def _transform_frame(src, dest, lp, black_size):
         Image.new("RGBA", (width, height), (0, 0, 0, 0)).save(dest)
         return 0.0
     if not needs_pixels:
+        if not verified:
+            _verify_frame(src)
         shutil.copyfile(src, dest)
         return 0.0
     from PIL import Image
@@ -316,6 +389,17 @@ def apply_loader(params, source_files, out_dir, node_id=""):
                           "源序列一帧都找不到，检查素材路径。")
     sequence = map_frame_indices(len(source_files), lp)
     resolved = _resolve_missing(sequence, source_files, lp)
+    # 写之前把要用到的源帧逐个验完整性（去重，Loop/Hold 重复帧
+    # 只验一次）：中间坏帧以前无变换直接拷过去假成功；先验完
+    # 再清旧输出/动笔，坏帧时不留半截、也不毁旧结果。
+    black_size = None
+    for path in dict.fromkeys(p for p in resolved if p is not None):
+        _check_stop("导入素材")
+        size = _verify_frame(path)
+        if black_size is None:
+            black_size = size
+    _set_partial(out_dir=out_dir, node_id=node_id,
+                 written=0, total=len(resolved))
     os.makedirs(out_dir, exist_ok=True)
     for name in os.listdir(out_dir):
         if re.fullmatch(r"frame_\d+\.png", name):
@@ -323,23 +407,16 @@ def apply_loader(params, source_files, out_dir, node_id=""):
                 os.remove(os.path.join(out_dir, name))
             except OSError:
                 pass
-    black_size = None
-    for path in resolved:
-        if path is not None:
-            try:
-                from PIL import Image
-                with Image.open(path) as img:
-                    black_size = img.size
-            except Exception:
-                black_size = None
-            break
     written = []
     clipped_total = 0.0
     for index, src in enumerate(resolved):
         _check_stop("导入素材")
         dest = os.path.join(out_dir, "frame_%04d.png" % index)
-        clipped_total += _transform_frame(src, dest, lp, black_size)
+        clipped_total += _transform_frame(src, dest, lp, black_size,
+                                          verified=True)
         written.append(dest)
+        _set_partial(out_dir=out_dir, node_id=node_id,
+                     written=len(written), total=len(resolved))
         emit_progress("导入素材", index + 1, len(resolved), node_id)
     warnings = []
     if lp["loop"] and lp["global_in"] < 0:

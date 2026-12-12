@@ -17,9 +17,11 @@ import os
 import numpy as np
 
 from color_nodes import _merged_params, _read_frame, _write_frame
-from common import BridgeError, _as_bool, _as_float, _as_int, _check_str, _expand_pattern
+from common import (
+    BridgeError, _as_bool, _as_float, _as_int,
+    _check_frame_numbers_match, _check_str, _expand_pattern)
 from node_outputs import build_outputs, require_out_dir
-from task_control import _check_stop, emit_progress
+from task_control import _check_stop, _set_partial, emit_progress
 
 OPERATORS = ("over", "in", "atop", "xor", "plus", "screen", "multiply")
 
@@ -100,6 +102,50 @@ def composite(bg_rgb, bg_alpha, fg_rgb, fg_alpha, operator, gain):
     return out_rgb, np.clip(out_a, 0.0, 1.0)
 
 
+def _preflight_merge_sizes(bg_files, mask_files):
+    """写之前对尺寸：背景中途变尺寸、效果蒙版尺寸不符，都要在
+    动笔前中文报错（以前边写边炸英文广播错、留半截输出）。
+    前景尺寸可以和背景不同（按 offset 贴画布是合成语义）。"""
+    from PIL import Image
+    size = None
+    for index, src in enumerate(bg_files):
+        try:
+            with Image.open(src) as img:
+                wh = img.size
+                img.verify()
+        except Exception as e:
+            raise BridgeError(
+                "SEQUENCE_FRAME_CORRUPT",
+                "背景第 %d 帧图片读不出来，文件可能坏了：%s\n%s"
+                % (index, src, e))
+        if size is None:
+            size = (wh[1], wh[0])
+        elif (wh[1], wh[0]) != size:
+            raise BridgeError(
+                "SEQUENCE_FRAME_MISMATCH",
+                "背景序列帧尺寸不一致：第 %d 帧是 %dx%d，前面的是 "
+                "%dx%d。检查背景口接的素材，别混不同尺寸的帧。"
+                % (index, wh[0], wh[1], size[1], size[0]))
+        if mask_files is not None:
+            try:
+                with Image.open(mask_files[index]) as img:
+                    mask_wh = img.size
+                    img.verify()
+            except Exception as e:
+                raise BridgeError(
+                    "SEQUENCE_FRAME_CORRUPT",
+                    "效果蒙版第 %d 帧图片读不出来，文件可能坏了：%s\n%s"
+                    % (index, mask_files[index], e))
+            if mask_wh != (size[1], size[0]):
+                raise BridgeError(
+                    "SEQUENCE_FRAME_MISMATCH",
+                    "效果蒙版尺寸和背景对不上：第 %d 帧蒙版是 %dx%d，"
+                    "背景是 %dx%d，没法逐帧限制合成区域。检查蓝口接的"
+                    "是不是同一段素材、尺寸是不是一致。"
+                    % (index, mask_wh[0], mask_wh[1], size[1], size[0]))
+    return size
+
+
 def do_merge(params):
     params = _merged_params(params)
     operator = params.get("operator", "over")
@@ -129,22 +175,62 @@ def do_merge(params):
                 "PARAM_INVALID",
                 "效果蒙版有 %d 帧，背景有 %d 帧，帧数对不上。"
                 % (len(mask_files), len(bg_files)))
+    # 帧数相等不够：帧号错位（背景 0000-0002、前景 0001-0003）
+    # 也会逐帧配错；中间缺号同理。先查帧号连续且三路一致。
+    pairs = [("背景序列", bg_files, params.get("background_pattern")),
+             ("前景序列", fg_files, params.get("foreground_pattern"))]
+    if mask_files is not None:
+        pairs.append(("效果蒙版序列", mask_files,
+                      params.get("effect_mask_pattern")))
+    _check_frame_numbers_match(pairs)
     out_dir = require_out_dir(params)
     node_id = params.get("node_id", "")
+    size = _preflight_merge_sizes(bg_files, mask_files)
     written = []
-    size = None
+    _set_partial(out_dir=out_dir, node_id=node_id,
+                 written=0, total=len(bg_files))
+    try:
+        return _merge_frames(params, bg_files, fg_files, mask_files,
+                             out_dir, node_id, size, written,
+                             operator, gain, offset_x, offset_y,
+                             invert_mask)
+    except BridgeError as e:
+        if e.code == "SEQUENCE_FRAME_MISMATCH":
+            for path in written:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        raise
+
+
+def _merge_frames(params, bg_files, fg_files, mask_files, out_dir,
+                  node_id, size, written, operator, gain, offset_x,
+                  offset_y, invert_mask):
     for index in range(len(bg_files)):
         _check_stop("合成")
         bg_rgb, bg_alpha = _read_frame(bg_files[index])
         fg_rgb, fg_alpha = _read_frame(fg_files[index])
-        if size is None:
-            size = bg_rgb.shape[:2]
+        if bg_rgb.shape[:2] != size:
+            raise BridgeError(
+                "SEQUENCE_FRAME_MISMATCH",
+                "背景序列帧尺寸不一致：第 %d 帧是 %dx%d，前面的是 "
+                "%dx%d。检查背景口接的素材。"
+                % (index, bg_rgb.shape[1], bg_rgb.shape[0],
+                   size[1], size[0]))
         placed_rgb, placed_alpha = _place(fg_rgb, fg_alpha, size,
                                           offset_x, offset_y)
         out_rgb, out_alpha = composite(bg_rgb, bg_alpha, placed_rgb,
                                        placed_alpha, operator, gain)
         if mask_files is not None:
             mask_rgb, _ = _read_frame(mask_files[index])
+            if mask_rgb.shape[:2] != size:
+                raise BridgeError(
+                    "SEQUENCE_FRAME_MISMATCH",
+                    "效果蒙版尺寸和背景对不上：第 %d 帧蒙版是 %dx%d，"
+                    "背景是 %dx%d，没法逐帧限制合成区域。"
+                    % (index, mask_rgb.shape[1], mask_rgb.shape[0],
+                       size[1], size[0]))
             weight = (mask_rgb @ np.array([0.2126, 0.7152, 0.0722]))
             if invert_mask:
                 weight = 1.0 - weight
@@ -156,6 +242,8 @@ def do_merge(params):
         dest = os.path.join(out_dir, "frame_%04d.png" % index)
         _write_frame(dest, out_rgb, out_alpha)
         written.append(dest)
+        _set_partial(out_dir=out_dir, node_id=node_id,
+                     written=len(written), total=len(bg_files))
         emit_progress("合成", index + 1, len(bg_files), node_id)
     return {
         "node_id": node_id, "out_dir": out_dir,

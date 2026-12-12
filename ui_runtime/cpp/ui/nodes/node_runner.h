@@ -64,9 +64,10 @@ private:
 
     Upstream upstreamFor(const NodeInstance &node,
                          const QString &portId) const;
-    // 校验必填输入口：没连/上游没跑/脏/失败/结果缺路 → 中文原因。
+    // 校验必填输入口：没连/上游没跑/脏/失败/结果缺路/缺帧 → 中文
+    // 原因；查出上游缺帧时把上游标脏（非 const 就是为这个）。
     QString validateInputs(const NodeInstance &node,
-                           QHash<QString, Upstream> *inputs) const;
+                           QHash<QString, Upstream> *inputs);
     bool buildParams(const NodeInstance &node,
                      const QHash<QString, Upstream> &inputs,
                      QString *method, QJsonObject *params,

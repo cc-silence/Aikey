@@ -9,6 +9,7 @@
 #include "../windows/mattebox_shortcuts.h"
 #include <QAbstractSpinBox>
 #include <QApplication>
+#include <QEvent>
 #include <QLineEdit>
 #include <QShortcut>
 #include <QHBoxLayout>
@@ -66,11 +67,12 @@ protected:
             }
             return qRound(frame * (w - 1.0) / (m_total - 1));
         };
-        // 范围底色：入/出点之间浅蓝，之外暗灰。
+        // 范围底色：入/出点之间浅蓝，之外暗灰。浅色主题下蓝要
+        // 更实一点，不然白底上几乎看不出范围（审计实测）。
         const int inX = frameToX(qBound(0, m_in, m_total - 1));
         const int outX = frameToX(qBound(0, m_out, m_total - 1));
         painter.fillRect(QRect(inX, 0, outX - inX + 1, h),
-                         QColor(47, 125, 225, 60));
+                         QColor(47, 125, 225, Theme::dark ? 60 : 95));
         // 刻度：帧号每隔一段标一个，间距按宽度自适应（约 70 像素一个号）。
         int step = 1;
         for (const int cand : {1, 5, 10, 25, 50, 100, 250, 500}) {
@@ -79,8 +81,11 @@ protected:
                 break;
             }
         }
-        painter.setPen(Theme::dark ? QColor(150, 150, 150)
-                                   : Theme::secondaryTextColor());
+        // 浅色主题刻度/帧号用正文色不用次要色：次要灰在白底+
+        // 浅蓝范围上近乎不可见（审计实测），对比度要跟主题走。
+        const QColor tickColor = Theme::dark ? QColor(150, 150, 150)
+                                             : Theme::text;
+        painter.setPen(tickColor);
         QFont font = painter.font();
         font.setPixelSize(11);
         painter.setFont(font);
@@ -89,8 +94,7 @@ protected:
             // 标尺刻度、入/出点线、播放头都走 PixelPaint::line：
             // 页面不准自己写 QPen/drawLine。
             PixelPaint::line(painter, QPointF(x, h - 8), QPointF(x, h),
-                             Theme::dark ? QColor(150, 150, 150)
-                                         : Theme::secondaryTextColor(), 1);
+                             tickColor, 1);
             painter.drawText(QRect(x + 3, 2, 60, 14), Qt::AlignLeft | Qt::AlignTop,
                              QString::number(f));
         }
@@ -107,6 +111,9 @@ protected:
         painter.setPen(Theme::dark ? Qt::white : Theme::text);
         painter.drawText(QRect(qBound(0, px - 24, w - 48), 2, 48, 14),
                          Qt::AlignCenter, QString::number(m_frame));
+        // 底边分隔线：浅色下把标尺和下面一行分开，不然白底连成一片。
+        PixelPaint::line(painter, QPointF(0, h - 1), QPointF(w, h - 1),
+                         Theme::divider, 1);
     }
     void mousePressEvent(QMouseEvent *event) override {
         if (m_total <= 1) {
@@ -198,7 +205,11 @@ TimelineBar::TimelineBar(QWidget *parent) : QWidget(parent) {
     // 用 Theme::dp 而不是写死像素：Windows 上 125%/150% 缩放时
     // 跟着模板的界面缩放走，框不会被系统缩放压扁。
     m_inSpin->setMinimumWidth(Theme::dp(72));
-    m_inSpin->setToolTip(tr("渲染范围起点（入点）：播放、抠像都从这里开始。"));
+    m_inSpin->setToolTip(tr("渲染范围起点（入点）：播放、抠像都从这里开始。"
+                            "点一下全选，直接打数字，回车/点别处才生效。"));
+    m_inSpin->installEventFilter(this);
+    if (m_inSpin->focusProxy())
+        m_inSpin->focusProxy()->installEventFilter(this);
     connect(m_inSpin, QOverload<int>::of(&QSpinBox::valueChanged), this,
             [this](int value) {
                 if (value != m_in) {
@@ -213,7 +224,11 @@ TimelineBar::TimelineBar(QWidget *parent) : QWidget(parent) {
     m_outSpin->setKeyboardTracking(false);  // 同入点：打字别被钳制吃数字
     m_outSpin->setRange(0, 0);
     m_outSpin->setMinimumWidth(Theme::dp(72));  // 同入点：第 4 轮防 299 被截断。
-    m_outSpin->setToolTip(tr("渲染范围终点（出点）：播放、抠像到这里停。"));
+    m_outSpin->setToolTip(tr("渲染范围终点（出点）：播放、抠像到这里停。"
+                             "点一下全选，直接打数字，回车/点别处才生效。"));
+    m_outSpin->installEventFilter(this);
+    if (m_outSpin->focusProxy())
+        m_outSpin->focusProxy()->installEventFilter(this);
     connect(m_outSpin, QOverload<int>::of(&QSpinBox::valueChanged), this,
             [this](int value) {
                 if (value != m_out) {
@@ -222,6 +237,11 @@ TimelineBar::TimelineBar(QWidget *parent) : QWidget(parent) {
                 }
             });
     row->addWidget(m_outSpin);
+    // 当前帧数字读数：标尺顶上播放头帧号太小/会被刻度号盖，
+    // 下行空间够，放一个“第 X / 共 Y 帧”一眼看清停在哪帧。
+    m_frameLabel = new QLabel(this);
+    m_frameLabel->setToolTip(tr("当前帧 / 总帧数"));
+    row->addWidget(m_frameLabel);
     row->addStretch();
     // 运输按钮（只有一套，不重复）：跳到范围开头 / 上一帧 / 播放 /
     // 下一帧 / 跳到范围结尾 / 循环。第 4 轮：全是模板 ActionButton，
@@ -345,19 +365,46 @@ ActionButton *TimelineBar::makeTransportButton(
     return new ActionButton(action, QString(), 0, this, appearance);
 }
 
+bool TimelineBar::eventFilter(QObject *watched, QEvent *event) {
+    if (event->type() == QEvent::FocusIn) {
+        // 获焦全选（延迟一拍，等点击定位光标的默认处理跑完再选，
+        // 不然鼠标点下去又把选区冲掉）。
+        for (NumberInput *spin : {m_inSpin, m_outSpin}) {
+            if (spin && (watched == spin || watched == spin->focusProxy())) {
+                QTimer::singleShot(0, spin, [spin] { spin->selectAll(); });
+            }
+        }
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
 void TimelineBar::updateLabels() {
-    // 第 4 轮：帧号 / 帧率 / 时间码 / 蓝色帧号 pill 全删了（CC 说“都不要了”），
-    // 这里只同步刻度尺和入/出点数字框。帧号还在刻度尺顶上显示。
     if (auto *ruler = static_cast<TimelineRuler *>(m_ruler)) {
         ruler->setValues(m_total, m_frame, m_in, m_out);
+    }
+    if (m_frameLabel) {
+        m_frameLabel->setText(
+            m_total > 0
+                ? tr("第 %1 / 共 %2 帧").arg(m_frame).arg(m_total)
+                : tr("还没有帧"));
     }
     if (m_inSpin) {
         const QSignalBlocker blockIn(m_inSpin);
         const QSignalBlocker blockOut(m_outSpin);
         m_inSpin->setRange(0, qMax(0, m_total - 1));
         m_outSpin->setRange(0, qMax(0, m_total - 1));
-        m_inSpin->setValue(m_in);
-        m_outSpin->setValue(m_out);
+        // 正在打字的框不回写：播放/切帧每帧都走 updateLabels，
+        // setValue 会把打了一半的多位数冲掉、光标跳走，看着像
+        // “逐字提交被钳”（审计实测；keyboardTracking 已关，
+        // 提交本身是回车/失焦才发生的，冲字的是这里）。
+        // 失焦/回车提交后 valueChanged 会再走 setRange 同步。
+        if (!m_inSpin->hasFocus()
+            && !(m_inSpin->focusProxy() && m_inSpin->focusProxy()->hasFocus()))
+            m_inSpin->setValue(m_in);
+        if (!m_outSpin->hasFocus()
+            && !(m_outSpin->focusProxy()
+                 && m_outSpin->focusProxy()->hasFocus()))
+            m_outSpin->setValue(m_out);
     }
 }
 

@@ -10,7 +10,8 @@
 桥只做三件事：校验结构（中文报错，说清哪错）、原子写盘（临时文件+
 改名，写一半断电不毁原工程）、打开时检查节点结果文件还在不在
 （不在的进 warnings 并把该节点状态标回 dirty，不假装结果还在）。
-图本身的语义校验（成环、端口兼容）在 C++ 图模型里，桥不重复一份。
+图语义校验 C++ 图模型做一份，桥在存/读时也做一道兜底（成环、
+假端口、重复输入口）：工程文件可能被手改/损坏，不能只靠界面。
 """
 from __future__ import annotations
 
@@ -29,10 +30,42 @@ KNOWN_NODE_TYPES = {
     "colorCorrector", "ocioColorSpace", "gamut", "colorSpace", "merge",
 }
 NODE_STATES = {"idle", "dirty", "running", "done", "failed", "paused"}
+# 与 C++ node_types.h 注册表一致（docs/NODE_DESIGN.md 节点表）：
+# 类型 -> (输入口, 输出口)。桥侧兜底查假端口/方向反/重复输入口。
+NODE_PORTS = {
+    "loader": ({"effect_mask"}, {"image", "alpha"}),
+    "select": ({"image", "mask", "effect_mask"}, {"mask"}),
+    "matte": ({"image", "mask", "effect_mask"}, {"fg", "alpha"}),
+    "refine": ({"image", "mask", "effect_mask"}, {"fg", "alpha"}),
+    "export": ({"fg", "alpha"}, {"image"}),
+    "colorCorrector": ({"image", "match_reference", "effect_mask",
+                        "match_mask"}, {"image"}),
+    "ocioColorSpace": ({"image", "effect_mask"}, {"image"}),
+    "gamut": ({"image", "effect_mask"}, {"image"}),
+    "colorSpace": ({"image", "effect_mask"}, {"image"}),
+    "merge": ({"background", "foreground", "effect_mask"}, {"image"}),
+}
 
 
 def _fail(message):
     raise BridgeError("PROJECT_INVALID", message)
+
+
+def _check_finite(value, where):
+    """工程里不许有 NaN/无穷大：json.dumps 默认会写出字面 NaN，
+    存出来是坏工程（严格 JSON 解析器读不了）。保存前/打开后都查，
+    指明是哪个字段。"""
+    import math
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            _fail("工程里有非有限数字（NaN/无穷大）：%s 是 %r。"
+                  "把这个参数改成正常数字再保存。" % (where, value))
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _check_finite(item, "%s.%s" % (where, key))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _check_finite(item, "%s[%d]" % (where, index))
 
 
 def validate_project(project):
@@ -49,6 +82,7 @@ def validate_project(project):
     if version > PROJECT_VERSION:
         _fail("工程文件是新版本（v%d）存的，这个 MatteBox 只认到 v%d。"
               "升级 MatteBox 再打开，别用旧版硬开。" % (version, PROJECT_VERSION))
+    _check_finite(project, "project")
     graph = project.get("graph")
     if not isinstance(graph, dict):
         _fail("工程文件里没有 graph（节点图），文件可能损坏。")
@@ -56,6 +90,7 @@ def validate_project(project):
     if not isinstance(nodes, list):
         _fail("工程文件的 graph.nodes 必须是列表。")
     node_ids = set()
+    node_types = {}
     for index, node in enumerate(nodes):
         if not isinstance(node, dict):
             _fail("第 %d 个节点不是对象，工程文件损坏。" % (index + 1))
@@ -67,6 +102,7 @@ def validate_project(project):
                   "没法打开。" % node_id)
         node_ids.add(node_id)
         node_type = node.get("type")
+        node_types[node_id] = node_type
         if node_type not in KNOWN_NODE_TYPES:
             _fail("节点「%s」的类型不认识：%r。这个工程可能是新版本"
                   "MatteBox 存的（有新节点类型），升级后再打开。"
@@ -99,6 +135,7 @@ def validate_project(project):
                 and isinstance(w.get("y"), (int, float))
                 for w in waypoints):
             _fail("第 %d 条连线的折点（waypoints）格式不对。" % (index + 1))
+    _validate_connections(connections, node_types)
     frames = graph.get("frames") or []
     if not isinstance(frames, list):
         _fail("工程文件的 graph.frames（框）必须是列表。")
@@ -112,6 +149,75 @@ def validate_project(project):
     return project
 
 
+def _validate_connections(connections, node_types):
+    """桥侧图语义兜底：假端口、方向反、自连、重复线、同一输入口
+    接两条线、成环——任一命中都 PROJECT_INVALID 中文说明。
+    （端口类型兼容的细规则在 C++ 图模型，这里不重复那一份。）"""
+    seen_inputs = {}
+    seen_lines = set()
+    edges = {}
+    for index, conn in enumerate(connections):
+        from_node, to_node = conn["from_node"], conn["to_node"]
+        from_port, to_port = conn["from_port"], conn["to_port"]
+        if from_node == to_node:
+            _fail("第 %d 条连线把节点「%s」连回了自己（自连），"
+                  "工程文件损坏。" % (index + 1, from_node))
+        from_type, to_type = node_types[from_node], node_types[to_node]
+        if from_port not in NODE_PORTS[from_type][1]:
+            _fail("第 %d 条连线的出发口不对：节点「%s」（%s）没有"
+                  "输出口「%s」（输出口只有：%s）。工程文件可能损坏"
+                  "或被手改过。"
+                  % (index + 1, from_node, from_type, from_port,
+                     "、".join(sorted(NODE_PORTS[from_type][1]))))
+        if to_port not in NODE_PORTS[to_type][0]:
+            _fail("第 %d 条连线的到达口不对：节点「%s」（%s）没有"
+                  "输入口「%s」（输入口只有：%s）。工程文件可能损坏"
+                  "或被手改过。"
+                  % (index + 1, to_node, to_type, to_port,
+                     "、".join(sorted(NODE_PORTS[to_type][0]))))
+        line = (from_node, from_port, to_node, to_port)
+        if line in seen_lines:
+            _fail("有重复连线：%s.%s → %s.%s 出现了两次，"
+                  "工程文件损坏。" % line)
+        seen_lines.add(line)
+        target = (to_node, to_port)
+        if target in seen_inputs:
+            _fail("节点「%s」的输入口「%s」接了两条线（%s 和 %s），"
+                  "一个输入口只能接一条。工程文件损坏，删掉多余的"
+                  "连线再打开。"
+                  % (to_node, to_port, seen_inputs[target], from_node))
+        seen_inputs[target] = from_node
+        edges.setdefault(from_node, []).append(to_node)
+    # 成环检查（迭代 DFS，节点多也不爆递归）
+    WHITE, GRAY, BLACK = 0, 1, 2
+    color = {node_id: WHITE for node_id in node_types}
+    for start in node_types:
+        if color[start] != WHITE:
+            continue
+        stack = [(start, iter(edges.get(start, [])))]
+        color[start] = GRAY
+        path = [start]
+        while stack:
+            node, it = stack[-1]
+            advanced = False
+            for nxt in it:
+                if color[nxt] == GRAY:
+                    cycle = path[path.index(nxt):] + [nxt]
+                    _fail("节点图成环了：%s。环里的节点互相等对方的"
+                          "结果，跑不起来。删掉环里一条连线再打开。"
+                          % " → ".join(cycle))
+                if color[nxt] == WHITE:
+                    color[nxt] = GRAY
+                    stack.append((nxt, iter(edges.get(nxt, []))))
+                    path.append(nxt)
+                    advanced = True
+                    break
+            if not advanced:
+                color[node] = BLACK
+                stack.pop()
+                path.pop()
+
+
 def _result_warnings(project):
     """打开时查节点结果还在不在：done 节点的 outputs 路径没了就
     标回 dirty 并警告，不让界面拿着空槽当有结果。"""
@@ -123,14 +229,28 @@ def _result_warnings(project):
         missing = []
         for route, entry in outputs.items():
             if not isinstance(entry, dict):
+                missing.append(route)
                 continue
             files = entry.get("files") or []
-            if files and not os.path.isfile(files[0]):
+            if not isinstance(files, list) or not all(
+                    isinstance(f, str) for f in files):
+                missing.append(route)
+                continue
+            frame_count = entry.get("frame_count")
+            # 只查首帧不够：尾帧被删/帧数对不上时结果已经不完整，
+            # 还标 done 会让下游拿半截序列跑。首尾+帧数都查。
+            if (not files
+                    or not os.path.isfile(files[0])
+                    or not os.path.isfile(files[-1])
+                    or (isinstance(frame_count, int)
+                        and not isinstance(frame_count, bool)
+                        and frame_count != len(files))):
                 missing.append(route)
         if missing:
             node["state"] = "dirty"
             warnings.append(
-                "节点「%s」的结果文件不在了（%s），已标为需要重跑。"
+                "节点「%s」的结果文件不完整（%s：首/尾帧缺失或帧数"
+                "对不上），已标为需要重跑。"
                 % (node.get("name") or node["id"], "、".join(missing)))
     return warnings
 
@@ -144,7 +264,14 @@ def do_save_project(params):
     project = validate_project(params.get("project"))
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
-    text = json.dumps(project, ensure_ascii=False, indent=2)
+    try:
+        text = json.dumps(project, ensure_ascii=False, indent=2,
+                          allow_nan=False)
+    except ValueError:
+        raise BridgeError(
+            "PROJECT_INVALID",
+            "工程里有非有限数字（NaN/无穷大），存出来会是坏工程，"
+            "已取消保存。把参数改成正常数字再保存。")
     # 原子写：先写同目录临时文件，fsync 后改名覆盖。写一半断电/
     # 被杀，原工程还在。
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".mattebox-",
@@ -178,7 +305,10 @@ def do_load_project(params):
                           "移动/改名了。" % path)
     try:
         with open(path, "r", encoding="utf-8") as handle:
-            project = json.load(handle)
+            project = json.load(
+                handle,
+                parse_constant=lambda name: (_ for _ in ()).throw(
+                    ValueError("工程里有非有限数字 %s" % name)))
     except ValueError as e:
         raise BridgeError("PROJECT_INVALID",
                           "工程文件不是合法 JSON，读不出来：%s\n%s\n"

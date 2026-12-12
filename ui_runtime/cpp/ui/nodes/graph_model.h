@@ -56,6 +56,11 @@ struct NodeInstance {
     bool passThrough = false; // Fusion Pass Through（Ctrl+P，变暗不算）
     double progress = 0;      // 运行中进度 0..100（taskProgress 喂）
     QString lastError;        // 最近一次失败的中文原因
+    // 运行中被改参/改线波及的保险标记（不进工程文件）：markDirtyFrom
+    // 不能把 Running 直接改 Dirty（画布要显示运行中），先记在这里，
+    // 执行器收尾时凭它标 Dirty 不标 Done。正常路径有运行守卫拦改图，
+    // 这是漏网时的兜底，免得旧参数算出的结果被当成最新结果。
+    bool dirtyWhileRunning = false;
 
     const NodeTypeDef *type() const { return findNodeType(typeId); }
     bool hasResult() const { return !outputs.isEmpty(); }
@@ -161,6 +166,8 @@ public:
     // 上游改参/重跑后：本节点和全部下游标脏（已有结果保留显示，
     // 外观区分，手动点开始才重算，不自动算）。
     void markDirtyFrom(const QString &nodeId);
+    // 取走（并清掉）运行中被改的保险标记，执行器收尾时用。
+    bool consumeDirtyWhileRunning(const QString &nodeId);
     bool wouldCreateCycle(const QString &fromNode,
                           const QString &toNode) const;
 

@@ -1,6 +1,9 @@
 // 节点画布输入：命中测试、鼠标拖动状态机、滚轮档位缩放、快捷键。
 // 数值照规格：拖线吸附 30px、拉中点 90px 断、拉端点 32px 断、
-// 标题栏碰线容差 16、连线命中宽 12（屏幕像素，换算到场景）。
+// 标题栏碰线容差 16。连线命中半径 11 屏幕像素（原来 6，审计
+// 实测太难抓，放大到约 10-12；悬停时连线加粗+中点圆点，见
+// paintConnections）。端口命中半径 15 屏幕像素且优先于节点
+// 本体：抓端口边缘不再误拖节点，悬停端口放大高亮（见 paintNode）。
 #include "node_canvas.h"
 
 #include "node_geometry.h"
@@ -8,7 +11,9 @@
 #include <QHelpEvent>
 #include <QKeyEvent>
 #include <QMouseEvent>
+#include <QResizeEvent>
 #include "../controls/app_tool_tip.h"
+#include <QTimer>
 #include <QWheelEvent>
 #include <algorithm>
 
@@ -57,7 +62,7 @@ QString NodeCanvas::connectionAt(const QPointF &scenePos, QPointF *nearest,
                                  qreal *percent) const
 {
     QString bestId;
-    qreal bestDistance = 6 / m_zoom; // 命中宽 12 屏幕像素
+    qreal bestDistance = 11 / m_zoom; // 命中半径 11 屏幕像素
     for (const Connection &conn : m_model->connections()) {
         const NodeInstance *from = m_model->node(conn.fromNode);
         const NodeInstance *to = m_model->node(conn.toNode);
@@ -102,8 +107,9 @@ NodeCanvas::Hit NodeCanvas::hitTest(const QPointF &scenePos) const
             return hit;
         }
     }
-    // 端口。
-    const PortHit port = portAt(scenePos, 12 / m_zoom, true, true);
+    // 端口优先于节点本体，半径 15 屏幕像素：端口圆本身只有
+    // 7 场景半径，抓偏一点就拖走节点（审计实测），放大命中区。
+    const PortHit port = portAt(scenePos, 15 / m_zoom, true, true);
     if (port.valid()) {
         hit.kind = Hit::Port;
         hit.nodeId = port.nodeId;
@@ -599,8 +605,25 @@ void NodeCanvas::mouseReleaseEvent(QMouseEvent *event)
             notifyEdited();
         break;
     case DragMode::DragWire:
-        if (m_wireSnap.valid())
-            tryConnect(m_wireFrom, m_wireSnap);
+        if (m_wireSnap.valid()) {
+            tryConnect(m_wireFrom, m_wireSnap); // 失败原因在里面提示
+        } else {
+            // 没吸附上：看看是不是松在自己节点/同方向端口上——
+            // 吸附逻辑把这两种排除了，不查就会静默没反应。
+            // 松在空白处是取消连线，不打扰。
+            const PortHit near =
+                portAt(m_mouseScene, 30 / m_zoom, true, true);
+            if (near.valid() && near.nodeId == m_wireFrom.nodeId)
+                showStatus(QStringLiteral("连线失败：节点不能连到"
+                                          "自己身上。"),
+                           true);
+            else if (near.valid() && near.input == m_wireFrom.input)
+                showStatus(QStringLiteral(
+                               "连线失败：方向反了。输出口（右边）"
+                               "要接到输入口（左边），同方向的口"
+                               "接不上。"),
+                           true);
+        }
         m_wireSnap = {};
         break;
     case DragMode::Rewire: {
@@ -611,6 +634,15 @@ void NodeCanvas::mouseReleaseEvent(QMouseEvent *event)
             const bool moveFromEnd =
                 m_rewireByMidpoint ? !m_wireSnap.input : m_rewireFromEnd;
             rewireConnection(m_rewireConnectionId, moveFromEnd, m_wireSnap);
+        } else if (!m_rewireByMidpoint
+                   && portAt(m_mouseScene, 30 / m_zoom, true, true)
+                          .valid()) {
+            // 松在同方向端口上：改接方向反了，旧线保留并说清，
+            // 不当成拉远断线。
+            showStatus(QStringLiteral("改接失败：方向反了。输出口"
+                                      "（右边）要接到输入口（左边），"
+                                      "旧线保留。"),
+                       true);
         } else if (m_rewireByMidpoint && movedDistance > 90) {
             // 拉中点超过 90px 断线（孤儿折点随线一起清）。
             if (m_model->disconnect(m_rewireConnectionId)) {
@@ -721,6 +753,17 @@ void NodeCanvas::keyPressEvent(QKeyEvent *event)
         if (!m_activeNodeId.isEmpty())
             renameNodeInteractive(m_activeNodeId);
         return;
+    case Qt::Key_A:
+        if (ctrl) {
+            // Ctrl+A 全选节点（Fusion 习惯）；运行中也允许选，
+            // 只是不能改图，锁定检查上面没拦它。
+            QStringList all;
+            for (const NodeInstance &node : m_model->nodes())
+                all.append(node.id);
+            setSelection(all, all.isEmpty() ? QString() : all.first());
+            return;
+        }
+        break;
     case Qt::Key_C:
         if (ctrl) { copySelection(); return; }
         break;
@@ -772,6 +815,44 @@ void NodeCanvas::leaveEvent(QEvent *event)
 
 bool NodeCanvas::event(QEvent *event)
 {
+    if (event->type() == QEvent::Resize && m_model
+        && !m_model->nodes().isEmpty()) {
+        // 分隔条拖动/窗口缩放后节点面板变小：原来全部节点都看得见
+        // （已适配）、变小后被遮住时，停拖 250ms 后自动一键适配，
+        // 不遮住已适配内容（审计实测）。用户自己放大平移过的视图
+        // （原来就没全看见）不动，不抢他的视角。
+        auto *resize = static_cast<QResizeEvent *>(event);
+        const QSize oldSize = resize->oldSize();
+        if (oldSize.isValid() && oldSize != resize->size()) {
+            QRectF bounds;
+            for (const NodeInstance &node : m_model->nodes())
+                bounds = bounds.isNull()
+                    ? geometry::nodeRect(node)
+                    : bounds.united(geometry::nodeRect(node));
+            const QRectF viewBounds(
+                sceneToWidget(bounds.topLeft()),
+                QSizeF(bounds.width() * m_zoom, bounds.height() * m_zoom));
+            const bool fittedBefore =
+                QRectF(QPointF(0, 0), QSizeF(oldSize))
+                    .contains(viewBounds);
+            const bool fitsNow =
+                QRectF(QPointF(0, 0), QSizeF(resize->size()))
+                    .contains(viewBounds);
+            if (fittedBefore && !fitsNow) {
+                auto *timer = findChild<QTimer *>(
+                    QStringLiteral("canvasResizeFitTimer"));
+                if (!timer) {
+                    timer = new QTimer(this);
+                    timer->setObjectName(
+                        QStringLiteral("canvasResizeFitTimer"));
+                    timer->setSingleShot(true);
+                    connect(timer, &QTimer::timeout, this,
+                            [this] { fitView(); });
+                }
+                timer->start(250);  // 防抖：拖的过程中不反复 fit
+            }
+        }
+    }
     if (event->type() == QEvent::ToolTip && m_model) {
         auto *help = static_cast<QHelpEvent *>(event);
         const QPointF scenePos = widgetToScene(help->pos());

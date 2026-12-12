@@ -91,10 +91,13 @@ private:
                          int frame) const;
     // node_workspace_tools.cpp：工具栏/查看器交互/快捷键
     void setupToolsForNode(const NodeInstance *node);
+    // 任务运行中改图守卫：true = 已拦下并中文提示，调用方直接返回。
+    // 画布/参数栏已锁定，查看器打点/框选/画笔/拖放/选素材走这里拦。
+    bool guardRunning(const QString &action);
     void onToolActivated(const QString &id);
     void onToolChanged(const QString &id);
     void onPointClicked(const QPoint &pos, bool foreground);
-    void onMarqueeSelected(const QRect &rect);
+    bool onMarqueeSelected(const QRect &rect); // false = 没存（守卫/零面积）
     void onTrimapChanged();
     void onFilesDropped(const QStringList &paths);
     void chooseMaterial(bool sequenceFolder);

@@ -294,6 +294,8 @@ void GraphModel::setNodeState(const QString &nodeId, NodeState state,
 {
     if (NodeInstance *instance = node(nodeId)) {
         instance->state = state;
+        if (state == NodeState::Running)
+            instance->dirtyWhileRunning = false; // 新一轮从干净开始记
         instance->lastError = errorText;
         if (state != NodeState::Running)
             instance->progress = state == NodeState::Done ? 100 : 0;
@@ -650,11 +652,24 @@ void GraphModel::markDirtyFrom(const QString &nodeId)
     targets.prepend(nodeId);
     for (const QString &id : targets) {
         if (NodeInstance *instance = node(id)) {
-            if (instance->state != NodeState::Running)
+            if (instance->state == NodeState::Running
+                || instance->state == NodeState::Paused)
+                instance->dirtyWhileRunning = true; // 收尾标 Dirty
+            else
                 instance->state = NodeState::Dirty;
             emit nodeChanged(id);
         }
     }
+}
+
+bool GraphModel::consumeDirtyWhileRunning(const QString &nodeId)
+{
+    NodeInstance *instance = node(nodeId);
+    if (!instance)
+        return false;
+    const bool dirty = instance->dirtyWhileRunning;
+    instance->dirtyWhileRunning = false;
+    return dirty;
 }
 
 QJsonObject GraphModel::toJson() const
@@ -759,10 +774,19 @@ bool GraphModel::fromJson(const QJsonObject &graph, QString *error)
                                    .toBool();
         nodes.append(instance);
     }
+    // 连线语义校验：端口存在/方向、类型兼容、自连、重复线、单线
+    // 输入口被两条线占、成环。坏线直接拒绝打开并说清是哪条——
+    // 悄悄剔除会让工程打开后少线还不自知。校验全过才赋值给成员，
+    // 拒绝时当前图原样不动。
+    QHash<QString, const NodeInstance *> byId;
+    for (const NodeInstance &instance : nodes)
+        byId.insert(instance.id, &instance);
     QVector<Connection> connections;
-    for (const QJsonValue &value : graph.value(QStringLiteral("connections"))
-                                      .toArray()) {
-        const QJsonObject obj = value.toObject();
+    QHash<QString, bool> seenConnIds;
+    const QJsonArray savedConnections =
+        graph.value(QStringLiteral("connections")).toArray();
+    for (int i = 0; i < savedConnections.size(); ++i) {
+        const QJsonObject obj = savedConnections.at(i).toObject();
         Connection conn;
         conn.id = obj.value(QStringLiteral("id")).toString();
         conn.fromNode = obj.value(QStringLiteral("from_node")).toString();
@@ -772,9 +796,76 @@ bool GraphModel::fromJson(const QJsonObject &graph, QString *error)
         for (const QJsonValue &point
              : obj.value(QStringLiteral("waypoints")).toArray())
             conn.waypoints.append(pointFromJson(point));
-        if (!seen.contains(conn.fromNode) || !seen.contains(conn.toNode))
-            return fail(QStringLiteral("连线连到了不存在的节点：%1 → %2")
-                            .arg(conn.fromNode, conn.toNode));
+        const NodeInstance *source = byId.value(conn.fromNode);
+        const NodeInstance *target = byId.value(conn.toNode);
+        const QString line = QStringLiteral(
+                                 "第 %1 条连线「%2 的 %3 口 → %4 的 %5 口」")
+                                 .arg(i + 1)
+                                 .arg(source ? source->name : conn.fromNode,
+                                      conn.fromPort,
+                                      target ? target->name : conn.toNode,
+                                      conn.toPort);
+        auto badLine = [&](const QString &reason) {
+            return fail(QStringLiteral(
+                            "工程里的%1有问题：%2工程没打开，"
+                            "当前图不受影响。把这条线修好或删掉再打开。")
+                            .arg(line, reason));
+        };
+        if (conn.id.isEmpty() || seenConnIds.contains(conn.id))
+            return badLine(QStringLiteral("连线 id 为空或重复（%1）。")
+                               .arg(conn.id));
+        seenConnIds.insert(conn.id, true);
+        if (!source || !target)
+            return badLine(QStringLiteral("连到了不存在的节点。"));
+        if (conn.fromNode == conn.toNode)
+            return badLine(QStringLiteral("节点连到了自己身上。"));
+        const PortDef *out = source->type()->outputPort(conn.fromPort);
+        if (!out)
+            return badLine(QStringLiteral("「%1」没有这个输出口"
+                                          "（方向反了？左入右出）。")
+                               .arg(source->name));
+        const PortDef *in = target->type()->inputPort(conn.toPort);
+        if (!in)
+            return badLine(QStringLiteral("「%1」没有这个输入口"
+                                          "（方向反了？左入右出）。")
+                               .arg(target->name));
+        QString reason;
+        if (!portsCompatible(out->type, in->type, &reason))
+            return badLine(reason);
+        for (const Connection &existing : connections) {
+            if (existing.fromNode == conn.fromNode
+                && existing.fromPort == conn.fromPort
+                && existing.toNode == conn.toNode
+                && existing.toPort == conn.toPort)
+                return badLine(QStringLiteral("这条线在工程里重复了。"));
+            if (!in->multi && existing.toNode == conn.toNode
+                && existing.toPort == conn.toPort)
+                return badLine(
+                    QStringLiteral("「%1」的「%2」口是单线口，"
+                                   "已经被「%3」占了，一口不能接两条。")
+                        .arg(target->name, in->name,
+                             byId.value(existing.fromNode)->name));
+        }
+        // 成环：已接受的线里，从目标出发能走回源头就是环。
+        QStringList stack{conn.toNode};
+        QStringList visited;
+        bool cycle = false;
+        while (!stack.isEmpty() && !cycle) {
+            const QString current = stack.takeLast();
+            if (current == conn.fromNode) {
+                cycle = true;
+                break;
+            }
+            if (visited.contains(current))
+                continue;
+            visited.append(current);
+            for (const Connection &existing : connections)
+                if (existing.fromNode == current)
+                    stack.append(existing.toNode);
+        }
+        if (cycle)
+            return badLine(QStringLiteral("这样连成环了：下游又绕回"
+                                          "上游，没法算。"));
         connections.append(conn);
     }
     QVector<FrameBox> frames;

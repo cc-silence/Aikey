@@ -226,13 +226,37 @@ QWidget *buildSettingsBody(QWidget *parent) {
             auto *edit = new QKeySequenceEdit(table);
             edit->setKeySequence(sequence(a.id));
             edit->setToolTip(QCoreApplication::translate("MatteboxShortcuts", "点一下，直接按新键；按 Backspace 清空（不绑定）。"));
+            // keySequenceChanged 在按下修饰键时先发一个空序列
+            // （Ctrl 还没配主键），直接拿它写状态就会出现
+            // “改成 ，”的空键名（审计实测），还会把空键存下去。
+            // 空序列只提示“正在改键”不保存；非空才保存并显示
+            // 新键名。主动清空（Backspace）走 editingFinished，
+            // 那时读编辑框的真实序列，空 = 已清空。
             QObject::connect(edit, &QKeySequenceEdit::keySequenceChanged,
                              [a, status](const QKeySequence &seq) {
+                                 if (seq.isEmpty()) {
+                                     status->setText(
+                                         QCoreApplication::translate("MatteboxShortcuts", "正在改键：%1，按新键组合（Backspace 清空）。")
+                                             .arg(a.label));
+                                     return;
+                                 }
                                  setSequence(a.id, seq);
                                  status->setText(
                                      QCoreApplication::translate("MatteboxShortcuts", "已保存：%1 改成 %2，切一次页后生效。")
                                          .arg(a.label)
                                          .arg(seq.toString(QKeySequence::NativeText)));
+                             });
+            QObject::connect(edit, &QKeySequenceEdit::editingFinished,
+                             [a, status, edit] {
+                                 const QKeySequence seq = edit->keySequence();
+                                 setSequence(a.id, seq);
+                                 status->setText(
+                                     seq.isEmpty()
+                                         ? QCoreApplication::translate("MatteboxShortcuts", "已保存：%1 已清空（不绑定），切一次页后生效。")
+                                               .arg(a.label)
+                                         : QCoreApplication::translate("MatteboxShortcuts", "已保存：%1 改成 %2，切一次页后生效。")
+                                               .arg(a.label)
+                                               .arg(seq.toString(QKeySequence::NativeText)));
                              });
             table->setCellWidget(row, 2, edit);
             if (!a.defaultAlt.isEmpty()) {

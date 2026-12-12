@@ -70,6 +70,49 @@ QJsonObject sequenceEntry(const QStringList &files)
     return entry;
 }
 
+// 结果完整性校验：每一路 files 的帧数记录、首尾帧、每个文件都在
+// 才算完整。桥说成功但缺帧时返回中文原因，调用方标脏不标 Done。
+// fg/alpha 两路都在时帧数还得一致（精修单帧 alpha 除外：它只有
+// 1 帧、fg 是整段，那是正常形状，靠 stage 判断不在这里拦）。
+QString outputsProblem(const QJsonObject &outputs)
+{
+    QHash<QString, int> routeCounts;
+    for (auto it = outputs.begin(); it != outputs.end(); ++it) {
+        if (!it.value().isObject())
+            continue;
+        const QJsonObject entry = it.value().toObject();
+        if (!entry.contains(QStringLiteral("files")))
+            continue;
+        QStringList files;
+        for (const QJsonValue &value :
+             entry.value(QStringLiteral("files")).toArray())
+            files.append(value.toString());
+        if (files.isEmpty())
+            return QStringLiteral("「%1」这一路没有文件").arg(it.key());
+        const int declared =
+            entry.value(QStringLiteral("frame_count")).toInt(-1);
+        if (declared >= 0 && declared != files.size())
+            return QStringLiteral("「%1」记录 %2 帧，实际只有 %3 个文件")
+                .arg(it.key())
+                .arg(declared)
+                .arg(files.size());
+        for (int i = 0; i < files.size(); ++i)
+            if (!QFileInfo::exists(files.at(i)))
+                return QStringLiteral("「%1」第 %2 个文件不在了：%3")
+                    .arg(it.key())
+                    .arg(i)
+                    .arg(files.at(i));
+        routeCounts.insert(it.key(), files.size());
+    }
+    const int fg = routeCounts.value(QStringLiteral("fg"), -1);
+    const int alpha = routeCounts.value(QStringLiteral("alpha"), -1);
+    if (fg > 1 && alpha > 1 && fg != alpha)
+        return QStringLiteral("前景 %1 帧、Alpha %2 帧，对不上")
+            .arg(fg)
+            .arg(alpha);
+    return QString();
+}
+
 QStringList expandPattern(const QString &pattern)
 {
     // pattern 形如 /dir/alpha_%04d.png：按帧号从 0 往上数到断号为止
@@ -149,7 +192,7 @@ NodeRunner::Upstream NodeRunner::upstreamFor(const NodeInstance &node,
 }
 
 QString NodeRunner::validateInputs(
-    const NodeInstance &node, QHash<QString, Upstream> *inputs) const
+    const NodeInstance &node, QHash<QString, Upstream> *inputs)
 {
     const NodeTypeDef *type = node.type();
     if (!type)
@@ -181,11 +224,28 @@ QString NodeRunner::validateInputs(
                        "先点「%1」上的开始跑完它，再跑这个节点。")
                 .arg(from->name, stateText(from->state), node.name,
                      port.name);
-        if (!QFileInfo::exists(up.files.first()))
+        // 首帧/尾帧/帧数都查：只查首帧会把截断的序列当完整结果
+        // 喂下去，下游算到一半才崩。缺帧把上游标脏，提示重跑。
+        const int declared =
+            up.entry.value(QStringLiteral("frame_count")).toInt(-1);
+        QString missing;
+        if (declared >= 0 && declared != up.files.size())
+            missing = QStringLiteral("记录里 %1 帧，文件列表只有 %2 个")
+                          .arg(declared)
+                          .arg(up.files.size());
+        else if (!QFileInfo::exists(up.files.first()))
+            missing = QStringLiteral("首帧文件不在了：%1")
+                          .arg(up.files.first());
+        else if (!QFileInfo::exists(up.files.last()))
+            missing = QStringLiteral("尾帧文件不在了：%1")
+                          .arg(up.files.last());
+        if (!missing.isEmpty()) {
+            m_model->markDirtyFrom(from->id);
             return QStringLiteral(
-                       "上游「%1」的结果文件不在了：%2。先重跑「%1」，"
-                       "再跑「%3」。")
-                .arg(from->name, up.files.first(), node.name);
+                       "上游「%1」的结果缺帧（%2），已把它标脏。"
+                       "先重跑「%1」补全，再跑「%3」。")
+                .arg(from->name, missing, node.name);
+        }
     }
     return QString();
 }
@@ -201,7 +261,9 @@ bool NodeRunner::buildParams(const NodeInstance &node,
     for (const QString &key : bridgeParamBlocklist())
         p.remove(key);
     p[QStringLiteral("node_id")] = node.id;
-    p[QStringLiteral("window")] = node.name;
+    // 日志键统一：桥按 window 写 logs/<window>.log，导出按 typeId
+    // 经映射找同一文件，所以发中文类型名，不发节点名（抠像1）。
+    p[QStringLiteral("window")] = MatteBoxErrorLog::windowName(node.typeId);
     const QString outDir = nodeOutDir(node.id);
     p[QStringLiteral("out_dir")] = outDir;
 
@@ -599,7 +661,8 @@ void NodeRunner::onRequestFinished(int id, bool ok,
         m_stage = 2;
         QJsonObject params{
             {QStringLiteral("node_id"), nodeId},
-            {QStringLiteral("window"), node->name},
+            {QStringLiteral("window"),
+             MatteBoxErrorLog::windowName(node->typeId)},
             {QStringLiteral("alpha_pattern"),
              m_refineContext.value(QStringLiteral("alpha_pattern"))},
             {QStringLiteral("fg_pattern"),
@@ -681,13 +744,37 @@ void NodeRunner::finishRun(bool ok, const QJsonObject &payload)
         return;
     }
     m_model->setNodeOutputs(nodeId, outputs);
-    m_model->setNodeState(nodeId, NodeState::Done);
     // 下游已有结果和新结果对不上：标脏提醒重跑（不自动跑）。
     for (const QString &down : m_model->allDownstream(nodeId)) {
         const NodeInstance *downNode = m_model->node(down);
         if (downNode && downNode->state == NodeState::Done)
             m_model->markDirtyFrom(down);
     }
+    // 缺帧/帧数对不上：结果保留可看，但标脏不标 Done，别当完整
+    // 结果喂下游（下游校验也会拦，这里先说清）。
+    const QString problem = outputsProblem(outputs);
+    // 运行中被改参/改线波及（守卫漏网的保险）：这份结果是旧参数
+    // 算的，标脏不标 Done。
+    const bool changedWhileRunning =
+        m_model->consumeDirtyWhileRunning(nodeId);
+    if (!problem.isEmpty() || changedWhileRunning) {
+        const QString message =
+            !problem.isEmpty()
+                ? QStringLiteral("「%1」跑完了但结果缺帧：%2。"
+                                 "已标脏，重跑这个节点补全，"
+                                 "别拿这份结果跑下游。")
+                      .arg(node ? node->name : nodeId, problem)
+                : QStringLiteral("「%1」跑完了，但运行中参数/接线"
+                                 "被改过，这份结果是旧参数算的，"
+                                 "已标脏。再点一次开始按新参数重跑。")
+                      .arg(node ? node->name : nodeId);
+        m_model->setNodeState(nodeId, NodeState::Dirty, message);
+        setRunning(QString());
+        emit statusMessage(message, true);
+        emit nodeRunFinished(nodeId, false);
+        return;
+    }
+    m_model->setNodeState(nodeId, NodeState::Done);
     const QString warning = PageShared::displayText(
         payload.value(QStringLiteral("warning")).toString());
     setRunning(QString());

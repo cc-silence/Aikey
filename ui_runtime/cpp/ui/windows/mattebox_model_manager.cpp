@@ -45,6 +45,7 @@
 #include <QSet>
 #include <QLabel>
 #include <QScrollArea>
+#include <QShortcut>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <memory>
@@ -156,6 +157,13 @@ QString wrapModelName(const QString &name) {
 
 QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
     auto *body = new QWidget;
+    // Esc 关闭弹窗（下载在桥里跑，关窗不停下载）。快捷键挂在
+    // body 上、窗口上下文：焦点在弹窗里任何控件都生效。
+    auto *escShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), body);
+    QObject::connect(escShortcut, &QShortcut::activated, body, [body] {
+        if (QWidget *window = body->window(); window && window != body)
+            window->close();
+    });
     auto *layout = new QVBoxLayout(body);
     layout->setContentsMargins(Theme::dp(14), Theme::dp(8), Theme::dp(14), Theme::dp(8));
     layout->setSpacing(Theme::dp(4));
@@ -215,7 +223,10 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
         // 卡内小组之间别留大空：默认 8px 间距三组就是 16px，
         // 最后一行会被挤到卡片区底边外切半行。
         content->setSpacing(Theme::dp(2));
-        cardsLayout->addWidget(card, 1);
+        // AlignTop：不加的话横排布局把三张卡都拉到最高那张的
+        // 高度，折叠一张只藏内容、卡身不收缩，留大块空白
+        // （审计实测）。顶对齐后折叠真收缩。
+        cardsLayout->addWidget(card, 1, Qt::AlignTop);
         cards.append({def.first, content});
     }
     cardsLayout->addStretch();
@@ -825,6 +836,17 @@ QWidget *buildModelManagerBody(MatteboxBridgeClient *bridge, QWidget *host) {
                                 topRow->addWidget(cancelButton);
                              }
                              rowLayout->addLayout(topRow);
+                             // 速度/画质短备注直接显示在行上（SPEC：
+                             // 每名带短备注，如“约156MB，超轻，速度
+                             // 最快，画质最差”），不只藏在悬浮提示里，
+                             // 选哪个下不用逐个悬停看。
+                             if (!remark.isEmpty()) {
+                                 auto *remarkLabel = new QLabel(remark, rowWidget);
+                                 remarkLabel->setWordWrap(true);
+                                 PageShared::styleHintLabel(remarkLabel);
+                                 remarkLabel->setToolTip(rowTip);
+                                 rowLayout->addWidget(remarkLabel);
+                             }
                              auto *bar = new TaskProgress(rowWidget);
                              bar->setFont(Theme::font(11));
                              bar->setFixedHeight(Theme::dp(16));

@@ -10,6 +10,7 @@
 
 #include "../controls/action_button.h"  // TimelineBar::makeTransportButton 的默认参数要用 ActionButton::Appearance 的完整定义，光前置声明不够。
 
+class QLabel;
 class NumberInput;
 class QAction;
 class QTimer;
@@ -64,6 +65,10 @@ public slots:
     void jumpFrames(int delta);
     void jumpToRangeStart();
     void jumpToRangeEnd();
+protected:
+    // 入/出点框获焦全选：直接打多位数替换旧值，不用先删。
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
 signals:
     void frameChanged(int frame);
     void rangeChanged(int inFrame, int outFrame);
@@ -103,6 +108,7 @@ private:
     QWidget *m_ruler = nullptr;       // 刻度尺：帧号 + 播放头 + 入/出范围
     NumberInput *m_inSpin = nullptr;  // 范围起点（入点）
     NumberInput *m_outSpin = nullptr;  // 范围终点（出点）
+    QLabel *m_frameLabel = nullptr;  // 当前帧读数（第 X / 共 Y 帧）
     ActionButton *m_primaryStart = nullptr;   // 绿色“▶ 开始抠像”
     QAction *m_primaryStartAction = nullptr;
     ActionButton *m_primaryPause = nullptr;   // “❚❚ 暂停”

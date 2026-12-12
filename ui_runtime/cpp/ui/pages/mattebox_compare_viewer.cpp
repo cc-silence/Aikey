@@ -24,6 +24,7 @@
 #include <QPixmap>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 
 namespace PageShared {
 
@@ -141,9 +142,9 @@ protected:
                 drawChecker(painter, area);
                 painter.drawPixmap(area, b.scaled(area.size(), Qt::KeepAspectRatio,
                                                  Qt::SmoothTransformation));
-                if (showLabels) {
-                    drawPill(painter, area, tr("B：%1").arg(bLabelText()), false);
-                }
+                // 单窗口不画 B 角标：整幅就是结果，再挂“B：图像”是
+                // 对比模式残留的标签（审计实测）。角标只在双窗口/
+                // A/B 对比/擦除里标左右两边。
             } else {
                 const QRect area = displayRect(a);
                 painter.drawPixmap(area, a.scaled(area.size(), Qt::KeepAspectRatio,
@@ -389,6 +390,69 @@ protected:
         if (m_owner) {
             m_owner->setZoomPercent(target);
         }
+    }
+
+    // 滚轮 / Ctrl+滚轮缩放（和节点画布一致）：档位 适应→25→50→
+    // 100→200，以鼠标为中心——鼠标底下那个画面点缩放后还停在
+    // 鼠标底下，不跳走。缩到 25 以下回适应。
+    void wheelEvent(QWheelEvent *event) override {
+        if (source.isNull() && result.isNull()) {
+            QWidget::wheelEvent(event);
+            return;
+        }
+        const int direction = event->angleDelta().y() > 0 ? 1 : -1;
+        const int current = effectiveZoomPercent();
+        int target = 0;  // 0 = 适应
+        if (direction > 0) {
+            target = 200;
+            for (const int level : {25, 50, 100, 200}) {
+                if (level > current) {
+                    target = level;
+                    break;
+                }
+            }
+        } else {
+            for (const int level : {25, 50, 100, 200}) {
+                if (level < current) {
+                    target = level;
+                }
+            }
+        }
+        if (target == zoomPercent) {
+            event->accept();
+            return;
+        }
+        // 缩放前鼠标在图上的相对位置（0..1），缩放后按它反推平移。
+        const QPixmap &pix = !source.isNull() ? source : result;
+        const QRect before = displayRect(pix);
+        const QPointF pos = event->position();
+        QPointF fraction(0.5, 0.5);
+        if (!before.isEmpty()) {
+            fraction = QPointF((pos.x() - before.left())
+                                   / qMax(1, before.width()),
+                               (pos.y() - before.top())
+                                   / qMax(1, before.height()));
+        }
+        zoomPercent = target;
+        if (target == 0) {
+            panOffset = QPoint();
+        } else {
+            const QSize scaled(pix.width() * target / 100,
+                               pix.height() * target / 100);
+            const QPoint desiredTopLeft(
+                qRound(pos.x() - fraction.x() * scaled.width()),
+                qRound(pos.y() - fraction.y() * scaled.height()));
+            panOffset = desiredTopLeft
+                - QPoint(rect().center().x() - scaled.width() / 2,
+                         rect().center().y() - scaled.height() / 2);
+            panOffset.setX(qBound(-width(), panOffset.x(), width()));
+            panOffset.setY(qBound(-height(), panOffset.y(), height()));
+        }
+        if (m_owner) {
+            m_owner->updateZoomLabel();
+        }
+        update();
+        event->accept();
     }
 
     void mouseMoveEvent(QMouseEvent *event) override {
@@ -768,6 +832,9 @@ void CompareViewer::positionToolBar() {
     if (!m_toolBar || !m_canvas || !m_toolBar->isVisible()) {
         return;
     }
+    // 先把画布可用高度告诉工具栏：单列放不下它自己改两列/缩小
+    // 按钮，全部工具可见（精修 10 个工具曾被画布底边裁掉 4 个）。
+    m_toolBar->fitToHeight(qMax(0, m_canvas->height() - Theme::dp(24)));
     // 高度按布局算（按钮数各页不同），不用 adjustSize（模板门禁
     // 只允许 AppToolTip/AppDialog 用它）：直接按 sizeHint 改大小。
     const QSize hint = m_toolBar->sizeHint();
@@ -776,8 +843,11 @@ void CompareViewer::positionToolBar() {
     const int barWidth = m_toolBar->width();
     const int barHeight = m_toolBar->height();
     const int x = qMax(0, m_canvas->width() - barWidth - Theme::dp(12));
-    const int y = qMax(Theme::dp(12),
-                       (m_canvas->height() - barHeight) / 2 - Theme::dp(32));
+    // 竖向居中偏上，但上下都不出画布：底边贴住时往上收。
+    const int y = qBound(
+        Theme::dp(12),
+        (m_canvas->height() - barHeight) / 2 - Theme::dp(32),
+        qMax(Theme::dp(12), m_canvas->height() - barHeight - Theme::dp(12)));
     m_toolBar->move(x, y);
 }
 

@@ -320,7 +320,13 @@ void NodeCanvas::paintNode(QPainter &painter, const NodeInstance &node) const
         const bool connected = portConnected(port.id, true);
         const bool snap = m_wireSnap.valid() && m_wireSnap.input
             && m_wireSnap.nodeId == node.id && m_wireSnap.portId == port.id;
-        const qreal r = snap ? 10 : geometry::kPortRadius;
+        // 悬停放大：鼠标在端口命中区内就放大一圈，给“抓得住”的反馈。
+        const bool hovered = m_hoverPort.valid() && m_hoverPort.input
+            && m_hoverPort.nodeId == node.id
+            && m_hoverPort.portId == port.id;
+        const qreal r = snap ? 10
+                             : hovered ? geometry::kPortRadius + 3
+                                       : geometry::kPortRadius;
         const QRectF portRect(center - QPointF(r, r), QSizeF(r * 2, r * 2));
         // 圆口单线、方口多线（multi）。
         if (port.multi) {
@@ -353,7 +359,12 @@ void NodeCanvas::paintNode(QPainter &painter, const NodeInstance &node) const
         const bool connected = portConnected(port.id, false);
         const bool snap = m_wireSnap.valid() && !m_wireSnap.input
             && m_wireSnap.nodeId == node.id && m_wireSnap.portId == port.id;
-        const qreal r = snap ? 10 : geometry::kPortRadius;
+        const bool hovered = m_hoverPort.valid() && !m_hoverPort.input
+            && m_hoverPort.nodeId == node.id
+            && m_hoverPort.portId == port.id;
+        const qreal r = snap ? 10
+                             : hovered ? geometry::kPortRadius + 3
+                                       : geometry::kPortRadius;
         const QRectF portRect(center - QPointF(r, r), QSizeF(r * 2, r * 2));
         painter.setBrush(connected ? port.color() : Theme::surface);
         painter.setPen(QPen(port.color(), snap ? 3 : 2));

@@ -14,6 +14,7 @@
 #include "../pages/mattebox_param_card.h"
 #include "../theme/theme.h"
 
+#include <QAbstractButton>
 #include <QAction>
 #include <QFileDialog>
 #include <QHBoxLayout>
@@ -158,10 +159,30 @@ void NodeParamPanel::rebuild()
             for (const ParamTabDef &tab : type->tabs)
                 labels.append(tab.name);
             auto *tabs = new SegmentedControl(labels, this);
+            // 页签行适配面板宽：SegmentedControl 默认按内容定宽
+            // （SetMinAndMaxSize），调色六页签总宽超过面板时居中
+            // 溢出、最后一个“范围”被右缘裁掉（审计实测）。改成
+            // 通栏均分：按钮弹性宽度平分面板宽，页签多时字号
+            // 收一档，六个页签全可见。
+            if (tabs->layout())
+                tabs->layout()->setSizeConstraint(
+                    QLayout::SetDefaultConstraint);
+            tabs->setSizePolicy(QSizePolicy::Expanding,
+                                QSizePolicy::Fixed);
+            for (QAbstractButton *child :
+                 tabs->findChildren<QAbstractButton *>()) {
+                auto *button = dynamic_cast<ActionButton *>(child);
+                if (!button)
+                    continue;
+                button->setFlexibleWidth(true);
+                button->setMinimumWidth(0);
+                if (labels.size() >= 5)
+                    button->setProperty("labelPixels", 12);
+            }
             auto *panelLayout =
                 qobject_cast<QVBoxLayout *>(this->layout());
             panelLayout->replaceWidget(m_tabs, tabs);
-            panelLayout->setAlignment(tabs, Qt::AlignHCenter);
+            panelLayout->setAlignment(tabs, Qt::Alignment());
             m_tabs->hide();
             m_tabs->deleteLater();
             m_tabs = tabs;

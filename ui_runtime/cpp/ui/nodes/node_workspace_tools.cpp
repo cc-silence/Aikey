@@ -201,8 +201,25 @@ void NodeWorkspace::onToolChanged(const QString &id)
     }
 }
 
+bool NodeWorkspace::guardRunning(const QString &action)
+{
+    if (!m_runner->isRunning())
+        return false;
+    const NodeInstance *running = m_model.node(m_runner->runningNodeId());
+    showStatus(QStringLiteral("任务运行中：「%1」正在跑，现在%2会让"
+                              "结果和参数对不上。等它跑完，或先点节点上"
+                              "的取消，再%2。")
+                   .arg(running ? running->name
+                                : m_runner->runningNodeId(),
+                        action),
+               true);
+    return true;
+}
+
 void NodeWorkspace::chooseMaterial(bool sequenceFolder)
 {
+    if (guardRunning(QStringLiteral("选素材")))
+        return;
     const NodeInstance *node = m_model.node(m_selectedNodeId);
     if (!node || node->typeId != QStringLiteral("loader")) {
         showStatus(QStringLiteral("先选中一个导入节点，再选素材。"), true);
@@ -233,6 +250,16 @@ void NodeWorkspace::onToolActivated(const QString &id)
 {
     const NodeInstance *node = m_model.node(m_selectedNodeId);
     if (!node)
+        return;
+    // 会改参数/删结果的工具运行中拦下；序列识别/打开文件夹只读，放行。
+    static const QStringList kMutatingTools = {
+        QStringLiteral("import-video"), QStringLiteral("import-sequence"),
+        QStringLiteral("clear-material"), QStringLiteral("delete-point"),
+        QStringLiteral("clear-points"), QStringLiteral("undo"),
+        QStringLiteral("reset"), QStringLiteral("apply"),
+    };
+    if (kMutatingTools.contains(id)
+        && guardRunning(QStringLiteral("改这个节点")))
         return;
     // 运行控制只在节点悬浮小面板（开始/暂停/取消）和 Ctrl+R，
     // 工具栏不再重复放运行按钮（CC 不许重复入口）。
@@ -381,6 +408,8 @@ void NodeWorkspace::onToolActivated(const QString &id)
 
 void NodeWorkspace::onPointClicked(const QPoint &pos, bool foreground)
 {
+    if (guardRunning(QStringLiteral("打点")))
+        return;
     const NodeInstance *node = m_model.node(m_selectedNodeId);
     if (!node || node->typeId != QStringLiteral("select"))
         return;
@@ -407,11 +436,21 @@ void NodeWorkspace::onPointClicked(const QPoint &pos, bool foreground)
                    .arg(points.size()));
 }
 
-void NodeWorkspace::onMarqueeSelected(const QRect &rect)
+bool NodeWorkspace::onMarqueeSelected(const QRect &rectIn)
 {
+    if (guardRunning(QStringLiteral("框选")))
+        return false;
     const NodeInstance *node = m_model.node(m_selectedNodeId);
     if (!node || node->typeId != QStringLiteral("select"))
-        return;
+        return false;
+    const QRect rect = rectIn.normalized();
+    if (rect.width() <= 0 || rect.height() <= 0) {
+        // 单击（零面积）不是框选：不写入参数，免得把好框冲掉。
+        showStatus(QStringLiteral("框太小没存：按住拖出一个框，"
+                                  "框住要抠的人再松手。"),
+                   true);
+        return false;
+    }
     m_model.setParam(m_selectedNodeId, QStringLiteral("box"),
                      QJsonArray{rect.left(), rect.top(), rect.right(),
                                 rect.bottom()});
@@ -426,10 +465,15 @@ void NodeWorkspace::onMarqueeSelected(const QRect &rect)
                    .arg(rect.top())
                    .arg(rect.right())
                    .arg(rect.bottom()));
+    return true;
 }
 
 void NodeWorkspace::onTrimapChanged()
 {
+    // 运行中画的笔不存盘（存了会和正在算的那帧对不上）；任务结束
+    // 刷新查看器时会按盘上旧遮罩重读，运行中画的这几笔不生效。
+    if (guardRunning(QStringLiteral("画 trimap")))
+        return;
     const NodeInstance *node = m_model.node(m_selectedNodeId);
     if (!node || (node->typeId != QStringLiteral("refine")
                   && node->typeId != QStringLiteral("matte")))
@@ -449,6 +493,8 @@ void NodeWorkspace::onTrimapChanged()
 
 void NodeWorkspace::onFilesDropped(const QStringList &paths)
 {
+    if (guardRunning(QStringLiteral("拖入素材")))
+        return;
     QStringList local;
     for (const QString &path : paths)
         if (!path.startsWith(QStringLiteral("http://"))
@@ -497,11 +543,26 @@ void NodeWorkspace::setView(int index)
 void NodeWorkspace::setChannel(int channel)
 {
     m_viewer->setChannel(channel);
+    if (channel == 4) {
+        // Alpha 通道看的是当前图的透明度：节点没有 Alpha/蒙版/前景
+        // 输出时（比如导入节点）多半全白，别误以为还没跑。
+        const NodeInstance *node = m_model.node(m_viewerNodeId);
+        const bool hasAlpha = node
+            && (node->outputs.contains(QStringLiteral("alpha"))
+                || node->outputs.contains(QStringLiteral("mask"))
+                || node->outputs.contains(QStringLiteral("fg")));
+        showStatus(hasAlpha
+                       ? QStringLiteral("Alpha 通道")
+                       : QStringLiteral("Alpha 通道：当前节点没有 "
+                                        "Alpha 输出，看的是原图自带"
+                                        "透明度（多半全白）。切回全彩"
+                                        "看原片。"));
+        return;
+    }
     showStatus(channel == 0 ? QStringLiteral("全彩")
                : channel == 1 ? QStringLiteral("红色通道")
                : channel == 2 ? QStringLiteral("绿色通道")
-               : channel == 3 ? QStringLiteral("蓝色通道")
-                              : QStringLiteral("Alpha 通道"));
+                              : QStringLiteral("蓝色通道"));
 }
 
 void NodeWorkspace::installShortcuts()

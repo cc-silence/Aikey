@@ -165,9 +165,11 @@ def _as_int(params, key, default, minimum, maximum, label):
     第 27 轮（A-L3/D-7）：bool 和非整数浮点不再静默截断——True 会被
     int() 变成 1、25.9 会被截成 25，都是悄悄改用户参数，必须报错。"""
     raw = params.get(key, default)
-    if isinstance(raw, bool):
+    if isinstance(raw, bool) or isinstance(raw, str):
+        # 数字字符串（"25"）也不认：参数类型错了要当场报，
+        # 不能靠 int() 静默吞掉（工程/界面传错类型时最难查）。
         raise BridgeError("PARAM_INVALID",
-                          "参数 %s 不是整数：收到的是布尔值 %s，请改成 %d 到 %d 之间的整数。"
+                          "参数 %s 不是整数：收到的是 %s，请改成 %d 到 %d 之间的整数。"
                           % (label, _short(raw), minimum, maximum))
     if isinstance(raw, float) and not (raw == raw and abs(raw) != float("inf")):
         raise BridgeError("PARAM_INVALID",
@@ -322,3 +324,87 @@ def _expand_pattern(pattern):
         files = [pattern] if os.path.isfile(pattern) else []
     return files
 
+
+
+def _frame_number_of(path, pattern=None):
+    """从帧文件名里取帧号：给了 pattern 就按 %04d 捕获组取，
+    没给就取扩展名前最后一串数字。取不到回 None。"""
+    name = os.path.basename(path)
+    if pattern and "%" in os.path.basename(pattern):
+        f = os.path.basename(pattern)
+        name_re = re.compile(
+            "^" + re.sub(r"%\d*d", lambda m: r"(\d+)", re.escape(f)) + "$")
+        match = name_re.match(name)
+        return int(match.group(1)) if match else None
+    stem = os.path.splitext(name)[0]
+    match = re.search(r"(\d+)$", stem)
+    return int(match.group(1)) if match else None
+
+
+def _check_sequence_contiguous(files, label, pattern=None):
+    """查一串帧的帧号连续性，返回帧号列表（取不到帧号回 None 不拦）。
+
+    中间缺号绝不能静默重编号：缺 0002 时后面的帧会整体错位一帧，
+    和另一路/时间线就对不上了，还假装成功。缺哪帧就指明哪帧。"""
+    numbers = [_frame_number_of(f, pattern) for f in files]
+    if any(n is None for n in numbers):
+        return None
+    seen = set()
+    for n in numbers:
+        if n in seen:
+            raise BridgeError(
+                "SEQUENCE_FRAME_MISMATCH",
+                "%s有重复帧号：第 %04d 帧出现两次，没法确定帧序。"
+                "检查输入序列，把重复文件移走再跑。" % (label, n))
+        seen.add(n)
+    if numbers:
+        missing = [n for n in range(min(numbers), max(numbers) + 1)
+                   if n not in seen]
+        if missing:
+            raise BridgeError(
+                "MISSING_FRAMES",
+                "%s缺帧：缺第 %s 帧（共缺 %d 帧），不能跳过缺号直接"
+                "重编号，后面的帧会整体错位。\n补齐缺帧，或重新跑"
+                "上游节点把这一段补出来。"
+                % (label, "、".join("%04d" % n for n in missing[:10]),
+                   len(missing)))
+    return numbers
+
+
+def _check_frame_numbers_match(pairs):
+    """多路序列逐帧配对前查帧号一致：pairs=[(label, files, pattern)]。
+    只查帧数相等不够——背景 0000-0002、前景 0001-0003 帧数一样
+    却整体错位一帧，合成出来是错的还不报错。"""
+    checked = []
+    for label, files, pattern in pairs:
+        numbers = _check_sequence_contiguous(files, label, pattern)
+        if numbers:
+            checked.append((label, numbers))
+    for (label_a, nums_a), (label_b, nums_b) in zip(checked, checked[1:]):
+        if nums_a != nums_b:
+            raise BridgeError(
+                "SEQUENCE_FRAME_MISMATCH",
+                "%s和%s帧号对不上：%s是第 %04d–%04d 帧，%s是第 "
+                "%04d–%04d 帧，逐帧配对会错位。\n检查两个口接的是"
+                "不是同一段素材（Trim/Global 范围对齐）。"
+                % (label_a, label_b, label_a, nums_a[0], nums_a[-1],
+                   label_b, nums_b[0], nums_b[-1]))
+
+
+def _merged_node_params(params):
+    """节点参数平铺或放 node_params 里（工程文件透传），统一合并。
+    node_params 不是对象（比如传了字符串）必须报错——以前静默忽略，
+    用户调的参数全没生效还以为跑的是新参数。"""
+    merged = {}
+    nested = params.get("node_params")
+    if nested is not None:
+        if not isinstance(nested, dict):
+            raise BridgeError(
+                "PARAM_INVALID",
+                "node_params 必须是参数对象，收到的是：%s。"
+                "检查工程文件/调用方传参。" % _short(nested))
+        merged.update(nested)
+    for key, value in params.items():
+        if key != "node_params":
+            merged[key] = value
+    return merged

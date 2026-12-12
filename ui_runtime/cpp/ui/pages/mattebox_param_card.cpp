@@ -4,6 +4,7 @@
 
 #include "mattebox_page_switch.h"
 #include "../controls/action_button.h"
+#include "../controls/app_tool_tip.h"
 #include "../controls/scale_slider.h"
 #include "../controls/surface.h"
 #include "../theme/theme.h"
@@ -125,9 +126,11 @@ QLayout *makeSliderRow(const QString &label, int min, int max, int step,
                        const std::function<QString(int)> &format) {
     // 第 4 轮：滑条是模板 ScaleSlider（Purpose::Palette：细滑条，
     // 不画 UiScale 那种 24 格刻度 + 底部数字，高度也只有 32dp），
-    // 不是原生 QSlider + 手写 QSS。Palette 有个小毛病：它每次值变
-    // 都把 tooltip 改成“x.x%”，这里在 valueChanged 后面再接一个
-    // 连接把参数 tooltip 盖回去（模板自己的连接先注册，先触发）。
+    // 不是原生 QSlider + 手写 QSS。Palette 有个小毛病：它按调色板
+    // 约定把原始值/10 当百分比弹气泡（原始值 156337 时气泡写
+    // “15633.7%”，审计实测），这里在 valueChanged 后面再接连接
+    // 把参数 tooltip 盖回去、拖动气泡盖成格式化后的真实值
+    // （模板自己的连接先注册，先触发，后盖的赢）。
     auto *column = new QVBoxLayout();
     column->setContentsMargins(0, 4, 0, 4);
     column->setSpacing(2);
@@ -154,7 +157,17 @@ QLayout *makeSliderRow(const QString &label, int min, int max, int step,
     slider->setToolTip(tooltip);
     QObject::connect(slider, &QSlider::valueChanged, valueLabel, refresh);
     QObject::connect(slider, &QSlider::valueChanged, slider,
-                     [slider, tooltip] { slider->setToolTip(tooltip); });
+                     [slider, tooltip, unit, format](int v) {
+                         slider->setToolTip(tooltip);
+                         if (slider->isSliderDown()) {
+                             AppToolTip::show(
+                                 slider,
+                                 format ? format(v)
+                                        : QStringLiteral("%1%2")
+                                              .arg(v)
+                                              .arg(unit));
+                         }
+                     });
     column->addWidget(slider);
     if (out) {
         *out = slider;

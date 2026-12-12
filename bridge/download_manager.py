@@ -26,7 +26,21 @@ import time
 import urllib.error
 import urllib.request
 
-CHUNK = 1024 * 256  # 256 KiB 一块
+CHUNK = 1024 * 64  # 64 KiB 一块：慢速滴流时进度别长时间停在 0
+# 同一个 .part 的写锁（跨任务对象）：取消后立刻重下会建新任务，
+# 旧线程手里还攥着刚读到的一块要写进 .part 保留断点；没有这把锁
+# 新旧两线程交错写会把文件写坏。有锁则新任务等旧线程写完退出。
+_part_locks = {}
+_part_locks_guard = threading.Lock()
+
+
+def _part_lock(path):
+    with _part_locks_guard:
+        lock = _part_locks.get(path)
+        if lock is None:
+            lock = threading.Lock()
+            _part_locks[path] = lock
+        return lock
 
 
 class DownloadError(Exception):
@@ -155,7 +169,12 @@ class DownloadTask:
             self.on_progress(self)
 
     def _download_from(self, url):
-        """从一个 URL 下载（带断点续传），返回 True 表示下完了。"""
+        """从一个 URL 下载（带断点续传），返回 True 表示下完了。
+        全程持有 .part 写锁（见 _part_lock 注释）。"""
+        with _part_lock(os.path.abspath(self.part)):
+            return self._download_from_locked(url)
+
+    def _download_from_locked(self, url):
         gen = self._gen  # B12：这趟下载的代数；中途被取消就停写
         resume_from = 0
         if os.path.exists(self.part):
@@ -220,7 +239,11 @@ class DownloadTask:
                         time.sleep(0.2)
                     if self._stop.is_set() or self._gen != gen:
                         break
-                    chunk = resp.read(CHUNK)
+                    # read1 只做一次底层读就返回：慢速滴流时 read(64K)
+                    # 会攒满一块才返回，进度长时间停在 0；read1 有
+                    # 多少给多少，进度/取消都跟得上。
+                    read1 = getattr(resp, "read1", None)
+                    chunk = read1(CHUNK) if read1 else resp.read(CHUNK)
                     if not chunk:
                         break
                     if _first_chunk:
@@ -230,19 +253,21 @@ class DownloadTask:
                                 "这个链接下到的是网页，不是模型文件：%s\n"
                                 "内容开头是 HTML，请手动去页面里找具体的 "
                                 ".pth/.safetensors 文件。" % url)
-                    # 取消可能正好落在 read() 返回之后、write() 之前：
-                    # 不再查一次就把这块写进去——旧线程写完这 256KB 才退，
-                    # 新任务又从断点续传，文件中间就多一块垃圾，
-                    # 大小校验的 1MB 容差还发现不了（见 R11-1）。
-                    # 暂停同理：read 卡住期间点了暂停，这块先攥在手里
+                    # 暂停：read 卡住期间点了暂停，这块先攥在手里
                     # 等继续再写，不然界面说暂停了进度还在涨。
                     while self._pause.is_set() and not self._stop.is_set() \
                             and self._gen == gen:
                         time.sleep(0.2)
-                    if self._stop.is_set() or self._gen != gen:
-                        break
+                    # 取消落在 read 返回之后：已读到的这块写进 .part
+                    # 保留断点再退（以前直接丢掉，慢速滴流时一整块
+                    # 都白下）。交错写风险由 .part 写锁挡住：新任务
+                    # 必须等本线程写完退出才能接着写。
                     f.write(chunk)
+                    f.flush()
                     self.downloaded += len(chunk)
+                    if self._stop.is_set() or self._gen != gen:
+                        self._report()
+                        break
                     now = time.time()
                     if now - last_time >= 0.5:
                         self.speed_bps = (self.downloaded - last_bytes) / (now - last_time)

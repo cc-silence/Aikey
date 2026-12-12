@@ -6,6 +6,7 @@
 
 #include "../controls/app_dialog.h"
 #include "../controls/app_toast.h"
+#include "../nodes/node_runner.h"
 #include "../nodes/node_workspace.h"
 #include "../pages/mattebox_page_utils.h"
 #include "../../runtime/mattebox_bridge_client.h"
@@ -22,7 +23,27 @@
 namespace {
 const QString kProjectFilter =
     QStringLiteral("MatteBox 工程 (*.mattebox.json);;所有文件 (*)");
+
+// 任务运行中换工程会把正在算的图换掉：拦下并说清，先停再换。
+bool guardTaskRunning(MatteBoxMainWindow *window,
+                      mattebox::nodes::NodeWorkspace *workspace,
+                      const QString &action)
+{
+    if (!workspace->runner()->isRunning())
+        return false;
+    const auto *running =
+        workspace->model()->node(workspace->runner()->runningNodeId());
+    AppToast::show(
+        window,
+        QObject::tr("任务运行中：「%1」正在跑，现在不能%2。"
+                    "等它跑完，或先点节点上的取消，再%2。")
+            .arg(running ? running->name
+                         : workspace->runner()->runningNodeId(),
+                 action),
+        AppToast::Level::Warning);
+    return true;
 }
+} // namespace
 
 QJsonObject MatteBoxMainWindow::projectJson() const
 {
@@ -121,7 +142,12 @@ void MatteBoxMainWindow::confirmDiscardIfModified(
 
 void MatteBoxMainWindow::newProject()
 {
+    if (guardTaskRunning(this, m_workspace, tr("新建工程")))
+        return;
     confirmDiscardIfModified([this] {
+        // 确认框期间任务可能刚启动，真正换图前再查一次。
+        if (guardTaskRunning(this, m_workspace, tr("新建工程")))
+            return;
         m_projectPath.clear();
         m_workspace->buildDefaultGraph();
         m_workspace->setProjectBaseDir(QString());
@@ -134,7 +160,11 @@ void MatteBoxMainWindow::newProject()
 
 void MatteBoxMainWindow::openProject()
 {
+    if (guardTaskRunning(this, m_workspace, tr("打开工程")))
+        return;
     confirmDiscardIfModified([this] {
+        if (guardTaskRunning(this, m_workspace, tr("打开工程")))
+            return;
         const QString path = QFileDialog::getOpenFileName(
             this, tr("打开工程"), m_projectPath, kProjectFilter);
         if (path.isEmpty())
@@ -195,6 +225,10 @@ void MatteBoxMainWindow::saveProject(bool saveAs,
 void MatteBoxMainWindow::applyLoadedProject(const QString &path,
                                             const QJsonObject &payload)
 {
+    // 载入是异步的：请求发出后用户可能已启动任务，这时换图会把
+    // 正在算的图换掉，拦下让用户任务结束后再打开一次。
+    if (guardTaskRunning(this, m_workspace, tr("打开工程")))
+        return;
     const QJsonObject project =
         payload.value(QStringLiteral("project")).toObject();
     QString error;
